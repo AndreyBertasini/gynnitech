@@ -4,11 +4,43 @@ Spec: `docs/superpowers/specs/2026-11-29-real-time-analytics-certificazione-clic
 
 ## Ambiente
 
-- chDB non ha wheel per Windows (`chdb-core` su PyPI per Windows è solo uno stub 0.0.1). Il runner gira in WSL (Ubuntu 24.04, Python 3.12), con le wheel manylinux di `chdb` 4.5.1 (ClickHouse 26.11.1.1) scaricate con `pip download --platform manylinux2014_x86_64 --python-version 3.12 --only-binary=:all:` ed estratte in `~/chlib`.
-- Comando: `wsl -e bash -c "cd /mnt/c/Users/User/Desktop/gynnitech && PYTHONPATH=~/chlib python3 docs/lezioni/strumenti/run-clickhouse-sql.py <lezione.mdx> --show"`.
-- Il venv in `<scratchpad>/chvenv` (Windows) esiste ma non può installare chDB; non serve.
-- Prova: `cdc-pattern.mdx` esce con 0 (3 blocchi, 29 istruzioni). Nessun debito da sanare nel Task 7.
-- README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1»; qui gira 26.11.1.1. Rifare il confronto se un comportamento differisce.
+chDB non ha wheel per Windows (`chdb-core` su PyPI per Windows è solo uno stub 0.0.1), quindi il runner gira in WSL (Ubuntu 24.04, Python 3.12.3, senza `pip` né `venv` e senza `sudo`). Le librerie si scaricano con il `pip` di Windows (scegliendo la piattaforma Linux) e si estraggono a mano in `~/chlib`, dentro WSL.
+
+Wheel usate (chDB 4.5.1 = ClickHouse 26.11.1.1):
+
+| Pacchetto | Versione |
+|---|---|
+| `chdb` | 4.5.1 |
+| `chdb-core` | 26.11.1 (manylinux, abi3) |
+| `pandas` | 3.1.1 |
+| `pyarrow` | 26.0.1 |
+| `numpy` | 2.5.5 |
+| `python-dateutil` | 4.0.0 |
+| `tzdata` | 2026.6 |
+
+Ricostruire da zero, da Git Bash. `<wheel>` è una cartella a piacere; serve un `pip` Windows qualsiasi, anche quello di un venv.
+
+```bash
+# 1. scarico le wheel Linux da Windows (chdb-core pesa circa 185 MB: --timeout alto)
+pip download chdb --timeout 120 --retries 5 \
+  --platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 \
+  --python-version 3.12 --only-binary=:all: -d "<wheel>"
+
+# 2. le estraggo in ~/chlib di WSL (una wheel è uno zip)
+wsl -e bash -c 'rm -rf ~/chlib; mkdir -p ~/chlib; cd ~/chlib; for f in /mnt/c/<percorso-di-wheel>/*.whl; do python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(\".\")" "$f"; done'
+```
+
+`/mnt/c/<percorso-di-wheel>` è la stessa cartella `<wheel>` vista da WSL (`C:\Users\...` diventa `/mnt/c/Users/...`).
+
+Esecuzione del runner:
+
+```bash
+wsl -e bash -c "cd /mnt/c/Users/User/Desktop/gynnitech && PYTHONPATH=~/chlib python3 docs/lezioni/strumenti/run-clickhouse-sql.py <lezione.mdx> --show"
+```
+
+Verifica: lo stesso comando su `src/content/corso/real-time-analytics/cdc-pattern.mdx` deve uscire con 0 e stampare «3 blocchi, 29 istruzioni eseguite» e «ClickHouse 26.11.1.1 · chDB 26.11.1». Il venv `<scratchpad>/chvenv` di Windows non serve.
+
+Note: il README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1»; qui gira 26.11.1.1, quindi rifare il confronto se un comportamento differisce. `cdc-pattern.mdx` passa: nessun debito da sanare nel Task 7.
 
 ## Obiettivo d'esame -> lezione
 

@@ -125,3 +125,40 @@ for (const slug of RISCRITTE) {
         });
     });
 }
+
+describe("rta-certificazione: estrattori (prova che i test sanno fallire)", () => {
+    const FENCE = "```";
+    const SOLO_CODICE = `<details>\n<summary>Soluzione</summary>\n\n${FENCE}sql\nSELECT count() FROM t\n${FENCE}\n\n</details>`;
+    const CON_PROSA = `<details>\n<summary>Soluzione</summary>\n\nConta le righe della tabella senza filtri.\n\n${FENCE}sql\nSELECT count() FROM t\n${FENCE}\n\n</details>`;
+
+    test("details con summary e solo un blocco sql: prosa sotto i 20 caratteri", () => {
+        const [prosa] = proseDeiDetails(SOLO_CODICE);
+        expect(prosa.length).toBeLessThan(20);
+    });
+
+    test("details con una frase prima del fence: prosa di almeno 20 caratteri", () => {
+        const [prosa] = proseDeiDetails(CON_PROSA);
+        expect(prosa).toBe("Conta le righe della tabella senza filtri.");
+        expect(prosa.length).toBeGreaterThanOrEqual(20);
+    });
+
+    test("ogni details è valutato a parte", () => {
+        const prose = proseDeiDetails(`${CON_PROSA}\n\n${SOLO_CODICE}`);
+        expect(prose).toHaveLength(2);
+        expect(prose[0].length).toBeGreaterThanOrEqual(20);
+        expect(prose[1].length).toBeLessThan(20);
+    });
+
+    test("ultimaSezione prende solo l'ultima H2", () => {
+        const testo = "---\ntitle: x\n---\n\nintro\n\n## Uno\n\nprimo\n\n## Due\n\nsecondo\n";
+        expect(ultimaSezione(testo)).toContain("secondo");
+        expect(ultimaSezione(testo)).not.toContain("primo");
+    });
+
+    test("estraiBloccoObiettivi si ferma alla fine del blockquote", () => {
+        const testo = `${INTESTAZIONE_OBIETTIVI} Create a new database\n> seconda riga\n\nfuori dal blocco`;
+        const blocco = estraiBloccoObiettivi(testo);
+        expect(blocco).toContain("seconda riga");
+        expect(blocco).not.toContain("fuori dal blocco");
+    });
+});
