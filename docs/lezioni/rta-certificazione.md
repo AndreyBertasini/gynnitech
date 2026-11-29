@@ -153,7 +153,27 @@ Decisioni:
 - Le tabelle replicate (finestra attiva di default) sono citate senza dettagli: replica fuori dal modulo.
 
 ### funzioni-e-aggregazioni
-Fonti e decisioni: da compilare.
+Fonti verificate (Context7 `/clickhouse/clickhouse-docs` e clickhouse.com/docs, 2026-11-29; URL controllati con HTTP 200 dopo i redirect):
+
+- `rand()` non deterministico, argomento ignorato (solo contro l'eliminazione delle sottoespressioni comuni): https://clickhouse.com/docs/reference/functions/regular-functions/random-functions
+- `position`/`positionCaseInsensitive` (posizione in byte da 1, 0 se assente), `LIKE`/`ILIKE` (`%`, `_`, escape con barra rovesciata doppia nelle stringhe, `%ago%` veloce quanto `position`), `match` (RE2, non ancorato), `extract` (primo gruppo catturato, o tutta la corrispondenza, stringa vuota se assente): https://clickhouse.com/docs/reference/functions/regular-functions/string-search-functions
+- `toStartOfInterval` (intervalli in ore sempre dalla mezzanotte del giorno, origine opzionale), `toStartOfHour`, `toStartOfFifteenMinutes`: https://clickhouse.com/docs/reference/functions/regular-functions/date-time-functions
+- Combinatore `-If` (valore di default se la condizione non è mai vera; `avg` su nessuna riga `nan`, `avgOrDefaultIf`): https://clickhouse.com/docs/reference/functions/aggregate-functions/combinators
+- `quantile`: campionamento a riserva fino a 8.192 valori, risultato non deterministico, livello di default 0,5; `quantiles` al posto di più `quantile` nella stessa query: https://clickhouse.com/docs/reference/functions/aggregate-functions/quantile, https://clickhouse.com/docs/reference/functions/aggregate-functions/quantiles
+- `uniq`: campionamento adattivo, campione di hash fino a 65.536, raccomandato «in almost all scenarios»: https://clickhouse.com/docs/reference/functions/aggregate-functions/uniq
+- `uniqExact`: stato che cresce senza limite: https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqExact
+- `count(DISTINCT)` eseguito con `count_distinct_implementation`, default `uniqExact`: https://clickhouse.com/docs/reference/functions/aggregate-functions/count
+- `ORDER BY … WITH FILL FROM … TO … STEP` (STEP di default 1 secondo per `DateTime`, `INTERVAL` ammesso, colonne non riempite a default): https://clickhouse.com/docs/reference/statements/select/order-by
+- `TO` non incluso: https://clickhouse.com/docs/guides/use-cases/real-time-analytics/time-series/time-series-filling-gaps
+
+Decisioni:
+
+- Dataset `web.accessi`: 300.000 righe da `numbers()`, ogni colonna da `cityHash64(number, '<etichetta>')` (non `rand()`, che cambierebbe a ogni esecuzione); buco nei log 03:00–03:45 (restano 290.576 righe), incidente 500 sul checkout 14:00–14:30, coda lenta del 2%. Visitatori da un insieme di 200.000 id: 153.073 distinti nel giorno, oltre i 65.536 hash di `uniq`, circa 3.000 per quarto d'ora.
+- Esempio svolto: `uniq` 153.062 contro `uniqExact` 153.073, −11, −0,0072%; nei 93 quarti d'ora con dati 0 differenze; in scala su `numbers()` +0,315% (100.000), +0,194% (1.000.000), −0,161% (10.000.000).
+- Il p99 di `quantile` (2.856,89) differisce da `quantileExact` (2.748) di circa il 4%; in chDB la stima è uguale tra esecuzioni, la prosa dice che su un server può cambiare (la documentazione la dichiara non deterministica).
+- Gli errori: buco senza `WITH FILL` (9 bucket su 12), somma degli unici orari (281.616 contro 153.073, 1,84 volte), media contro quantile (162 ms contro p99 2.748 ms). L'errore «media dei p95 dei bucket» non si vede su questi dati (194 contro 194) ed è stato scartato.
+- Le sezioni «Quantili: mediana, p95 e p99» e «GROUP BY a intervalli di tempo con WITH FILL» sono i punti a cui `dashboards` e `anomaly-detection` possono linkare.
+- Comportamento chDB uguale al server per tutto ciò che la lezione usa; il runner non scrive file.
 
 ### dizionari
 Fonti e decisioni: da compilare.

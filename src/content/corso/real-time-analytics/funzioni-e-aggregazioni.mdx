@@ -1,0 +1,507 @@
+---
+title: "Funzioni e aggregazioni: filtri, quantili e bucket di tempo"
+description: >-
+  Scrivere query ClickHouse che filtrano log web con position, LIKE, ILIKE, match ed extract, li raggruppano in bucket di 15 minuti o di un'ora con toStartOfInterval e WITH FILL, e li riassumono con count, uniq, uniqExact, quantiles e i combinatori -If.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 5
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Funzioni e aggregazioni: filtri, quantili e bucket di tempo - immagine del modulo Real-time analytics su GinnyTech
+difficulty: intermedio
+duration: 50 min
+prerequisites:
+  - real-time-analytics/clickhouse-fondamenti
+learningObjectives:
+  - Tradurre un criterio scritto a parole in una clausola WHERE con funzioni sulle stringhe (position, LIKE, ILIKE, match, extract) e sul tempo
+  - Calcolare in una sola query conteggi, somme, medie e rapporti condizionati con count, sum, avg e i combinatori -If
+  - Scegliere tra uniq e uniqExact, e tra quantile e quantileExact, misurando l'errore della stima sui propri dati
+  - Raggruppare righe in bucket di tempo con toStartOfInterval, toStartOfHour e toDate, e mostrare a zero gli intervalli vuoti con ORDER BY … WITH FILL
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-29
+---
+
+Martedì mattina il responsabile del prodotto chiede tre numeri sul sito di ieri, lunedì 2 novembre: quanti visitatori unici ci sono stati, come è andato il traffico quarto d'ora per quarto d'ora e quanto erano lente le pagine. L'analista scrive tre query in dieci minuti, nessuna dà errore, e tutte e tre le risposte sono sbagliate. I visitatori risultano 281.616 invece di 153.073, il grafico dei quarti d'ora salta da 02:45 a 03:45 come se il sito non si fosse mai fermato, e la durata media di 162 ms nasconde 5.662 richieste che hanno impiegato più di un secondo e mezzo.
+
+> **Idea chiave:** una query analitica in ClickHouse ha sempre la stessa forma. Le funzioni regolari lavorano su ogni riga e decidono quali righe passano e in quale gruppo cadono, le funzioni di aggregazione riassumono ogni gruppo in un valore. Quasi tutti gli errori nascono dal confondere i due livelli.
+
+> **Obiettivi d'esame coperti:**
+> - Write a query that satisfies a given criteria
+> - Write a query that uses regular functions
+> - Write a query that uses aggregate functions
+> - Use a GROUP BY to compute buckets of aggregated values given a specified timeframe or grouping criteria
+
+## Tre numeri sbagliati da query che funzionano
+
+Il caso è ricostruito con numeri di esempio: un giorno di log di un negozio online, generati dal codice della lezione. Tutti i numeri sono l'output di chDB 4.5.1, il motore ClickHouse 26.11 in-process per Python, e li ritrovi rieseguendo i blocchi `sql` nell'ordine in cui compaiono.
+
+Il primo errore somma i visitatori unici di ogni ora, e chi torna alle 9 e alle 18 viene contato due volte. Il secondo disegna solo i gruppi che esistono, e un quarto d'ora senza log non ha righe né gruppo. Il terzo riassume con la media una distribuzione in cui il 2% delle richieste è dieci volte più lento delle altre.
+
+Nessuno dei tre è un errore di sintassi, e per questo nessuno fa rumore. L'esame ClickHouse Certified Developer dedica quattro obiettivi a queste query, e nei suoi task il criterio arriva scritto a parole: il lavoro è tradurlo senza cambiarne il significato.
+
+## Un giorno di log generato con numbers()
+
+Il dataset è una tabella di accessi web: istante, visitatore, metodo HTTP, URL, codice di stato, durata e user agent. Lo genera `numbers(300000)`, che produce i numeri da 0 a 299.999, e ogni colonna si ricava da `cityHash64(number, 'nome')`. La funzione `rand()` andrebbe bene per un esperimento, ma la documentazione la dichiara non deterministica e il suo argomento è ignorato ([funzioni casuali](https://clickhouse.com/docs/reference/functions/regular-functions/random-functions)): ogni esecuzione darebbe numeri diversi. Un hash dello stesso numero con un'etichetta diversa per colonna dà invece valori sparsi ma identici a ogni esecuzione, ed è quello che serve a una lezione con numeri da verificare.
+
+Nel generatore ci sono tre anomalie volute. Un buco nei log tra le 03:00 e le 03:45, come dopo un deploy finito male. Un incidente sulla pagina `/checkout` tra le 14:00 e le 14:30, con molte risposte 500. Una coda di richieste lente, circa il 2%, che durano tra 1,5 e 4 secondi.
+
+```sql
+CREATE DATABASE web;
+
+CREATE TABLE web.accessi
+(
+    ts DateTime,
+    id_visitatore UInt32,
+    metodo LowCardinality(String),
+    url String,
+    stato UInt16,
+    durata_ms UInt32,
+    user_agent String
+)
+ENGINE = MergeTree
+ORDER BY ts;
+
+-- Un hash per colonna: valori sparsi ma identici a ogni esecuzione.
+INSERT INTO web.accessi
+SELECT
+    ts,
+    id_visitatore,
+    if(h_metodo % 10 < 8, 'GET', 'POST') AS metodo,
+    multiIf(
+        p < 30, '/',
+        p < 55, concat('/prodotti/', toString(h_extra % 500)),
+        p < 70, concat('/cerca?q=', ['scarpe', 'Scarpe', 'SCARPE', 'giacca', 'zaino'][h_extra % 5 + 1]),
+        p < 85, '/carrello',
+        p < 92, '/checkout',
+        concat('/api/v1/ordini/', toString(100000 + h_extra % 90000))
+    ) AS url,
+    multiIf(
+        s < 1 OR (p >= 85 AND p < 92 AND ts >= '2026-11-02 14:00:00' AND ts < '2026-11-02 14:30:00' AND s < 40), 500,
+        s < 5, 404,
+        s < 8, 304,
+        200
+    ) AS stato,
+    toUInt32(20 + h_durata % 180 + if(h_coda % 100 < 2, 1500 + h_coda % 2500, 0)) AS durata_ms,
+    [
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+        'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+        'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+        'Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)'
+    ][multiIf(h_ua % 100 < 40, 1, h_ua % 100 < 60, 2, h_ua % 100 < 78, 3, h_ua % 100 < 90, 4, h_ua % 100 < 96, 5, 6)] AS user_agent
+FROM
+(
+    SELECT
+        toDateTime('2026-11-02 00:00:00') + cityHash64(number, 'ts') % 86400 AS ts,
+        toUInt32(cityHash64(number, 'visitatore') % 200000) AS id_visitatore,
+        cityHash64(number, 'pagina') % 100 AS p,
+        cityHash64(number, 'stato') % 100 AS s,
+        cityHash64(number, 'metodo') AS h_metodo,
+        cityHash64(number, 'extra') AS h_extra,
+        cityHash64(number, 'durata') AS h_durata,
+        cityHash64(number, 'coda') AS h_coda,
+        cityHash64(number, 'ua') AS h_ua
+    FROM numbers(300000)
+)
+-- Il buco nei log: 45 minuti senza righe.
+WHERE NOT (ts >= '2026-11-02 03:00:00' AND ts < '2026-11-02 03:45:00');
+
+SELECT count() AS richieste, min(ts), max(ts) FROM web.accessi;
+```
+
+Il filtro sul buco toglie le righe che cadono in quei 45 minuti, e nella tabella ne restano 290.576 su 300.000, dalle 00:00:00 alle 23:59:59 del 2 novembre 2026. Il confronto tra stringa e `DateTime` nel `WHERE` funziona perché ClickHouse converte la stringa nel tipo della colonna. L'ordine `ORDER BY ts` è quello di una tabella di log interrogata per intervalli di tempo, come nella lezione su [MergeTree e chiave primaria](/course/real-time-analytics/clickhouse-fondamenti).
+
+Ogni query della lezione ha la stessa ossatura. Lo schema segue l'ordine logico in cui le clausole vengono valutate, non quello in cui le scrivi.
+
+```mermaid
+flowchart LR
+    A["FROM web.accessi"] --> B["WHERE: funzioni regolari, riga per riga"]
+    B --> C["GROUP BY: chiave calcolata, es. toStartOfInterval"]
+    C --> D["Aggregati: count, uniq, quantiles, -If"]
+    D --> E["HAVING: filtro sui gruppi"]
+    E --> F["ORDER BY ... WITH FILL"]
+```
+
+La distinzione che regge tutto il resto sta in questa tabella.
+
+| Tipo di funzione | Quante righe entrano | Quanti valori escono | Dove la usi | Esempi |
+|---|---|---|---|---|
+| Regolare | una | uno per riga | `SELECT`, `WHERE`, `GROUP BY` | `position`, `match`, `extract`, `toStartOfHour` |
+| Di aggregazione | tutte quelle del gruppo | uno per gruppo | `SELECT`, `HAVING`, `ORDER BY` | `count`, `sum`, `uniq`, `quantiles` |
+| Aggregazione con `-If` | quelle del gruppo che rispettano la condizione | uno per gruppo | come sopra | `countIf`, `avgIf`, `uniqIf` |
+
+## Una query che soddisfa un criterio: stringhe e WHERE
+
+Un criterio tipico: le richieste al checkout finite con un errore del server tra le 14:00 e le 14:30, esclusi i bot. Ogni parte della frase diventa una condizione unita alle altre con `AND`. La parte difficile è l'ultima, perché «esclusi i bot» non è una colonna: va ricavata dallo user agent con una funzione sulle stringhe.
+
+ClickHouse ha diverse funzioni per cercare un pezzo di testo, e hanno contratti diversi ([funzioni di ricerca nelle stringhe](https://clickhouse.com/docs/reference/functions/regular-functions/string-search-functions)). `position(testo, ago)` restituisce la posizione in byte, contando da 1, della prima occorrenza, oppure 0 se non la trova: come condizione si scrive quindi `position(...) > 0`. `positionCaseInsensitive` fa lo stesso ignorando maiuscole e minuscole. `LIKE` confronta con un modello in cui `%` vale qualunque sequenza di caratteri e `_` un carattere solo, e distingue le maiuscole; `ILIKE` è la sua versione che non le distingue. `match(testo, regex)` restituisce 1 se l'espressione regolare trova una corrispondenza, con la sintassi della libreria RE2 e senza ancoraggio: se vuoi l'intera stringa servono `^` e `$`.
+
+```sql
+-- Le funzioni regolari restituiscono un valore per riga.
+SELECT DISTINCT
+    url,
+    position(url, 'scarpe') AS pos,
+    positionCaseInsensitive(url, 'scarpe') AS pos_ci,
+    url LIKE '%scarpe%' AS con_like,
+    url ILIKE '%scarpe%' AS con_ilike
+FROM web.accessi
+WHERE startsWith(url, '/cerca')
+ORDER BY url;
+```
+
+Le cinque ricerche distinte mostrano la differenza in una riga ciascuna. `/cerca?q=scarpe` ha `pos` 10, perché la parola comincia al decimo byte. `/cerca?q=Scarpe` e `/cerca?q=SCARPE` hanno `pos` 0 e `con_like` 0, ma `pos_ci` 10 e `con_ilike` 1. Se il criterio dice «le ricerche di scarpe» e l'utente può scrivere come vuole, la funzione giusta è quella che ignora le maiuscole.
+
+Adesso il criterio completo dell'esempio.
+
+```sql
+-- Checkout, errori 5xx, 14:00-14:30, esclusi i bot.
+SELECT count() AS errori_umani
+FROM web.accessi
+WHERE url = '/checkout'
+  AND stato >= 500
+  AND ts >= '2026-11-02 14:00:00' AND ts < '2026-11-02 14:30:00'
+  AND NOT match(user_agent, '(?i)bot');
+
+-- Tre modi di riconoscere i bot, stesso risultato su questi dati.
+SELECT
+    countIf(match(user_agent, '(?i)bot')) AS con_match,
+    countIf(positionCaseInsensitive(user_agent, 'bot') > 0) AS con_position,
+    countIf(user_agent ILIKE '%bot%') AS con_ilike
+FROM web.accessi;
+```
+
+Gli errori umani sono 142. Senza la condizione sui bot sarebbero 156: 14 richieste di crawler, che in un'analisi dell'incidente non vuoi. Il prefisso `(?i)` dice a RE2 di ignorare le maiuscole, e così la stessa espressione prende `Googlebot` e `bingbot`. Le tre forme della seconda query contano tutte 28.940 richieste di bot. Quando il criterio è una sottostringa fissa, `position` e `LIKE '%ago%'` sono le più semplici, e per i modelli della forma `%ago%` la documentazione dice che `LIKE` è veloce quanto `position`. L'espressione regolare serve quando il modello ha una struttura: cifre, alternative, ancoraggi.
+
+Due trappole dei modelli. In `LIKE` il punto interrogativo è un carattere qualunque, quindi `'/cerca?q=%'` cerca proprio quel testo; in `match` lo stesso `?` significa «opzionale» e va scritto `\?`. In `LIKE` invece sono `%` e `_` a essere speciali: per cercare un trattino basso vero lo precedi con una barra rovesciata, che dentro una stringa SQL si scrive doppia.
+
+### extract: un pezzo di testo diventa una colonna
+
+`extract(testo, regex)` restituisce la prima corrispondenza dell'espressione, oppure la stringa vuota se non c'è. Se l'espressione ha un gruppo tra parentesi, restituisce solo il gruppo. È la funzione che trasforma un campo di testo in una chiave per raggruppare.
+
+```sql
+-- Con il gruppo tra parentesi extract restituisce solo le cifre.
+SELECT extract(user_agent, 'Chrome/([0-9]+)') AS versione_chrome, count() AS richieste
+FROM web.accessi
+WHERE versione_chrome != ''
+GROUP BY versione_chrome
+ORDER BY versione_chrome;
+
+-- L'id del prodotto, convertito in numero, e i tre prodotti più visti.
+SELECT toUInt32(extract(url, '^/prodotti/([0-9]+)$')) AS id_prodotto, count() AS viste
+FROM web.accessi
+WHERE match(url, '^/prodotti/[0-9]+$')
+GROUP BY id_prodotto
+ORDER BY viste DESC, id_prodotto
+LIMIT 3;
+```
+
+Chrome 130 ha 57.960 richieste e Chrome 131 ne ha 116.944. Senza le parentesi l'espressione restituirebbe `Chrome/130`, con il prefisso. Il prodotto più visto è il 188 con 180 viste, poi il 174 e il 495 con 177 ciascuno: il secondo criterio di ordinamento, `id_prodotto`, rende stabile il pareggio, e in un task d'esame è il dettaglio che fa coincidere il tuo risultato con quello atteso. Nota anche che il `WHERE` della prima query usa l'alias `versione_chrome` definito nel `SELECT`: in ClickHouse si può, in molti altri database no.
+
+## Funzioni sul tempo: arrotondare un istante al suo intervallo
+
+Per raggruppare nel tempo non si raggruppa per `ts`, che ha un valore per secondo, ma per l'inizio dell'intervallo in cui cade. Le funzioni che arrotondano verso il basso sono funzioni regolari: prendono un istante e restituiscono un istante ([funzioni su date e ore](https://clickhouse.com/docs/reference/functions/regular-functions/date-time-functions)).
+
+```sql
+SELECT
+    toDateTime('2026-11-02 14:37:52') AS t,
+    toStartOfInterval(t, INTERVAL 15 MINUTE) AS quarto_d_ora,
+    toStartOfFifteenMinutes(t) AS stesso_quarto,
+    toStartOfHour(t) AS ora,
+    toDate(t) AS giorno,
+    toStartOfInterval(t, INTERVAL 5 MINUTE) AS cinque_minuti,
+    toStartOfInterval(toDateTime('2026-11-02 23:37:52'), INTERVAL 5 HOUR) AS cinque_ore;
+```
+
+L'istante 14:37:52 cade nel quarto d'ora delle 14:30, nell'ora delle 14:00, nel giorno 2026-11-02 e nel bucket di cinque minuti delle 14:35. `toStartOfFifteenMinutes` è la scorciatoia con nome di `toStartOfInterval(t, INTERVAL 15 MINUTE)`, e dà lo stesso risultato. `toDate` qui fa da arrotondamento al giorno, e restituisce un `Date` invece di un `DateTime`.
+
+L'ultima colonna è il dettaglio da conoscere. La documentazione dice che gli intervalli in ore si calcolano sempre a partire dalla mezzanotte del giorno corrente, quindi i bucket di 5 ore sono 00:00, 05:00, 10:00, 15:00 e 20:00, e l'istante 23:37:52 cade nel bucket delle 20:00. L'ultimo bucket della giornata dura solo quattro ore, perché 24 non è un multiplo di 5. Con intervalli di 1, 2, 3, 4, 6, 8 o 12 ore la giornata si divide in parti uguali e il problema non si vede. Per un allineamento diverso `toStartOfInterval` accetta un terzo argomento, l'origine da cui contare.
+
+## Funzioni di aggregazione e combinatori -If
+
+Una funzione di aggregazione prende tutte le righe di un gruppo e restituisce un valore. Senza `GROUP BY` il gruppo è la tabella intera. Con `GROUP BY` la chiave può essere una colonna o un'espressione calcolata con una funzione regolare, e il criterio di raggruppamento del task diventa proprio quell'espressione. Qui la sezione del sito si ricava dall'URL con `extract(url, '^/[a-z]*')`: la parte dopo la prima barra fino al carattere che non è una lettera.
+
+```sql
+SELECT
+    extract(url, '^/[a-z]*') AS sezione,
+    count() AS richieste,
+    min(durata_ms) AS minima,
+    max(durata_ms) AS massima,
+    round(avg(durata_ms), 1) AS media,
+    sum(durata_ms) AS tempo_totale_ms,
+    countIf(stato >= 500) AS errori_5xx,
+    round(countIf(stato >= 500) * 100 / count(), 2) AS errori_pct
+FROM web.accessi
+GROUP BY sezione
+ORDER BY richieste DESC;
+```
+
+| Sezione | Richieste | Media (ms) | Errori 5xx | Errori % |
+|---|---:|---:|---:|---:|
+| `/` | 87.259 | 164,2 | 842 | 0,96 |
+| `/prodotti` | 72.711 | 159,1 | 719 | 0,99 |
+| `/cerca` | 43.728 | 162,8 | 406 | 0,93 |
+| `/carrello` | 43.105 | 162,5 | 457 | 1,06 |
+| `/api` | 23.288 | 160,4 | 218 | 0,94 |
+| `/checkout` | 20.485 | 162,2 | 363 | 1,77 |
+
+Il checkout ha quasi il doppio della percentuale di errori delle altre sezioni, ed è l'incidente delle 14:00 che si vede anche nel totale del giorno. La percentuale è calcolata in una riga: 363 × 100 / 20.485 = 1,77%.
+
+Quella riga mostra perché esistono i combinatori. Il suffisso `-If` si attacca a qualunque funzione di aggregazione e aggiunge un argomento, la condizione: la funzione considera solo le righe per cui vale ([combinatori](https://clickhouse.com/docs/reference/functions/aggregate-functions/combinators)). Con un `WHERE stato >= 500` avresti contato gli errori, ma perso il denominatore, perché il `WHERE` toglie le righe prima dell'aggregazione e quindi per tutte le funzioni della query. Con `countIf` numeratore e denominatore stanno nella stessa scansione. Se la condizione non è mai vera, la funzione restituisce il valore di default del tipo, di solito zero. La media fa eccezione: su nessuna riga `avg` vale `nan`, e la documentazione propone `avgOrDefaultIf` quando serve uno zero.
+
+```sql
+-- Più aggregati condizionati, una sola lettura della tabella.
+SELECT
+    count() AS richieste,
+    countIf(stato >= 500) AS errori_5xx,
+    round(avgIf(durata_ms, stato = 200), 1) AS media_ok,
+    round(avgIf(durata_ms, stato = 500), 1) AS media_errori,
+    sumIf(durata_ms, metodo = 'POST') AS tempo_post_ms,
+    uniqIf(id_visitatore, NOT match(user_agent, '(?i)bot')) AS visitatori_umani
+FROM web.accessi;
+```
+
+Su 290.576 richieste gli errori 5xx sono 3.005, la durata media è 162,1 ms per le risposte 200 e 160,7 ms per le 500, i visitatori umani stimati sono 145.868. Per filtrare i gruppi dopo l'aggregazione, invece, la clausola è `HAVING`: `HAVING errori_5xx > 100` tiene solo i gruppi con più di cento errori, cosa che il `WHERE` non può fare perché lavora prima che i gruppi esistano.
+
+## Quantili: mediana, p95 e p99
+
+La media di una durata è il numero meno utile da mostrare quando la distribuzione ha una coda. La domanda giusta è un'altra: qual è la durata sotto la quale sta il 50% delle richieste, il 95%, il 99%? Sono i quantili, e ClickHouse ne ha una famiglia ([quantile](https://clickhouse.com/docs/reference/functions/aggregate-functions/quantile)). `quantile(0.95)(x)` ha il livello tra le prime parentesi e la colonna tra le seconde; senza livello calcola la mediana, come `median(x)`. `quantiles(0.5, 0.95, 0.99)(x)` calcola più livelli in una passata e restituisce un array: la documentazione la raccomanda al posto di più `quantile` separati nella stessa query, che non condividono lo stato interno.
+
+```sql
+SELECT
+    round(avg(durata_ms), 1) AS media,
+    median(durata_ms) AS mediana,
+    quantiles(0.5, 0.95, 0.99)(durata_ms) AS stimati,
+    quantilesExact(0.5, 0.95, 0.99)(durata_ms) AS esatti,
+    countIf(durata_ms >= 1500) AS lente
+FROM web.accessi;
+```
+
+La media è 162 ms, la mediana 112 ms, il p95 193 ms e il p99 stimato 2.856,89 ms. Sono 5.662 le richieste sopra 1,5 secondi, l'1,9% del totale, e la media non lo dice: la stessa media di 162 ms la darebbe un sito in cui tutte le richieste durano 162 ms. La mediana dice che la richiesta tipica è veloce, il p99 dice che una su cento è lenta in modo grave.
+
+`quantile` non è esatto. La documentazione dice che usa un campionamento a riserva fino a 8.192 valori con un generatore casuale, e che il risultato non è deterministico. Qui la stima e il valore esatto di `quantilesExact` coincidono quasi sulla mediana e sul p95 (112 contro 111, 193 contro 194), ma sul p99 differiscono di 2.856,89 − 2.748 = 108,89 ms, cioè circa il 4%: la coda è la parte della distribuzione in cui un campione di 8.192 valori ha meno osservazioni. `quantileExact` tiene in memoria tutti i valori, e per un p99 da confrontare con una soglia è la scelta più sicura finché la memoria lo permette. In chDB, rieseguendo la query, la stima è uscita uguale; su un server con più thread può cambiare di poco da un'esecuzione all'altra, e un task d'esame che chiede un valore preciso va risolto con la variante esatta.
+
+## uniq contro uniqExact: quanto sbaglia la stima
+
+Contare i valori distinti è l'aggregazione più costosa da fare in modo esatto, perché bisogna ricordare ogni valore visto. `uniqExact` lo fa, e la documentazione avverte che il suo stato cresce senza limite con il numero di valori distinti ([uniqExact](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqExact)). `uniq` usa un algoritmo di campionamento adattivo: tiene un campione degli hash dei valori, fino a 65.536, e da quel campione stima il totale ([uniq](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniq)). La documentazione lo raccomanda in quasi tutti gli scenari. Anche `count(DISTINCT x)` esiste, e viene eseguito con la funzione scelta dall'impostazione `count_distinct_implementation`, che di default è `uniqExact` ([count](https://clickhouse.com/docs/reference/functions/aggregate-functions/count)).
+
+La domanda pratica è quanto sbaglia `uniq` sui tuoi dati, e la risposta si misura.
+
+```sql
+-- Il giorno intero: oltre 65.536 valori distinti.
+SELECT
+    uniqExact(id_visitatore) AS esatti,
+    uniq(id_visitatore) AS stimati,
+    uniq(id_visitatore) - uniqExact(id_visitatore) AS differenza,
+    round((uniq(id_visitatore) - uniqExact(id_visitatore)) * 100 / uniqExact(id_visitatore), 4) AS errore_pct,
+    count(DISTINCT id_visitatore) AS count_distinct
+FROM web.accessi;
+
+-- I quarti d'ora: poche migliaia di visitatori ciascuno.
+SELECT
+    count() AS bucket,
+    countIf(stimati != esatti) AS bucket_diversi
+FROM
+(
+    SELECT
+        toStartOfInterval(ts, INTERVAL 15 MINUTE) AS quarto,
+        uniqExact(id_visitatore) AS esatti,
+        uniq(id_visitatore) AS stimati
+    FROM web.accessi
+    GROUP BY quarto
+);
+
+-- Lo stesso confronto su insiemi di dimensione nota.
+SELECT uniq(number) AS stimati, round((uniq(number) - 100000) * 100 / 100000, 3) AS errore_pct FROM numbers(100000);
+SELECT uniq(number) AS stimati, round((uniq(number) - 1000000) * 100 / 1000000, 3) AS errore_pct FROM numbers(1000000);
+SELECT uniq(number) AS stimati, round((uniq(number) - 10000000) * 100 / 10000000, 3) AS errore_pct FROM numbers(10000000);
+```
+
+L'esempio svolto, con i numeri del runner. Sul giorno intero i visitatori esatti sono 153.073 e quelli stimati 153.062. La differenza è 153.062 − 153.073 = −11 visitatori, e l'errore percentuale è −11 / 153.073 × 100 = −0,0072%. `count(DISTINCT id_visitatore)` restituisce 153.073, cioè il valore esatto, come previsto dal default. Sui 93 quarti d'ora con dati, invece, i bucket in cui stima ed esatto differiscono sono 0: ogni quarto d'ora ha circa 3.000 visitatori, molti meno dei 65.536 hash che il campione può tenere, e quindi la stima li vede tutti.
+
+La terza parte mette l'errore in scala, su insiemi di cui sai già il numero di distinti. Su 100.000 valori `uniq` stima 100.315, +0,315%; su 1.000.000 stima 1.001.943, +0,194%; su 10.000.000 stima 9.983.940, −0,161%. L'errore è piccolo, di segno variabile, e dipende dai dati: sui visitatori era più di quaranta volte più piccolo che sui primi 100.000 interi. Per una dashboard un errore sotto lo 0,5% è irrilevante; per una riconciliazione o un task che chiede «il numero esatto» la funzione è `uniqExact`.
+
+## GROUP BY a intervalli di tempo con WITH FILL
+
+Un bucket di tempo è un `GROUP BY` su una chiave calcolata con una funzione di arrotondamento. La query del grafico dell'apertura, ristretta alle tre ore intorno al buco, è questa.
+
+```sql
+-- Richieste per quarto d'ora tra le 02:00 e le 05:00.
+SELECT
+    toStartOfInterval(ts, INTERVAL 15 MINUTE) AS quarto,
+    count() AS richieste
+FROM web.accessi
+WHERE ts >= '2026-11-02 02:00:00' AND ts < '2026-11-02 05:00:00'
+GROUP BY quarto
+ORDER BY quarto;
+
+-- Gli stessi bucket, con quelli vuoti riempiti a zero.
+SELECT
+    toStartOfInterval(ts, INTERVAL 15 MINUTE) AS quarto,
+    count() AS richieste
+FROM web.accessi
+WHERE ts >= '2026-11-02 02:00:00' AND ts < '2026-11-02 05:00:00'
+GROUP BY quarto
+ORDER BY quarto WITH FILL
+    FROM toDateTime('2026-11-02 02:00:00')
+    TO toDateTime('2026-11-02 05:00:00')
+    STEP INTERVAL 15 MINUTE;
+```
+
+Tre ore sono 180 / 15 = 12 quarti d'ora, ma la prima query restituisce 9 righe: dopo le 02:45, con 3.165 richieste, viene subito 03:45 con 3.176. Un grafico a linee unisce i due punti e il buco sparisce. La seconda query restituisce 12 righe, e le tre righe delle 03:00, 03:15 e 03:30 hanno `richieste` uguale a 0.
+
+`WITH FILL` lavora dopo il raggruppamento, sull'ordinamento ([ORDER BY e WITH FILL](https://clickhouse.com/docs/reference/statements/select/order-by)). Aggiunge le righe che mancano nella sequenza della colonna ordinata, a passi di `STEP`; le altre colonne delle righe aggiunte prendono il valore di default del tipo, quindi 0 per un conteggio. Senza `STEP` il passo è di un secondo per un `DateTime`, e la query produrrebbe migliaia di righe. Senza `FROM` e `TO` il riempimento va dal primo all'ultimo valore presente nel risultato, quindi un buco all'inizio o alla fine dell'intervallo resterebbe invisibile. Il `TO` non è incluso: la guida sul riempimento delle serie temporali lo dice e aggiunge un piccolo margine quando vuole l'estremo ([riempire i buchi delle serie temporali](https://clickhouse.com/docs/guides/use-cases/real-time-analytics/time-series/time-series-filling-gaps)). Qui `TO` vale le 05:00, che è già fuori dall'intervallo, e l'ultima riga è quella delle 04:45.
+
+Sul giorno intero i quarti d'ora con dati sono 93 su 96. Lo stesso schema funziona con ogni granularità: `toStartOfHour(ts)` con `STEP INTERVAL 1 HOUR`, `toDate(ts)` con `STEP INTERVAL 1 DAY` o `STEP 1`. E dentro ogni bucket i combinatori `-If` separano le righe per pagina o per esito, come nella query che segue.
+
+```sql
+-- Ora per ora, il checkout intorno all'incidente.
+SELECT
+    toStartOfHour(ts) AS ora,
+    countIf(url = '/checkout') AS checkout,
+    countIf(url = '/checkout' AND stato >= 500) AS errori_checkout
+FROM web.accessi
+WHERE ts >= '2026-11-02 12:00:00' AND ts < '2026-11-02 17:00:00'
+GROUP BY ora
+ORDER BY ora;
+
+SELECT count() AS quarti_con_dati
+FROM (SELECT toStartOfInterval(ts, INTERVAL 15 MINUTE) AS quarto FROM web.accessi GROUP BY quarto);
+```
+
+Nell'ora delle 14:00 il checkout ha 858 richieste e 159 errori; nelle ore vicine gli errori sono tra 5 e 11. Le [dashboard operative](/course/real-time-analytics/dashboards) del modulo usano proprio questo schema, un bucket per minuto o per quarto d'ora con i buchi resi visibili, e lo leggono da un rollup invece che dalla tabella grezza.
+
+## Tre errori con le aggregazioni a intervalli
+
+### Il buco che il grafico non mostra
+
+**Sintomo:** il grafico è continuo anche nelle ore in cui il servizio era fermo. Nell'esempio, 9 bucket su 12 e una linea che va dritta da 02:45 a 03:45.
+
+**Perché succede:** `GROUP BY` crea un gruppo per ogni valore della chiave che esiste nei dati. Un quarto d'ora senza righe non ha valore, quindi non ha gruppo, e la query non sa che dovrebbe esserci. Sembra ragionevole perché, finché il traffico è continuo, il risultato è identico.
+
+**Come si corregge:** `ORDER BY bucket WITH FILL FROM inizio TO fine STEP intervallo`, con `FROM` e `TO` uguali ai limiti del `WHERE` e `STEP` uguale all'intervallo di `toStartOfInterval`. Un passo diverso dall'intervallo crea righe che non coincidono con nessun bucket.
+
+### Sommare gli unici dei bucket
+
+**Sintomo:** i visitatori del giorno sono quasi il doppio di quelli veri.
+
+**Perché succede:** il conteggio dei distinti non è additivo. Un visitatore che compare in tre ore diverse è un visitatore nel giorno, ma tre nella somma delle ore. Sembra ragionevole perché `count` e `sum` si sommano senza problemi: i totali orari di richieste danno il totale del giorno.
+
+**Come si corregge:** calcola gli unici sul periodo che ti serve, direttamente sulle righe. Se devi partire da aggregati già fatti, salvane lo stato e non il numero, come si fa con le [viste materializzate](/course/real-time-analytics/materialized-views) e `AggregatingMergeTree`.
+
+```sql
+-- Somma degli unici orari contro unici del giorno.
+SELECT
+    (SELECT sum(unici) FROM (SELECT toStartOfHour(ts) AS ora, uniqExact(id_visitatore) AS unici FROM web.accessi GROUP BY ora)) AS somma_orari,
+    (SELECT uniqExact(id_visitatore) FROM web.accessi) AS unici_giorno;
+```
+
+La somma delle 24 ore dà 281.616, gli unici del giorno sono 153.073: 281.616 / 153.073 = 1,84 volte il valore vero. È il primo numero sbagliato dell'apertura.
+
+### La media al posto del quantile
+
+**Sintomo:** la latenza «media» resta bassa mentre gli utenti si lamentano delle pagine lente.
+
+**Perché succede:** la media pesa ogni richiesta allo stesso modo, e il 2% di richieste lente sposta poco il totale. 162 ms contro una mediana di 112 ms è una differenza che nessuno nota; il p99 di 2.748 ms è un altro mondo. Sembra ragionevole perché la media è la prima funzione che viene in mente ed è quella che tutti i grafici mostrano di default.
+
+**Come si corregge:** mostra la mediana e un quantile alto con `quantiles(0.5, 0.95, 0.99)`, e usa `quantilesExact` quando il valore va confrontato con una soglia precisa. Se ti serve anche la media, mettila accanto, non al posto.
+
+## Verifica: query come in un task d'esame
+
+1. Task in stile esame: per ogni ora del 2 novembre restituisci il numero di richieste a `/checkout`, il numero di risposte con stato da 500 in su e la loro percentuale arrotondata a due decimali, solo per le ore con più di 20 errori. Quale query scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Il filtro sulla pagina sta nel `WHERE`, perché vale per ogni riga; quello sul numero di errori sta nell'`HAVING`, perché riguarda il gruppo. Il conteggio degli errori e il totale vengono dalla stessa scansione grazie a `countIf`. Il risultato è una sola ora, le 14:00, con 858 richieste, 159 errori e il 18,53%.
+
+```sql
+SELECT
+    toStartOfHour(ts) AS ora,
+    count() AS richieste,
+    countIf(stato >= 500) AS errori,
+    round(countIf(stato >= 500) * 100 / count(), 2) AS errori_pct
+FROM web.accessi
+WHERE url = '/checkout'
+GROUP BY ora
+HAVING errori > 20
+ORDER BY ora;
+```
+
+</details>
+
+2. Task in stile esame: conta i visitatori unici esatti, esclusi i bot, per intervalli di 30 minuti tra le 02:00 e le 05:00, con gli intervalli vuoti a zero. Quanti intervalli hanno zero visitatori, e perché non sono due?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Il bucket è `toStartOfInterval(ts, INTERVAL 30 MINUTE)` e `WITH FILL` usa lo stesso passo e i limiti del `WHERE`. Escono 6 righe, e solo quella delle 03:00 è a zero: il buco va dalle 03:00 alle 03:45, quindi il bucket delle 03:30 contiene i quindici minuti dalle 03:45 alle 04:00 e non è vuoto. È il motivo per cui la granularità del bucket cambia quello che il grafico mostra.
+
+```sql
+SELECT
+    toStartOfInterval(ts, INTERVAL 30 MINUTE) AS mezz_ora,
+    uniqExactIf(id_visitatore, NOT match(user_agent, '(?i)bot')) AS visitatori_umani
+FROM web.accessi
+WHERE ts >= '2026-11-02 02:00:00' AND ts < '2026-11-02 05:00:00'
+GROUP BY mezz_ora
+ORDER BY mezz_ora WITH FILL
+    FROM toDateTime('2026-11-02 02:00:00')
+    TO toDateTime('2026-11-02 05:00:00')
+    STEP INTERVAL 30 MINUTE;
+```
+
+</details>
+
+3. Task in stile esame: per ogni sezione del sito (la parte dell'URL dopo la prima barra) restituisci mediana e p99 esatti della durata delle sole risposte con stato 200 fatte da browser, non da bot, ordinate per p99 decrescente. Quale query scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+La sezione si ricava con `extract` e diventa la chiave del `GROUP BY`; le due condizioni sulle righe vanno nel `WHERE`. `quantilesExact` calcola i due livelli in una passata e restituisce un array, da cui si prendono gli elementi con l'indice, che in ClickHouse parte da 1. L'ordinamento usa l'alias del p99: in testa c'è `/cerca` con mediana 111 ms e p99 2.822 ms, in fondo `/api` con 2.657 ms.
+
+```sql
+SELECT
+    extract(url, '^/[a-z]*') AS sezione,
+    quantilesExact(0.5, 0.99)(durata_ms) AS q,
+    q[1] AS mediana,
+    q[2] AS p99
+FROM web.accessi
+WHERE stato = 200 AND NOT match(user_agent, '(?i)bot')
+GROUP BY sezione
+ORDER BY p99 DESC;
+```
+
+</details>
+
+4. Task in stile esame: trova i tre prodotti con più visite da Chrome 131, con il numero di visite e il p95 esatto della durata, a parità di visite in ordine di id crescente. Quale query scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+L'id del prodotto è il gruppo catturato da `extract` sull'URL, convertito in numero perché l'ordinamento per id sia numerico e non alfabetico. La versione del browser è un criterio sulle righe e si esprime con `position` o con `LIKE`, perché è una sottostringa fissa. I due criteri di ordinamento risolvono i pareggi, e `LIMIT 3` tiene le prime tre righe: il prodotto 154 con 89 visite, il 451 con 81 e il 481 con 80.
+
+```sql
+SELECT
+    toUInt32(extract(url, '^/prodotti/([0-9]+)$')) AS id_prodotto,
+    count() AS visite,
+    quantileExact(0.95)(durata_ms) AS p95_ms
+FROM web.accessi
+WHERE match(url, '^/prodotti/[0-9]+$')
+  AND position(user_agent, 'Chrome/131') > 0
+GROUP BY id_prodotto
+ORDER BY visite DESC, id_prodotto
+LIMIT 3;
+```
+
+</details>
+
+5. Sui quarti d'ora `uniq` e `uniqExact` hanno dato lo stesso valore in tutti i 93 bucket, sul giorno intero no. Perché, e in quali casi scegli comunque `uniqExact`?
+
+<details>
+<summary>Mostra risposta</summary>
+
+`uniq` tiene un campione di hash fino a 65.536 valori: finché i distinti del gruppo sono meno di così, il campione li contiene tutti e la stima coincide con il conto esatto, salvo collisioni rarissime. Un quarto d'ora ha circa 3.000 visitatori, il giorno 153.073, e lì il campione si sfoltisce e la stima sbaglia di 11 visitatori, lo 0,0072%. Scegli `uniqExact` quando il numero va riconciliato con un altro sistema o quando il task chiede il valore esatto; altrimenti `uniq` costa meno memoria e basta.
+
+</details>

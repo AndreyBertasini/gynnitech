@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione"];
+const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -26,6 +26,12 @@ const OBIETTIVI: Record<string, string[]> = {
         "Insert a Parquet, CSV, or TSV file into a table",
         "Provide minor transformations to columns as they are being inserted",
         "Insert data from one table into another",
+    ],
+    "funzioni-e-aggregazioni": [
+        "Write a query that satisfies a given criteria",
+        "Write a query that uses regular functions",
+        "Write a query that uses aggregate functions",
+        "Use a GROUP BY to compute buckets of aggregated values given a specified timeframe or grouping criteria",
     ],
 };
 
