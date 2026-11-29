@@ -132,7 +132,25 @@ Decisioni:
 - Il dataset taxi ha mance quasi tutte su `CSH` e quasi nulle su `CRE` (colonne poco affidabili): il task d'esame su `s3()` usa distanza e data, non la mancia.
 
 ### clickhouse-ottimizzazione
-Fonti e decisioni: da compilare.
+Lezione di contesto (nessun obiettivo in proprio); la domanda finale ha due task in stile esame su insert con token e su `INSERT … SELECT` deduplicato. Formati e trasformazioni restano in `caricare-dati-file-s3`, linkata.
+
+Fonti verificate (2026-11-29; URL controllati con HTTP 200, gli altri default letti da `system.settings` e `system.merge_tree_settings` di chDB 4.5.1 = ClickHouse 26.11.1.1, che vengono dal sorgente):
+
+- `parts_to_delay_insert` 1000, `parts_to_throw_insert` 3000, `non_replicated_deduplication_window` 0: https://clickhouse.com/docs/reference/settings/merge-tree-settings, https://clickhouse.com/docs/reference/settings/merge-tree-settings/other
+- Lotti da almeno 1.000 righe, idealmente 10.000–100.000, circa un insert al secondo; `async_insert=1, wait_for_async_insert=1` raccomandati: https://clickhouse.com/docs/concepts/best-practices/selecting-an-insert-strategy
+- Insert asincroni: condizioni di flush, timeout adattivo (50–200 ms, cloud 1000), code separate per forma e settings, `wait_for_async_insert = 0` «very risky», deduplicazione degli async insert dalla 26.2, `system.asynchronous_insert_log`: https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts
+- Deduplicazione dei retry (finestra, hash del blocco, `insert_deduplication_token` che vince sul contenuto): https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries
+- `async_insert` default `true` dalla 26.2 («Enable async inserts by default»), `deduplicate_insert` default `enable` dalla 26.2, `deduplicate_insert_select` default `enable_when_possible` dalla 26.1 (`SELECT` stabile = `ORDER BY ALL` e un solo flusso, oppure token), `async_insert_select_as_async_insert` dalla 26.10, `async_insert_max_data_size` 10 MiB (cloud 100 MiB), `async_insert_max_query_number` 450, `max_partitions_per_insert_block` 100: https://github.com/ClickHouse/ClickHouse/blob/v26.11.1.2942-stable/src/Core/Settings.cpp
+- `SYSTEM FLUSH ASYNC INSERT QUEUE`: https://clickhouse.com/docs/reference/statements/system
+- `system.parts`: https://clickhouse.com/docs/reference/system-tables/parts
+
+Decisioni:
+
+- La pagina «selecting an insert strategy» descrive ancora gli insert come sincroni di default, il sorgente 26.11 no: la prosa segue il sorgente, dice che alcune pagine sono indietro e che il caso d'apertura vale prima della 26.2 o con `async_insert = 0`. Tutti gli insert dimostrativi portano `async_insert = 0` esplicito.
+- **chDB diverso dal server:** `async_insert` vale 1 anche in chDB, ma la coda asincrona non è inizializzata: 200 insert con `async_insert = 1, wait_for_async_insert = 1` danno 200 parti da una riga, e `SYSTEM FLUSH ASYNC INSERT QUEUE` fallisce con «Cannot flush asynchronous insert queue because it is not initialized. (BAD_ARGUMENTS)». Dichiarato in prosa; il buffer si verifica su un server.
+- Tenuti dalla versione precedente: conti delle parti, soglie, i tre errori con la demo (1.000 parti, 1.058, 201.000, `TOO_MANY_PARTS` a 116 giorni e all'insert 51), esempio svolto del lotto, writer Python, `misure_v2` con token (2 parti, 50.000 righe per parte).
+- Nuovo: cinque casi di deduplicazione sulla tabella `lotti` (finestra 100), numeri dal runner: 2, 2.002, 3.002, 3.003 con `valore` 1, 3.006 (lotto 5 una riga, lotto 6 due). `CREATE TABLE … AS` copia la finestra: lo prova il task 4, dove la seconda copia è scartata (3 righe).
+- Le tabelle replicate (finestra attiva di default) sono citate senza dettagli: replica fuori dal modulo.
 
 ### funzioni-e-aggregazioni
 Fonti e decisioni: da compilare.
