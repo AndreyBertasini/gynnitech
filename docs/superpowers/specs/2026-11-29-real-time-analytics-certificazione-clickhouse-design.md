@@ -1,7 +1,7 @@
 # Spec: modulo `real-time-analytics` allineato alla ClickHouse Certified Developer
 
 **Data:** 2026-11-29
-**Stato:** bozza, da approvare
+**Stato:** approvata dall'autore il 2026-11-29 (§7 resta aperta)
 **Ambito:** `src/content/corso/real-time-analytics/` (9 lezioni riscritte + 5 nuove), metadati del modulo, un collegamento da `data-warehousing/clickhouse`.
 
 ---
