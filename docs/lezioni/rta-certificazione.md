@@ -22,7 +22,8 @@ Ricostruire da zero, da Git Bash. `<wheel>` è una cartella a piacere; serve un 
 
 ```bash
 # 1. scarico le wheel Linux da Windows (chdb-core pesa circa 185 MB: --timeout alto)
-pip download chdb --timeout 120 --retries 5 \
+pip download "chdb==4.5.1" "chdb-core==26.11.1" "pandas==3.1.1" "pyarrow==26.0.1" \
+  "numpy==2.5.5" "python-dateutil==4.0.0" "tzdata==2026.6" --timeout 120 --retries 5 \
   --platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 \
   --python-version 3.12 --only-binary=:all: -d "<wheel>"
 
@@ -30,7 +31,7 @@ pip download chdb --timeout 120 --retries 5 \
 wsl -e bash -c 'rm -rf ~/chlib; mkdir -p ~/chlib; cd ~/chlib; for f in /mnt/c/<percorso-di-wheel>/*.whl; do python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(\".\")" "$f"; done'
 ```
 
-`/mnt/c/<percorso-di-wheel>` è la stessa cartella `<wheel>` vista da WSL (`C:\Users\...` diventa `/mnt/c/Users/...`).
+La cartella `<wheel>` deve essere vuota prima del download (il ciclo estrae ogni `*.whl` che trova) e alla fine contiene esattamente 7 file. `/mnt/c/<percorso-di-wheel>` è la stessa cartella `<wheel>` vista da WSL (`C:\Users\...` diventa `/mnt/c/Users/...`).
 
 Esecuzione del runner:
 
