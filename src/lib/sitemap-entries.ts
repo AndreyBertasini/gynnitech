@@ -12,7 +12,6 @@ import { execFileSync } from 'node:child_process';
 import { getCollection, type CollectionEntry } from 'astro:content';
 import { SITE_URL } from '../consts';
 import { getPublishedEnPosts } from './i18n-pages';
-import { AUDIT_PATHS } from './clickhouse-audit';
 import { isLessonIndexable, isPostIndexable } from './indexability';
 import { glossaryTerms, termPath } from './glossary';
 
@@ -29,7 +28,6 @@ const STATIC_IT_PAGES: Array<{ path: string; source: string }> = [
   { path: '/cookie-policy/', source: 'src/pages/cookie-policy.astro' },
   { path: '/gdpr/', source: 'src/pages/gdpr.astro' },
   { path: '/course/learning-path/', source: 'src/pages/course/learning-path.astro' },
-  { path: AUDIT_PATHS.it, source: 'src/components/ClickhouseAuditLanding.astro' },
 ];
 
 let shallow: boolean | undefined;
@@ -92,12 +90,10 @@ export const italianSitemapEntries = async (): Promise<SitemapEntry[]> => {
 };
 
 export const englishSitemapEntries = async (): Promise<SitemapEntry[]> => {
-  // Pagine EN scritte a mano (non traduzioni del blog): sempre in sitemap, in coppia hreflang con l'IT.
-  const staticEn = [{ path: AUDIT_PATHS.en, lastmod: gitDate('src/components/ClickhouseAuditLanding.astro') }];
   const published = await getPublishedEnPosts();
-  if (published.length === 0) return staticEn;
+  if (published.length === 0) return [];
   const posts = published.map(({ post, enPath }) => ({ path: enPath, lastmod: blogDate(post) }));
-  return [...staticEn, { path: '/en/blog/', lastmod: latest(posts.map((p) => p.lastmod)) }, ...posts];
+  return [{ path: '/en/blog/', lastmod: latest(posts.map((p) => p.lastmod)) }, ...posts];
 };
 
 const escapeXml = (value: string) =>
