@@ -228,6 +228,7 @@ Decisioni:
 - Refreshable: ora 5, refreshable 210.132 «fedele» e 89.868 «nuovo», incrementale 150.190 e 149.810; un giro rilegge 1.806.500 righe. Tolta la frase «il join è uno snapshot della dimensione», non presente nella documentazione: la prosa usa «le tabelle a destra non fanno scattare la vista».
 - **chDB diverso dal server (dichiarato in prosa):** la coda degli insert asincroni non è attiva, quindi la vista gira su ogni insert senza buffer. Tutto il resto (trigger, deduplicazione, mutazioni, merge, refresh) coincide con la documentazione.
 - Prerequisito passato da `dashboards` (ora order 10) a `funzioni-e-aggregazioni`.
+- Fix di revisione (2026-11-30): `APPEND INCREMENTAL` (ogni refresh legge solo le righe arrivate dal precedente; una sola sorgente `MergeTree`, niente join) verificato su https://clickhouse.com/docs/reference/statements/create/view; colonna raggruppata fuori dalla chiave in `SummingMergeTree` sommata se numerica; task 3 chiede il backfill; risposta 5 limitata alle viste incrementali, con attesa della mutazione; motivo di `async_insert = 0` nella demo.
 
 ### cdc-pattern
 Fonti e decisioni: da compilare.
