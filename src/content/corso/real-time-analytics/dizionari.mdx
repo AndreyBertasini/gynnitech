@@ -1,0 +1,488 @@
+---
+title: "Dizionari: lookup in memoria con dictGet"
+description: >-
+  Definire in ClickHouse un dizionario con CREATE DICTIONARY (PRIMARY KEY, sorgente CLICKHOUSE, layout FLAT, HASHED o COMPLEX_KEY_HASHED, LIFETIME), interrogarlo con dictGet, dictGetOrDefault, dictHas e dictionary(), controllarlo in system.dictionaries e confrontarlo con un JOIN misurato.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 6
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Dizionari: lookup in memoria con dictGet - immagine del modulo Real-time analytics su GinnyTech
+difficulty: intermedio
+duration: 45 min
+prerequisites:
+  - real-time-analytics/clickhouse-fondamenti
+learningObjectives:
+  - Definire un dizionario con CREATE DICTIONARY scegliendo chiave, sorgente ClickHouse, layout e LIFETIME in base alla forma della chiave e a quanto spesso cambia la dimensione
+  - Interrogare un dizionario con dictGet, dictGetOrDefault, dictHas e la funzione dictionary(), e gestire le chiavi che il dizionario non conosce
+  - Diagnosticare un dizionario fermo a una versione vecchia leggendo stato, elementi, memoria e ultimo errore in system.dictionaries
+  - Misurare righe lette e memoria di un dizionario e di un JOIN sulla stessa dimensione, e scegliere tra i due
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-29
+---
+
+Venerdì 27 novembre, Black Friday. Alle 10:00 il marketing pubblica i 2.000 articoli della nuova linea Inverno, che arrivano da un fornitore nuovo con codici da 1.000.001 in su. A mezzogiorno la dashboard del fatturato per categoria dell'ultima ora mette in cima una voce «n/d» con 794.712,22 €, e la linea Inverno non compare. Il marketing conclude che il lancio è fallito. Il dizionario dei prodotti, che la dashboard usa al posto di un JOIN, dovrebbe ricaricarsi ogni quattro-sei minuti, ma da due ore serve il catalogo di prima delle 10:00, e nessuno ha visto un errore.
+
+> **Idea chiave:** un dizionario è una copia in memoria di una tabella chiave-valore, ricaricata a intervalli. `dictGet` costa poco perché legge da quella copia, e sbaglia in silenzio quando la copia è vecchia o la chiave non c'è.
+
+> **Obiettivi d'esame coperti:**
+> - Define and query a Dictionary
+
+## Una voce «n/d» nella dashboard del Black Friday
+
+Il caso è ricostruito con numeri di esempio: un catalogo di 400.000 prodotti più i 2.000 nuovi, due milioni di righe d'ordine in una giornata, tutto generato dal codice della lezione. I numeri sono l'output di chDB 4.5.1, il motore ClickHouse 26.11 in-process per Python, e li ritrovi rieseguendo i blocchi `sql` nell'ordine in cui compaiono.
+
+La dashboard si ricarica ogni minuto. Fino a una settimana prima la sua query univa gli ordini dell'ultima ora al catalogo con un `LEFT JOIN`, e a ogni ricarica ClickHouse rileggeva tutti i prodotti per costruire la tabella di hash del join, anche se le righe dell'ora ne toccano solo una parte. Il dizionario ha tolto quel costo: il catalogo sta già in memoria e `dictGet` cerca solo le chiavi delle righe che hanno passato il filtro.
+
+Il guasto ha tre parti, e ognuna corrisponde a un pezzo della definizione del dizionario. Il layout scelto, `FLAT`, non accetta chiavi da 500.000 in su, quindi ogni ricaricamento dopo le 10:00 fallisce. Un ricaricamento fallito lascia in servizio la versione precedente. E `dictGet` su una chiave che non trova restituisce il valore di default dell'attributo, qui `'n/d'`, senza errore. Per arrivarci servono la sintassi di `CREATE DICTIONARY`, le funzioni di lettura e la tabella `system.dictionaries`.
+
+## Catalogo e ordini di una giornata
+
+Le tabelle sono due. `negozio.prodotti` è la dimensione: un id, un nome, una categoria tra otto e un prezzo. `negozio.ordini` è il flusso dei fatti: istante, prodotto, paese e importo di ogni riga d'ordine. Dopo le 10:00 il 12% delle righe riguarda la linea Inverno. Come nella lezione su [funzioni e aggregazioni](/course/real-time-analytics/funzioni-e-aggregazioni), i valori vengono da `cityHash64(number, 'etichetta')`, così ogni esecuzione dà gli stessi numeri.
+
+```sql
+CREATE DATABASE negozio;
+
+CREATE TABLE negozio.prodotti
+(
+    id_prodotto UInt64,
+    nome String,
+    categoria LowCardinality(String),
+    prezzo Decimal(10, 2)
+)
+ENGINE = MergeTree
+ORDER BY id_prodotto;
+
+-- Il catalogo prima delle 10:00: id da 1 a 400.000.
+INSERT INTO negozio.prodotti
+SELECT
+    number + 1,
+    concat('Articolo ', toString(number + 1)),
+    ['Casa', 'Sport', 'Elettronica', 'Abbigliamento', 'Giardino', 'Libri', 'Giochi', 'Cucina'][cityHash64(number, 'categoria') % 8 + 1],
+    toDecimal64(5 + (cityHash64(number, 'prezzo') % 20000) / 100, 2)
+FROM numbers(400000);
+
+CREATE TABLE negozio.ordini
+(
+    ts DateTime,
+    id_prodotto UInt64,
+    paese LowCardinality(String),
+    importo Decimal(10, 2)
+)
+ENGINE = MergeTree
+ORDER BY ts;
+
+-- Dalle 10:00 il 12% delle righe è della linea Inverno (id da 1.000.001).
+INSERT INTO negozio.ordini
+SELECT
+    ts,
+    if(ts >= '2026-11-27 10:00:00' AND cityHash64(number, 'linea') % 100 < 12,
+       1000001 + cityHash64(number, 'inverno') % 2000,
+       1 + cityHash64(number, 'prodotto') % 400000) AS id_prodotto,
+    ['IT', 'IT', 'IT', 'DE', 'FR', 'ES', 'AT', 'CH', 'GB'][cityHash64(number, 'paese') % 9 + 1] AS paese,
+    toDecimal64(5 + (cityHash64(number, 'importo') % 15000) / 100, 2) AS importo
+FROM
+(
+    SELECT number, toDateTime('2026-11-27 00:00:00') + cityHash64(number, 'ts') % 86400 AS ts
+    FROM numbers(2000000)
+);
+
+SELECT
+    count() AS righe,
+    countIf(id_prodotto > 1000000) AS righe_inverno,
+    countIf(ts >= '2026-11-27 11:00:00' AND ts < '2026-11-27 12:00:00') AS righe_ora,
+    sumIf(importo, ts >= '2026-11-27 11:00:00' AND ts < '2026-11-27 12:00:00') AS fatturato_ora
+FROM negozio.ordini;
+```
+
+Le righe sono 2.000.000, di cui 139.791 della linea Inverno. L'ora tra le 11:00 e le 12:00, quella della dashboard, ha 83.427 righe e 6.681.994,59 € di fatturato. Lo schema mostra dove sta il dizionario rispetto alle due tabelle.
+
+```mermaid
+flowchart LR
+    P["negozio.prodotti (MergeTree)"] -- "caricamento: alla prima lettura, poi ogni LIFETIME" --> D["negozio.prodotti_dict (in memoria)"]
+    O["negozio.ordini"] --> Q["query della dashboard"]
+    D -- "dictGet(id_prodotto)" --> Q
+    D -. "stato, elementi, errori" .-> S["system.dictionaries"]
+```
+
+La freccia tra catalogo e dizionario è l'unico punto in cui i dati nuovi entrano. Tra un caricamento e l'altro il dizionario non vede nulla di quello che succede in `negozio.prodotti`.
+
+## CREATE DICTIONARY clausola per clausola
+
+Questa è la definizione che girava la mattina del Black Friday ([CREATE DICTIONARY](https://clickhouse.com/docs/reference/statements/create/dictionary)).
+
+```sql
+CREATE DICTIONARY negozio.prodotti_dict
+(
+    id_prodotto UInt64,
+    nome String,
+    categoria String DEFAULT 'n/d',
+    prezzo Decimal(10, 2)
+)
+PRIMARY KEY id_prodotto
+SOURCE(CLICKHOUSE(TABLE 'prodotti' DB 'negozio'))
+LAYOUT(FLAT())
+LIFETIME(MIN 240 MAX 360);
+
+SELECT name, value, default FROM system.server_settings WHERE name = 'dictionaries_lazy_load';
+
+-- Appena creato il dizionario è vuoto.
+SELECT name, status, element_count, bytes_allocated FROM system.dictionaries WHERE database = 'negozio';
+
+-- La prima lettura lo carica.
+SELECT dictGet('negozio.prodotti_dict', 'categoria', 1234) AS categoria;
+
+SELECT name, status, element_count, formatReadableSize(bytes_allocated) AS memoria
+FROM system.dictionaries
+WHERE database = 'negozio';
+```
+
+Tra parentesi ci sono la chiave e gli attributi, ciascuno con il suo tipo. `DEFAULT 'n/d'` è il valore che `dictGet` restituisce per quell'attributo quando la chiave non esiste; senza `DEFAULT` è il default del tipo, la stringa vuota per `String` e zero per i numeri. `PRIMARY KEY` dice quale colonna è la chiave. Una chiave sola che si converte in `UInt64` è una chiave semplice; una chiave che non si converte, come una `String`, o fatta di più colonne è una chiave composta e richiede un layout `COMPLEX_KEY_*`.
+
+`SOURCE(CLICKHOUSE(...))` legge da una tabella ClickHouse. `TABLE` e `DB` indicano la tabella; in alternativa `QUERY 'SELECT ...'` legge il risultato di una query, con le colonne associate agli attributi per nome, e non si può combinare con `TABLE` o `WHERE` ([sorgente ClickHouse](https://clickhouse.com/docs/reference/statements/create/dictionary/sources/clickhouse)). Gli esempi della documentazione omettono `HOST` quando la tabella sta sullo stesso server, e la pagina della sorgente dice che con un host locale la query si esegue senza traffico di rete. In ClickHouse Cloud, quando il dizionario non lo crea l'utente `default`, la sorgente deve indicare `USER` e `PASSWORD` di un utente diverso da `default` con `SELECT` sulla tabella, altrimenti `CREATE DICTIONARY` fallisce con `BAD_ARGUMENTS`. In chDB la sorgente locale funziona come sul server: il dizionario si carica e risponde.
+
+`LAYOUT` sceglie la struttura in memoria, e ha una sezione propria più avanti. `LIFETIME(MIN 240 MAX 360)` dice ogni quanto ricaricare: ClickHouse sceglie un istante a caso, con distribuzione uniforme, tra 240 e 360 secondi, per non far arrivare alla sorgente i ricaricamenti di tanti server nello stesso momento ([LIFETIME](https://clickhouse.com/docs/reference/statements/create/dictionary/lifetime)). `LIFETIME(0)` disattiva il ricaricamento periodico.
+
+Le query di controllo mostrano il caricamento pigro. Subito dopo la creazione lo stato è `NOT_LOADED`, con 0 elementi e 0 byte. La prima `dictGet` restituisce `Cucina` per il prodotto 1234, e da quel momento lo stato è `LOADED`, con 400.000 elementi e 36,00 MiB di memoria. Lo decide l'impostazione del server `dictionaries_lazy_load`, che vale 1 sia di default sia in chDB: il dizionario si carica alla prima richiesta, e quella prima query aspetta il caricamento ([system.dictionaries](https://clickhouse.com/docs/reference/system-tables/dictionaries)).
+
+## Leggere un dizionario: dictGet, dictGetOrDefault, dictHas
+
+`dictGet('database.dizionario', 'attributo', chiave)` restituisce il valore di un attributo per una chiave ([funzioni sui dizionari](https://clickhouse.com/docs/reference/functions/regular-functions/ext-dict-functions)). Al posto del nome dell'attributo si può passare una tupla di nomi, e allora il risultato è una tupla. `dictGetOrDefault` aggiunge un quarto argomento, il valore da restituire se la chiave manca, che deve avere il tipo dell'attributo. `dictHas` restituisce 1 se la chiave c'è e 0 se non c'è.
+
+```sql
+-- Più attributi in una chiamata: il risultato è una tupla.
+SELECT dictGet('negozio.prodotti_dict', ('nome', 'categoria'), 42) AS prodotto, prodotto.1 AS nome;
+
+-- Una chiave che il dizionario non ha.
+SELECT
+    dictGet('negozio.prodotti_dict', 'categoria', 1000001) AS con_default_attributo,
+    dictGetOrDefault('negozio.prodotti_dict', 'categoria', 1000001, 'sconosciuta') AS con_default_esplicito,
+    dictHas('negozio.prodotti_dict', 1000001) AS presente;
+
+-- La chiave si converte in UInt64: un numero in una stringa passa, un codice no.
+SELECT dictGet('negozio.prodotti_dict', 'categoria', '1234') AS da_stringa, dictGet('negozio.prodotti_dict', 'categoria', toUInt32(1234)) AS da_uint32;
+
+-- errore atteso: CANNOT_PARSE_TEXT
+SELECT dictGet('negozio.prodotti_dict', 'categoria', 'IT');
+
+-- errore atteso: CANNOT_CONVERT_TYPE
+SELECT dictGet('negozio.prodotti_dict', 'categoria', -1);
+
+-- Il dizionario intero come tabella.
+SELECT * FROM dictionary('negozio.prodotti_dict') ORDER BY id_prodotto LIMIT 3;
+SELECT count() AS elementi FROM negozio.prodotti_dict;
+```
+
+Il prodotto 42 è `('Articolo 42', 'Abbigliamento')`, e `prodotto.1` ne estrae il primo elemento. Per il 1000001, che nel catalogo di prima delle 10:00 non esiste, le tre funzioni dicono la stessa cosa in tre modi: `dictGet` restituisce `n/d`, il `DEFAULT` dell'attributo; `dictGetOrDefault` restituisce `sconosciuta`, il valore passato nella chiamata, che vince sul `DEFAULT`; `dictHas` restituisce 0. È l'unica delle tre che distingue un prodotto senza categoria da un prodotto che non c'è.
+
+La chiave di un dizionario semplice viene convertita in `UInt64`. La stringa `'1234'` e il valore `toUInt32(1234)` danno entrambi `Cucina`; la stringa `'IT'` fallisce con `CANNOT_PARSE_TEXT`, perché non è un numero. Un valore negativo fallisce con `CANNOT_CONVERT_TYPE`.
+
+Le ultime due query leggono il dizionario come una tabella. La funzione `dictionary('negozio.prodotti_dict')` e il nome del dizionario usato direttamente in `FROM` restituiscono le stesse colonne, chiave compresa ([funzione dictionary](https://clickhouse.com/docs/reference/functions/table-functions/dictionary)). Servono per controllare il contenuto, non per le query della dashboard: il conteggio legge tutti i 400.000 elementi.
+
+## LIFETIME e ricaricamento: la fotografia che non si aggiorna
+
+Alle 10:00 i 2.000 articoli Inverno entrano nel catalogo. Nel runner la sessione dura pochi secondi e il ricaricamento periodico non fa in tempo a partire, quindi lo si forza con `SYSTEM RELOAD DICTIONARY`, il comando che la documentazione indica per ricaricare a mano ([SYSTEM](https://clickhouse.com/docs/reference/statements/system)). Sul server, tra le 10:00 e mezzogiorno, lo stesso tentativo sarebbe partito da solo ogni quattro-sei minuti.
+
+```sql
+INSERT INTO negozio.prodotti
+SELECT 1000001 + number, concat('Inverno ', toString(number + 1)), 'Inverno', toDecimal64(39.90 + (number % 5) * 10, 2)
+FROM numbers(2000);
+
+-- errore atteso: ARGUMENT_OUT_OF_BOUND
+SYSTEM RELOAD DICTIONARY negozio.prodotti_dict;
+
+SELECT name, status, element_count, last_exception FROM system.dictionaries WHERE database = 'negozio';
+
+-- La query della dashboard: fatturato per categoria nell'ultima ora.
+SELECT
+    dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) AS categoria,
+    count() AS righe,
+    sum(importo) AS fatturato
+FROM negozio.ordini
+WHERE ts >= '2026-11-27 11:00:00' AND ts < '2026-11-27 12:00:00'
+GROUP BY categoria
+ORDER BY fatturato DESC;
+
+-- Quante righe dell'ora hanno una chiave che il dizionario non conosce.
+SELECT countIf(NOT dictHas('negozio.prodotti_dict', id_prodotto)) AS senza_chiave, count() AS righe
+FROM negozio.ordini
+WHERE ts >= '2026-11-27 11:00:00' AND ts < '2026-11-27 12:00:00';
+```
+
+Il ricaricamento fallisce con `identifier should be less than 500000. (ARGUMENT_OUT_OF_BOUND)`. Poi `system.dictionaries` dice tutto quello che la dashboard nasconde: lo stato è ancora `LOADED`, gli elementi sono ancora 400.000 e `last_exception` contiene quel messaggio. La documentazione di `LIFETIME` descrive proprio questo comportamento: durante un aggiornamento si continua a interrogare la versione vecchia, se l'aggiornamento fallisce l'errore va nel log del server e le query proseguono sulla versione vecchia, e se riesce la versione nuova sostituisce la vecchia in modo atomico.
+
+La query della dashboard dà la voce del caso. «n/d» è in cima con 9.860 righe e 794.712,22 €, seguita da Sport con 753.924,62 €. Il controllo con `dictHas` conferma il conto: 9.860 righe su 83.427 non hanno la chiave nel dizionario, cioè 9.860 / 83.427 = 11,8% delle righe dell'ora, coerente con il 12% della linea Inverno. In fatturato sono 794.712,22 / 6.681.994,59 = 11,9% dell'ora finiti sotto «n/d». Il lancio non era fallito: la linea Inverno era la prima categoria dell'ora, e la dashboard la chiamava con un altro nome.
+
+La correzione cambia il layout. `CREATE OR REPLACE DICTIONARY` sostituisce la definizione mantenendo il nome, così la dashboard non va toccata.
+
+```sql
+CREATE OR REPLACE DICTIONARY negozio.prodotti_dict
+(
+    id_prodotto UInt64,
+    nome String,
+    categoria String DEFAULT 'n/d',
+    prezzo Decimal(10, 2)
+)
+PRIMARY KEY id_prodotto
+SOURCE(CLICKHOUSE(TABLE 'prodotti' DB 'negozio'))
+LAYOUT(HASHED_ARRAY())
+LIFETIME(MIN 240 MAX 360);
+
+SELECT
+    dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) AS categoria,
+    count() AS righe,
+    sum(importo) AS fatturato
+FROM negozio.ordini
+WHERE ts >= '2026-11-27 11:00:00' AND ts < '2026-11-27 12:00:00'
+GROUP BY categoria
+ORDER BY fatturato DESC;
+
+SELECT name, status, type, element_count, formatReadableSize(bytes_allocated) AS memoria, last_exception
+FROM system.dictionaries
+WHERE database = 'negozio';
+```
+
+Con `HASHED_ARRAY` la stessa query mette in cima Inverno, con le stesse 9.860 righe e gli stessi 794.712,22 €, e la voce «n/d» sparisce. Il dizionario ora ha 402.000 elementi, `last_exception` è vuoto e la memoria è 52,00 MiB. Il controllo che sarebbe servito alle 10:05 è una query su `system.dictionaries` con `last_exception != ''`, da mettere tra gli allarmi.
+
+## Layout: FLAT, HASHED e COMPLEX_KEY_HASHED
+
+Il layout decide come il dizionario sta in memoria, e quindi quali chiavi accetta e quanto costa ([layout](https://clickhouse.com/docs/reference/statements/create/dictionary/layouts/overview)). `FLAT` tiene gli attributi in array indicizzati dalla chiave: la ricerca è un accesso diretto, il layout più veloce, ma la chiave è un `UInt64` limitato da `max_array_size`, 500.000 di default, e la memoria è proporzionale alla chiave più grande, non al numero di elementi ([flat](https://clickhouse.com/docs/reference/statements/create/dictionary/layouts/flat)). `HASHED` usa una tabella di hash, accetta qualunque `UInt64` e regge decine di milioni di elementi ([hashed](https://clickhouse.com/docs/reference/statements/create/dictionary/layouts/hashed)). `HASHED_ARRAY` tiene gli attributi in array e una tabella di hash dalle chiavi agli indici, e la guida alle buone pratiche lo indica come default consigliato ([buone pratiche](https://clickhouse.com/docs/concepts/features/dictionaries/best-practices)). Per una chiave che non è un intero, come un codice paese, servono le varianti `COMPLEX_KEY_HASHED` e `COMPLEX_KEY_HASHED_ARRAY`.
+
+```sql
+-- Lo stesso catalogo con altri due layout.
+CREATE DICTIONARY negozio.prodotti_hashed
+(
+    id_prodotto UInt64,
+    nome String,
+    categoria String DEFAULT 'n/d',
+    prezzo Decimal(10, 2)
+)
+PRIMARY KEY id_prodotto
+SOURCE(CLICKHOUSE(TABLE 'prodotti' DB 'negozio'))
+LAYOUT(HASHED())
+LIFETIME(MIN 240 MAX 360);
+
+CREATE DICTIONARY negozio.prodotti_flat_largo
+(
+    id_prodotto UInt64,
+    nome String,
+    categoria String DEFAULT 'n/d',
+    prezzo Decimal(10, 2)
+)
+PRIMARY KEY id_prodotto
+SOURCE(CLICKHOUSE(TABLE 'prodotti' DB 'negozio'))
+LAYOUT(FLAT(MAX_ARRAY_SIZE 2000000))
+LIFETIME(MIN 240 MAX 360);
+
+-- Una chiave String: layout COMPLEX_KEY_*.
+CREATE TABLE negozio.paesi (codice String, nome String, area LowCardinality(String), iva UInt8)
+ENGINE = MergeTree ORDER BY codice;
+
+INSERT INTO negozio.paesi VALUES
+    ('IT', 'Italia', 'UE', 22), ('DE', 'Germania', 'UE', 19), ('FR', 'Francia', 'UE', 20),
+    ('ES', 'Spagna', 'UE', 21), ('AT', 'Austria', 'UE', 20), ('CH', 'Svizzera', 'Extra UE', 8);
+
+CREATE DICTIONARY negozio.paesi_dict
+(
+    codice String,
+    nome String,
+    area String,
+    iva UInt8
+)
+PRIMARY KEY codice
+SOURCE(CLICKHOUSE(TABLE 'paesi' DB 'negozio'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 3600 MAX 7200);
+
+-- Con una chiave composta di una sola colonna la tupla è facoltativa.
+SELECT dictGet('negozio.paesi_dict', 'nome', 'IT') AS senza_tupla, dictGet('negozio.paesi_dict', 'nome', tuple('CH')) AS con_tupla;
+
+SELECT dictGet('negozio.paesi_dict', 'area', paese) AS area, count() AS righe, sum(importo) AS fatturato
+FROM negozio.ordini
+GROUP BY area
+ORDER BY area;
+
+-- Carico i due nuovi dizionari del catalogo, poi confronto la memoria.
+SELECT dictGet('negozio.prodotti_hashed', 'categoria', 1000001) AS h, dictGet('negozio.prodotti_flat_largo', 'categoria', 1000001) AS f;
+
+SELECT name, type, element_count, formatReadableSize(bytes_allocated) AS memoria
+FROM system.dictionaries
+WHERE database = 'negozio'
+ORDER BY bytes_allocated DESC;
+
+SELECT
+    formatReadableSize(sum(data_uncompressed_bytes)) AS non_compressa,
+    formatReadableSize(sum(data_compressed_bytes)) AS compressa
+FROM system.columns
+WHERE database = 'negozio' AND table = 'prodotti';
+```
+
+| Dizionario | Layout | Elementi | Memoria |
+|---|---|---:|---:|
+| `prodotti_dict` del mattino | `FLAT` | 400.000 | 36,00 MiB |
+| `prodotti_flat_largo` | `FLAT(MAX_ARRAY_SIZE 2000000)` | 402.000 | 56,00 MiB |
+| `prodotti_hashed` | `HASHED` | 402.000 | 80,00 MiB |
+| `prodotti_dict` corretto | `HASHED_ARRAY` | 402.000 | 52,00 MiB |
+| `paesi_dict` | `COMPLEX_KEY_HASHED` | 6 | 32,68 KiB |
+
+La tabella si legge per differenze. Alzare `MAX_ARRAY_SIZE` avrebbe risolto il guasto anche restando su `FLAT`, ma i 2.000 elementi nuovi costano 56,00 − 36,00 = 20 MiB, perché l'array ora arriva fino alla chiave 1.002.000 e le posizioni tra 400.001 e 1.000.000 occupano spazio senza contenere nulla. Se il fornitore successivo partisse da 50.000.000, l'array crescerebbe di conseguenza. `HASHED` non dipende dal valore delle chiavi ma qui costa 80,00 MiB; `HASHED_ARRAY` costa 52,00 MiB con le stesse chiavi. La tabella `negozio.prodotti` occupa invece 15,15 MiB non compressa e 4,96 MiB compressa: i dizionari tengono i dati non compressi, e la guida avverte che possono occupare molto più della tabella da cui vengono.
+
+Il dizionario dei paesi mostra la chiave composta. `'IT'` passato direttamente e `tuple('CH')` funzionano entrambi, perché la chiave ha una sola colonna. Raggruppando il giorno per area escono tre righe: UE con 1.554.941 righe, Extra UE con 222.127 e una riga con l'area vuota e 222.932 righe. Sono gli ordini dalla Gran Bretagna, il cui codice `GB` non è nella tabella dei paesi: senza `DEFAULT`, l'attributo `area` vale la stringa vuota.
+
+## dictGet contro JOIN, misurato
+
+La query della dashboard si può scrivere in tre modi, e il runner riporta per ciascuno le righe e i byte letti.
+
+```sql
+-- 1. JOIN con la tabella del catalogo.
+SELECT p.categoria, count() AS righe, sum(o.importo) AS fatturato
+FROM negozio.ordini AS o
+LEFT JOIN negozio.prodotti AS p ON o.id_prodotto = p.id_prodotto
+WHERE o.ts >= '2026-11-27 11:00:00' AND o.ts < '2026-11-27 12:00:00'
+GROUP BY p.categoria
+ORDER BY fatturato DESC;
+
+-- 2. dictGet sulle righe filtrate.
+SELECT dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) AS categoria, count() AS righe, sum(importo) AS fatturato
+FROM negozio.ordini
+WHERE ts >= '2026-11-27 11:00:00' AND ts < '2026-11-27 12:00:00'
+GROUP BY categoria
+ORDER BY fatturato DESC;
+
+-- 3. JOIN con il dizionario, algoritmo direct.
+SELECT d.categoria, count() AS righe, sum(o.importo) AS fatturato
+FROM negozio.ordini AS o
+LEFT ANY JOIN negozio.prodotti_dict AS d ON o.id_prodotto = d.id_prodotto
+WHERE o.ts >= '2026-11-27 11:00:00' AND o.ts < '2026-11-27 12:00:00'
+GROUP BY d.categoria
+ORDER BY fatturato DESC
+SETTINGS join_algorithm = 'direct';
+```
+
+Le tre query restituiscono le stesse nove righe, con Inverno in cima. Il JOIN legge 500.304 righe e 5.584.103 byte; `dictGet` ne legge 98.304 e 1.966.080 byte, e il JOIN con il dizionario lo stesso. Le 98.304 righe sono i 12 granuli da 8.192 che contengono l'ora, 83.427 righe utili, letti grazie a `ORDER BY ts`. Le altre 500.304 − 98.304 = 402.000 righe del JOIN sono tutto il catalogo, riletto per costruire la tabella di hash anche se l'ora tocca solo una parte dei prodotti. Il rapporto è 500.304 / 98.304 = 5,09 volte. Con una ricarica al minuto, il catalogo riletto vale 402.000 × 60 = 24.120.000 righe l'ora solo per rifare la stessa tabella di hash.
+
+La terza forma è il JOIN «direct» della documentazione: quando il lato destro è un dizionario, ClickHouse non costruisce la tabella di hash e fa una ricerca per chiave ([dizionari](https://clickhouse.com/docs/concepts/features/dictionaries)). La pagina sui dizionari lo descrive per il `LEFT ANY JOIN`, con la chiave del join uguale alla chiave del dizionario. È utile quando una query esistente è già scritta come JOIN e la vuoi accelerare senza riscriverla.
+
+Il risparmio ha un prezzo, ed è la memoria: i 52,00 MiB del dizionario restano occupati anche quando nessuno interroga la dashboard, mentre la tabella di hash del JOIN vive solo per la durata della query. Il criterio della guida alle buone pratiche è questo: dizionario per una dimensione che sta in memoria e una chiave già presente nella riga; colonna normale con indici quando filtri su un attributo per gran parte delle righe, perché `dictGet` in un `WHERE` si calcola riga per riga senza indici. E c'è un terzo caso, quando l'attributo deve restare quello del momento dell'evento: un dizionario restituisce sempre il valore di oggi, e la lezione su [ClickHouse nel data warehouse](/course/data-warehousing/clickhouse) mostra il report storico che cambia dopo che una categoria è stata rinominata.
+
+## Tre errori con i dizionari
+
+### Una chiave oltre il limite di FLAT
+
+**Sintomo:** il dizionario smette di vedere i dati nuovi della sorgente, senza errori nelle query. È il caso d'apertura.
+
+**Perché succede:** `FLAT` rifiuta una chiave da `max_array_size` in su, quindi il ricaricamento fallisce con `ARGUMENT_OUT_OF_BOUND` e resta in servizio la versione precedente. Sembra ragionevole perché i codici fino a quel giorno stavano tutti sotto 500.000, e il limite non si vede finché non arriva la prima chiave più grande.
+
+**Come si corregge:** `HASHED_ARRAY` o `HASHED` per chiavi che non controlli tu, e un allarme su `system.dictionaries` quando `last_exception` non è vuoto. `FLAT` resta la scelta giusta per chiavi piccole, dense e che crescono di uno alla volta.
+
+### La chiave mancante che diventa una categoria
+
+**Sintomo:** nei totali compare una voce vuota o «n/d» che nessuno ha mai definito.
+
+**Perché succede:** `dictGet` su una chiave assente restituisce il default dell'attributo, e un `GROUP BY` lo tratta come un valore qualunque. Sembra ragionevole perché la somma del fatturato resta giusta, ed è solo la distribuzione a essere sbagliata.
+
+**Come si corregge:** conta le chiavi assenti con `countIf(NOT dictHas(...))` e, se non sono zero, trattale come un'anomalia della pipeline. Con `dictGetOrDefault` scegli un valore che non si confonde con una categoria vera, e lo stesso vale per il `DEFAULT` dell'attributo.
+
+```sql
+-- Le chiavi assenti di oggi, per paese: dovrebbero essere zero.
+SELECT paese, countIf(NOT dictHas('negozio.paesi_dict', paese)) AS senza_chiave
+FROM negozio.ordini
+GROUP BY paese
+HAVING senza_chiave > 0;
+```
+
+Il controllo trova un solo paese, `GB`, con 222.932 righe senza chiave: la riga vuota della sezione sui layout.
+
+### La chiave del tipo sbagliato
+
+**Sintomo:** `dictGet` fallisce con `CANNOT_PARSE_TEXT` o con `CANNOT_CONVERT_TYPE`.
+
+**Perché succede:** la chiave di un dizionario semplice viene convertita in `UInt64`, e un codice come `'IT'` o un numero negativo non si converte. Sembra ragionevole perché la conversione spesso riesce, e infatti `'1234'` passa: l'errore arriva con il primo valore che non è un intero positivo.
+
+**Come si corregge:** guarda il tipo della chiave in `PRIMARY KEY` prima di scrivere la definizione. Una chiave `String` va in un layout `COMPLEX_KEY_*`, e un id che arriva come stringa si converte con `toUInt64` nella chiamata.
+
+## Verifica: dizionari come in un task d'esame
+
+1. Task in stile esame: crea il dizionario `negozio.listino` con chiave `id_prodotto` e il solo attributo `prezzo`, letto da `negozio.prodotti` con una query, con layout `HASHED` e ricaricamento tra 5 e 10 minuti, poi restituisci il prezzo del prodotto 1000003. Quale codice scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Con `QUERY` la sorgente seleziona solo le colonne che servono, e le associa agli attributi per nome; `LIFETIME` è in secondi. Il prezzo del prodotto 1000003, il terzo della linea Inverno, è 59,90.
+
+```sql
+CREATE DICTIONARY negozio.listino
+(
+    id_prodotto UInt64,
+    prezzo Decimal(10, 2)
+)
+PRIMARY KEY id_prodotto
+SOURCE(CLICKHOUSE(QUERY 'SELECT id_prodotto, prezzo FROM negozio.prodotti'))
+LAYOUT(HASHED())
+LIFETIME(MIN 300 MAX 600);
+
+SELECT dictGet('negozio.listino', 'prezzo', 1000003) AS prezzo;
+```
+
+</details>
+
+2. Task in stile esame: restituisci il fatturato del giorno per area geografica usando `negozio.paesi_dict`, con `'Altro'` per i paesi che il dizionario non conosce, ordinato per fatturato decrescente. Quale query scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+`dictGetOrDefault` mette il valore di ripiego direttamente nella chiamata, e la chiave `String` si passa senza tupla perché ha una sola colonna. Escono tre righe: UE in testa, poi Altro, cioè la Gran Bretagna, e Extra UE.
+
+```sql
+SELECT
+    dictGetOrDefault('negozio.paesi_dict', 'area', paese, 'Altro') AS area,
+    sum(importo) AS fatturato
+FROM negozio.ordini
+GROUP BY area
+ORDER BY fatturato DESC;
+```
+
+</details>
+
+3. Task in stile esame: per ogni dizionario del database `negozio` mostra nome, stato, layout, numero di elementi, memoria leggibile e ultimo errore, dal più pesante al più leggero. Quale query scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Tutto sta in `system.dictionaries`, filtrata per database; `formatReadableSize` rende leggibili i byte. In testa c'è `prodotti_hashed` con 80,00 MiB, in fondo `paesi_dict` con 32,68 KiB. `listino`, con un solo attributo, occupa 16,00 MiB per le stesse 402.000 chiavi. Un dizionario mai interrogato comparirebbe come `NOT_LOADED` con 0 byte.
+
+```sql
+SELECT name, status, type, element_count, formatReadableSize(bytes_allocated) AS memoria, last_exception
+FROM system.dictionaries
+WHERE database = 'negozio'
+ORDER BY bytes_allocated DESC;
+```
+
+</details>
+
+4. Task in stile esame: elenca dal dizionario dei paesi codice, nome e IVA dei paesi con IVA almeno del 20%, dall'IVA più alta. Quale query scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+La funzione `dictionary()` espone il dizionario come una tabella, quindi si filtra e si ordina con le clausole normali. Il secondo criterio di ordinamento rende stabile il pareggio tra Francia e Austria: escono IT con 22, ES con 21, AT e FR con 20.
+
+```sql
+SELECT codice, nome, iva
+FROM dictionary('negozio.paesi_dict')
+WHERE iva >= 20
+ORDER BY iva DESC, codice;
+```
+
+</details>
+
+5. Un nuovo fornitore userà codici prodotto da 50.000.000 in su, e il catalogo resterà sotto il mezzo milione di articoli. Quale layout scegli per il dizionario del catalogo, e che cosa aggiungi al monitoraggio?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Un layout di hash, `HASHED_ARRAY` o `HASHED`, perché la memoria dipende dal numero di elementi e non dal valore delle chiavi. `FLAT` richiederebbe `MAX_ARRAY_SIZE` oltre 50 milioni e un array grande quanto la chiave massima, quasi tutto vuoto. Al monitoraggio aggiungi un controllo su `system.dictionaries` per `last_exception` non vuoto e uno sulle chiavi assenti con `dictHas`, perché nessuno dei due guasti produce un errore nelle query.
+
+</details>

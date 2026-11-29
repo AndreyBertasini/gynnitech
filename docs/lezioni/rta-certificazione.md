@@ -177,7 +177,29 @@ Decisioni:
 - Fix di revisione: `positionCaseInsensitive` ignora le maiuscole solo per l'ASCII (`'CITTÀ'`/`'città'` → 0, `positionCaseInsensitiveUTF8` → 1, dal runner); terzo argomento di `toStartOfInterval` origine o fuso orario, fuso anche per `toStartOfHour`/`toDate` (pagina date-time); GROUP BY a due chiavi (ora, sezione): checkout 14:00 858 richieste e 159 errori, carrello 18–20 errori l'ora. La lezione `dashboards` raggruppa per minuto da un rollup, senza `WITH FILL`: la prosa dice solo questo.
 
 ### dizionari
-Fonti e decisioni: da compilare.
+Passo preliminare (2026-11-30): chDB 4.5.1 carica un dizionario con sorgente `CLICKHOUSE(TABLE … DB …)` e `CLICKHOUSE(QUERY …)` locale, con layout `FLAT`, `HASHED`, `HASHED_ARRAY` e `COMPLEX_KEY_HASHED`; `dictGet`, `dictGetOrDefault`, `dictHas`, `dictionary()`, `SELECT` dal nome del dizionario, `SYSTEM RELOAD DICTIONARY`, `CREATE OR REPLACE DICTIONARY`, il JOIN `direct` e `system.dictionaries` funzionano. Tutti i blocchi della lezione sono quindi `sql` eseguiti; il runner non scrive file.
+
+Fonti verificate (Context7 `/clickhouse/clickhouse-docs` e clickhouse.com/docs, pagine `.md` lette il 2026-11-30, URL con HTTP 200 dopo i redirect):
+
+- Sintassi `CREATE [OR REPLACE] DICTIONARY … PRIMARY KEY … SOURCE … LAYOUT … LIFETIME`, attributi con `DEFAULT`: https://clickhouse.com/docs/reference/statements/create/dictionary
+- Sorgente ClickHouse (`host` locale senza rete, `db`, `table`, `where`, `query` con colonne associate per nome, `table`/`where` non combinabili con `query`; in Cloud `user` e `password` di un utente diverso da `default`, altrimenti `BAD_ARGUMENTS`): https://clickhouse.com/docs/reference/statements/create/dictionary/sources/clickhouse
+- `LIFETIME(MIN … MAX …)` con istante casuale uniforme, `LIFETIME(0)` senza ricaricamento, versione vecchia interrogabile durante l'aggiornamento, errore nel log e versione vecchia in servizio se l'aggiornamento fallisce, sostituzione atomica, `invalidate_query` e `update_field`: https://clickhouse.com/docs/reference/statements/create/dictionary/lifetime
+- Layout: https://clickhouse.com/docs/reference/statements/create/dictionary/layouts/overview; `flat` (chiave `UInt64`, `max_array_size` 500.000, memoria proporzionale alla chiave più grande, eccezione se la chiave è più grande, layout più veloce): https://clickhouse.com/docs/reference/statements/create/dictionary/layouts/flat; `hashed` (decine di milioni di elementi) e `complex_key_hashed`: https://clickhouse.com/docs/reference/statements/create/dictionary/layouts/hashed
+- Buone pratiche (`hashed_array` default consigliato, `complex_key_*` per chiavi non convertibili in `UInt64`, dati non compressi in memoria, `dictGet` nel `WHERE` su molte righe senza indici, dizionari al posto dei JOIN su dimensioni piccole): https://clickhouse.com/docs/concepts/features/dictionaries/best-practices
+- Guida ai dizionari (JOIN `direct` con un dizionario a destra, `LEFT ANY JOIN`, `SYSTEM RELOAD DICTIONARY`): https://clickhouse.com/docs/concepts/features/dictionaries
+- `dictGet` (tupla di attributi, chiave semplice `UInt64`, chiave composta di una colonna passabile senza tupla, valore di default se la chiave manca), `dictGetOrDefault`, `dictHas`: https://clickhouse.com/docs/reference/functions/regular-functions/ext-dict-functions
+- Funzione `dictionary()`: https://clickhouse.com/docs/reference/functions/table-functions/dictionary
+- `system.dictionaries` (stati `NOT_LOADED`/`LOADED`/…, `bytes_allocated`, `element_count`, `last_exception`, dizionario pigro `NOT_LOADED` fino al primo uso): https://clickhouse.com/docs/reference/system-tables/dictionaries
+- `SYSTEM RELOAD DICTIONARY`: https://clickhouse.com/docs/reference/statements/system
+
+Decisioni:
+
+- Caso: Black Friday 2026-11-27, catalogo `negozio.prodotti` di 400.000 prodotti (id 1–400.000) più 2.000 della linea Inverno (id da 1.000.001), `negozio.ordini` di 2.000.000 righe con il 12% Inverno dopo le 10:00. Il dizionario `FLAT` caricato prima delle 10:00 fallisce il ricaricamento con `ARGUMENT_OUT_OF_BOUND` («identifier should be less than 500000»); `system.dictionaries` resta `LOADED`, 400.000 elementi, `last_exception` valorizzato, e la dashboard mette 9.860 righe e 794.712,22 € sotto «n/d» (11,9% del fatturato dell'ora, 6.681.994,59 €). Correzione con `CREATE OR REPLACE DICTIONARY … LAYOUT(HASHED_ARRAY())`.
+- **chDB diverso dal server (dichiarato in prosa):** la sessione del runner dura pochi secondi, quindi il ricaricamento periodico di `LIFETIME` non parte e viene forzato con `SYSTEM RELOAD DICTIONARY`. Il comportamento dopo l'errore (versione vecchia in servizio) coincide con quello descritto nella pagina LIFETIME. `dictionaries_lazy_load` vale 1 (default 1) in `system.server_settings` di chDB: stato `NOT_LOADED` fino alla prima `dictGet`, come da documentazione.
+- Memoria misurata (`bytes_allocated`): `FLAT` 400.000 elementi 36,00 MiB; `FLAT(MAX_ARRAY_SIZE 2000000)` 402.000 elementi 56,00 MiB; `HASHED` 80,00 MiB; `HASHED_ARRAY` 52,00 MiB; `COMPLEX_KEY_HASHED` 6 paesi 32,68 KiB; `listino` (`HASHED`, un attributo) 16,00 MiB. Tabella `prodotti`: 15,15 MiB non compressa, 4,96 MiB compressa.
+- Confronto misurato: `LEFT JOIN` con `prodotti` 500.304 righe e 5.584.103 byte letti; `dictGet` e JOIN `direct` con il dizionario 98.304 righe e 1.966.080 byte (12 granuli dell'ora); stesso risultato. I tempi non sono riportati perché variano tra esecuzioni.
+- Chiave: `'1234'` e `toUInt32(1234)` funzionano su una chiave semplice, `'IT'` fallisce con `CANNOT_PARSE_TEXT`, `-1` con `CANNOT_CONVERT_TYPE` (output osservato in chDB). Il codice `GB` non è in `negozio.paesi`: 222.932 righe con area vuota.
+- Link aggiunto in `data-warehousing/clickhouse.mdx` (sezione «Quando una dimensione cambia»); la frase su quella lezione (report storico che cambia dopo una categoria rinominata) è stata confrontata con il suo testo.
 
 ### materialized-views
 Fonti e decisioni: da compilare.

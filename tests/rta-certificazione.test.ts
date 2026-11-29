@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni"];
+const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -33,6 +33,7 @@ const OBIETTIVI: Record<string, string[]> = {
         "Write a query that uses aggregate functions",
         "Use a GROUP BY to compute buckets of aggregated values given a specified timeframe or grouping criteria",
     ],
+    dizionari: ["Define and query a Dictionary"],
 };
 
 /** I 21 obiettivi pubblici dell'esame, nel testo ufficiale in inglese. */
