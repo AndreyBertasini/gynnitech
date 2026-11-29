@@ -174,6 +174,7 @@ Decisioni:
 - Gli errori: buco senza `WITH FILL` (9 bucket su 12), somma degli unici orari (281.616 contro 153.073, 1,84 volte), media contro quantile (162 ms contro p99 2.748 ms). L'errore «media dei p95 dei bucket» non si vede su questi dati (194 contro 194) ed è stato scartato.
 - Le sezioni «Quantili: mediana, p95 e p99» e «GROUP BY a intervalli di tempo con WITH FILL» sono i punti a cui `dashboards` e `anomaly-detection` possono linkare.
 - Comportamento chDB uguale al server per tutto ciò che la lezione usa; il runner non scrive file.
+- Fix di revisione: `positionCaseInsensitive` ignora le maiuscole solo per l'ASCII (`'CITTÀ'`/`'città'` → 0, `positionCaseInsensitiveUTF8` → 1, dal runner); terzo argomento di `toStartOfInterval` origine o fuso orario, fuso anche per `toStartOfHour`/`toDate` (pagina date-time); GROUP BY a due chiavi (ora, sezione): checkout 14:00 858 richieste e 159 errori, carrello 18–20 errori l'ora. La lezione `dashboards` raggruppa per minuto da un rollup, senza `WITH FILL`: la prosa dice solo questo.
 
 ### dizionari
 Fonti e decisioni: da compilare.
