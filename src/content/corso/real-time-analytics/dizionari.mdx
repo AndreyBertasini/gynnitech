@@ -16,7 +16,7 @@ learningObjectives:
   - Definire un dizionario con CREATE DICTIONARY scegliendo chiave, sorgente ClickHouse, layout e LIFETIME in base alla forma della chiave e a quanto spesso cambia la dimensione
   - Interrogare un dizionario con dictGet, dictGetOrDefault, dictHas e la funzione dictionary(), e gestire le chiavi che il dizionario non conosce
   - Diagnosticare un dizionario fermo a una versione vecchia leggendo stato, elementi, memoria e ultimo errore in system.dictionaries
-  - Misurare righe lette e memoria di un dizionario e di un JOIN sulla stessa dimensione, e scegliere tra i due
+  - Misurare righe e byte letti da una query con dictGet e da un JOIN sulla stessa dimensione, insieme alla memoria occupata dal dizionario, e scegliere tra i due
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
@@ -175,7 +175,7 @@ SELECT * FROM dictionary('negozio.prodotti_dict') ORDER BY id_prodotto LIMIT 3;
 SELECT count() AS elementi FROM negozio.prodotti_dict;
 ```
 
-Il prodotto 42 è `('Articolo 42', 'Abbigliamento')`, e `prodotto.1` ne estrae il primo elemento. Per il 1000001, che nel catalogo di prima delle 10:00 non esiste, le tre funzioni dicono la stessa cosa in tre modi: `dictGet` restituisce `n/d`, il `DEFAULT` dell'attributo; `dictGetOrDefault` restituisce `sconosciuta`, il valore passato nella chiamata, che vince sul `DEFAULT`; `dictHas` restituisce 0. È l'unica delle tre che distingue un prodotto senza categoria da un prodotto che non c'è.
+Il prodotto 42 è `('Articolo 42', 'Abbigliamento')`, e `prodotto.1` ne estrae il primo elemento. Per il 1000001, che nel catalogo di prima delle 10:00 non esiste, le tre funzioni dicono la stessa cosa in tre modi: `dictGet` restituisce `n/d`, il `DEFAULT` dell'attributo; `dictGetOrDefault` restituisce `sconosciuta`, il valore passato nella chiamata, che vince sul `DEFAULT`; `dictHas` restituisce 0. È la funzione che risponde direttamente alla domanda «la chiave c'è?», senza un valore sentinella da confrontare.
 
 La chiave di un dizionario semplice viene convertita in `UInt64`. La stringa `'1234'` e il valore `toUInt32(1234)` danno entrambi `Cucina`; la stringa `'IT'` fallisce con `CANNOT_PARSE_TEXT`, perché non è un numero. Un valore negativo fallisce con `CANNOT_CONVERT_TYPE`.
 
@@ -183,7 +183,7 @@ Le ultime due query leggono il dizionario come una tabella. La funzione `diction
 
 ## LIFETIME e ricaricamento: la fotografia che non si aggiorna
 
-Alle 10:00 i 2.000 articoli Inverno entrano nel catalogo. Nel runner la sessione dura pochi secondi e il ricaricamento periodico non fa in tempo a partire, quindi lo si forza con `SYSTEM RELOAD DICTIONARY`, il comando che la documentazione indica per ricaricare a mano ([SYSTEM](https://clickhouse.com/docs/reference/statements/system)). Sul server, tra le 10:00 e mezzogiorno, lo stesso tentativo sarebbe partito da solo ogni quattro-sei minuti.
+Alle 10:00 i 2.000 articoli Inverno entrano nel catalogo. Nel runner la sessione dura pochi secondi e il ricaricamento periodico non fa in tempo a partire, quindi lo si forza con `SYSTEM RELOAD DICTIONARY`, il comando che la documentazione indica per ricaricare a mano ([SYSTEM](https://clickhouse.com/docs/reference/statements/system)). Sul server il primo tentativo dopo le 10:00 parte da solo, a un istante scelto nell'intervallo di `LIFETIME`. Dopo un errore, però, il sorgente di ClickHouse non usa più `LIFETIME`: riprova con un'attesa crescente, `min(600, 5 + random(0, 2^(errori-1)))` secondi, cioè da circa 5 secondi fino a un massimo di 10 minuti ([ExternalLoader.cpp](https://github.com/ClickHouse/ClickHouse/blob/v26.11.1.2942-stable/src/Interpreters/ExternalLoader.cpp), [IExternalLoadable.cpp](https://github.com/ClickHouse/ClickHouse/blob/v26.11.1.2942-stable/src/Interpreters/IExternalLoadable.cpp)). Tra le 10:00 e mezzogiorno i tentativi sono stati molti, tutti falliti e tutti silenziosi per chi guardava la dashboard.
 
 ```sql
 INSERT INTO negozio.prodotti
@@ -365,7 +365,28 @@ Le tre query restituiscono le stesse nove righe, con Inverno in cima. Il JOIN le
 
 La terza forma è il JOIN «direct» della documentazione: quando il lato destro è un dizionario, ClickHouse non costruisce la tabella di hash e fa una ricerca per chiave ([dizionari](https://clickhouse.com/docs/concepts/features/dictionaries)). La pagina sui dizionari lo descrive per il `LEFT ANY JOIN`, con la chiave del join uguale alla chiave del dizionario. È utile quando una query esistente è già scritta come JOIN e la vuoi accelerare senza riscriverla.
 
-Il risparmio ha un prezzo, ed è la memoria: i 52,00 MiB del dizionario restano occupati anche quando nessuno interroga la dashboard, mentre la tabella di hash del JOIN vive solo per la durata della query. Il criterio della guida alle buone pratiche è questo: dizionario per una dimensione che sta in memoria e una chiave già presente nella riga; colonna normale con indici quando filtri su un attributo per gran parte delle righe, perché `dictGet` in un `WHERE` si calcola riga per riga senza indici. E c'è un terzo caso, quando l'attributo deve restare quello del momento dell'evento: un dizionario restituisce sempre il valore di oggi, e la lezione su [ClickHouse nel data warehouse](/course/data-warehousing/clickhouse) mostra il report storico che cambia dopo che una categoria è stata rinominata.
+Il risparmio ha un prezzo, ed è la memoria: i 52,00 MiB del dizionario restano occupati anche quando nessuno interroga la dashboard, mentre la tabella di hash del JOIN vive solo per la durata della query. Il criterio della guida alle buone pratiche è questo: dizionario per una dimensione che sta in memoria e una chiave già presente nella riga; colonna normale con indici quando filtri su un attributo per gran parte delle righe, perché, scrive la guida, `dictGet` in un `WHERE` si calcola riga per riga senza indici.
+
+Questa regola va aggiornata. Dalla 25.12 l'impostazione `optimize_inverse_dictionary_lookup`, attiva di default ([Settings.cpp](https://github.com/ClickHouse/ClickHouse/blob/v26.11.1.2942-stable/src/Core/Settings.cpp)), riscrive un filtro di uguaglianza su `dictGet` in un `IN` sull'insieme delle chiavi che hanno quel valore, calcolato una volta leggendo il dizionario.
+
+```sql
+-- Il catalogo è ordinato per id_prodotto: il filtro riscritto usa l'indice primario.
+EXPLAIN indexes = 1
+SELECT count() FROM negozio.prodotti WHERE dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) = 'Inverno';
+
+EXPLAIN indexes = 1
+SELECT count() FROM negozio.prodotti WHERE dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) = 'Inverno'
+SETTINGS optimize_inverse_dictionary_lookup = 0;
+
+-- Gli ordini sono ordinati per ts: l'indice non aiuta, con o senza riscrittura.
+SELECT count() AS righe_inverno FROM negozio.ordini WHERE dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) = 'Inverno';
+SELECT count() AS righe_inverno FROM negozio.ordini WHERE dictGet('negozio.prodotti_dict', 'categoria', id_prodotto) = 'Inverno'
+SETTINGS optimize_inverse_dictionary_lookup = 0;
+```
+
+Con l'impostazione attiva il piano mostra il filtro `id_prodotto IN` con le 2.000 chiavi della linea Inverno, e l'indice primario lascia 1 granulo su 50; con l'impostazione a 0 il filtro resta `dictGet(...) = 'Inverno'` e i granuli sono 50 su 50. Sugli ordini, ordinati per `ts`, le 139.791 righe Inverno si trovano leggendo comunque tutta la tabella: 2.402.000 righe lette con la riscrittura, 2.000.000 senza, e le 402.000 in più corrispondono agli elementi del dizionario letti per costruire l'insieme. La riscrittura aiuta quindi quando la chiave del dizionario è nella chiave primaria della tabella filtrata, ed è verificata qui solo per un filtro di uguaglianza.
+
+E c'è un terzo caso, quando l'attributo deve restare quello del momento dell'evento: un dizionario restituisce sempre il valore di oggi, e la lezione su [ClickHouse nel data warehouse](/course/data-warehousing/clickhouse) mostra il report storico che cambia dopo che una categoria è stata rinominata.
 
 ## Tre errori con i dizionari
 
@@ -399,7 +420,7 @@ Il controllo trova un solo paese, `GB`, con 222.932 righe senza chiave: la riga 
 
 **Sintomo:** `dictGet` fallisce con `CANNOT_PARSE_TEXT` o con `CANNOT_CONVERT_TYPE`.
 
-**Perché succede:** la chiave di un dizionario semplice viene convertita in `UInt64`, e un codice come `'IT'` o un numero negativo non si converte. Sembra ragionevole perché la conversione spesso riesce, e infatti `'1234'` passa: l'errore arriva con il primo valore che non è un intero positivo.
+**Perché succede:** la chiave di un dizionario semplice viene convertita in `UInt64`, e un codice come `'IT'` o un numero negativo non si converte. Sembra ragionevole perché la conversione spesso riesce, e infatti `'1234'` passa: l'errore arriva con il primo valore che non è un intero non negativo.
 
 **Come si corregge:** guarda il tipo della chiave in `PRIMARY KEY` prima di scrivere la definizione. Una chiave `String` va in un layout `COMPLEX_KEY_*`, e un id che arriva come stringa si converte con `toUInt64` nella chiamata.
 
