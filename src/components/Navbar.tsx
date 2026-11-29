@@ -5,7 +5,8 @@ import { SearchWidget } from './ui/SearchWidget';
 import { LINKEDIN_URL } from '../consts';
 import { currentSiteLanguage, localizedPath, type SiteLanguage } from '../utils/language';
 
-export const Navbar = ({ lang }: { lang?: SiteLanguage }) => {
+// articlesHref: le pagine EN fuori dal blog lo passano quando /en/blog/ non esiste ancora.
+export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHref?: string }) => {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [language, setLanguage] = useState<SiteLanguage>(() => lang ?? currentSiteLanguage());
@@ -51,7 +52,7 @@ export const Navbar = ({ lang }: { lang?: SiteLanguage }) => {
         {/* Desktop Menu */}
         <div className="hidden md:flex items-center gap-8">
           <a href={localHref('/')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">Home</a>
-          <a href={localHref('/blog')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.articles}</a>
+          <a href={articlesHref ?? localHref('/blog')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.articles}</a>
           <a href={localHref('/perche-questo-corso')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.about}</a>
           <a href={localHref('/about')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.profile}</a>
           <SearchWidget language={language} />
@@ -88,7 +89,7 @@ export const Navbar = ({ lang }: { lang?: SiteLanguage }) => {
         <div className="flex flex-col p-6 gap-4">
           <SearchWidget mobile language={language} />
           <a href={localHref('/')} className="text-slate-300 hover:text-white font-medium">Home</a>
-          <a href={localHref('/blog')} className="text-slate-300 hover:text-white font-medium">{copy.articles}</a>
+          <a href={articlesHref ?? localHref('/blog')} className="text-slate-300 hover:text-white font-medium">{copy.articles}</a>
           <a href={localHref('/perche-questo-corso')} className="text-slate-300 hover:text-white font-medium">{copy.about}</a>
           <a href={localHref('/about')} className="text-slate-300 hover:text-white font-medium">{copy.profile}</a>
         </div>
