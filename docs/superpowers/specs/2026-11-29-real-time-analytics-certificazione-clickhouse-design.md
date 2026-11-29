@@ -123,7 +123,7 @@ Ordine proposto (cambiano i valori di `order`, non gli URL). Le nuove lezioni ha
 
 ### Cosa cambia nelle lezioni riscritte
 
-- **Tutte:** in apertura, dopo l'idea chiave, un blockquote breve «Obiettivi d'esame in questa lezione» con i nomi inglesi verbatim (o «nessuno: lezione di contesto»). Almeno una domanda finale scritta come un task d'esame («Create a table that…»), con soluzione SQL nel `<details>`. Fatti e SQL riverificati; esempi che funzionano tenuti.
+- **Tutte:** in apertura, dopo l'idea chiave, un blockquote breve «Obiettivi d'esame coperti» con i nomi inglesi verbatim (o «nessuno: lezione di contesto»). Almeno una domanda finale scritta come un task d'esame («Create a table that…»), con soluzione SQL nel `<details>`. Fatti e SQL riverificati; esempi che funzionano tenuti.
 - **`clickhouse-fondamenti`:** aggiunge `CREATE DATABASE`, tipi (`LowCardinality`, `Nullable` e il suo costo, `Enum`, `DateTime64`, interi stretti), differenza `PRIMARY KEY`/`ORDER BY`; la sezione su indici di salto e projection diventa abbastanza ampia da svolgere entrambi gli obiettivi, con `set` **e** `minmax` e la sintassi `ADD`/`MATERIALIZE`.
 - **`materialized-views`:** aggiunge una MV che copia e trasforma righe senza aggregare (`TO` tabella di destinazione) e mette a confronto `SummingMergeTree` e `AggregatingMergeTree` con `-State`/`-Merge`.
 - **`cdc-pattern`:** resta su `ReplacingMergeTree` (versione, `is_deleted`, `FINAL`); la parte su Collapsing si sposta nella nuova `delete-e-update`, con un rimando.

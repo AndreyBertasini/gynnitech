@@ -18,7 +18,7 @@
 - Frontmatter obbligatorio: `title`, `description` specifica, `module: "Modulo 12: Real-time analytics con ClickHouse"`, `order`, `category: Tecnico`, `binario: "ml-tabellare"`, `formato: "didattica-v2"`, `draft: false`, `duration`, `difficulty`, `prerequisites`, `learningObjectives` (almeno 2), `dateModified: 2026-11-29`. Niente H1 nel corpo.
 - Le 9 lezioni esistenti mantengono URL e `title`. Cambiano corpo, `order`, `dateModified`, `duration` e, se serve, `description`/`learningObjectives`.
 - Ordine finale (`order`): 1 `streaming` · 2 `clickhouse-fondamenti` · 3 `caricare-dati-file-s3` · 4 `clickhouse-ottimizzazione` · 5 `funzioni-e-aggregazioni` · 6 `dizionari` · 7 `materialized-views` · 8 `cdc-pattern` · 9 `delete-e-update` · 10 `dashboards` · 11 `anomaly-detection` · 12 `cheat-sheet` · 13 `caso-studio` · 14 `simulazione-esame`.
-- Ogni lezione, subito dopo l'idea chiave d'apertura, ha un blockquote che inizia con `> **Obiettivi d'esame in questa lezione:**` seguito dai nomi inglesi alla lettera (tabella in Task 1). Le lezioni di contesto scrivono `nessuno, lezione di contesto`.
+- Ogni lezione, subito dopo l'idea chiave d'apertura, ha un blockquote che inizia con `> **Obiettivi d'esame coperti:**` seguito dai nomi inglesi alla lettera (tabella in Task 1). Le lezioni di contesto scrivono `nessuno, lezione di contesto`.
 - L'ultima H2 di ogni lezione contiene almeno una domanda scritta come un task d'esame. Dentro il `<details>` va **prima una frase di prosa e poi** il blocco `sql`, con una riga vuota prima e dopo il fence.
 - Numeri: vengono dall'output del runner chDB, oppure da una fonte con link, oppure sono dichiarati esempio. Il caso d'apertura ha un link oppure la dicitura «caso ricostruito»/«numeri di esempio».
 - Comandi `clickhouse-client` in blocchi `bash`, verificati sulla documentazione ufficiale (Context7 `/clickhouse/clickhouse-docs` o clickhouse.com/docs); quando esiste, accanto c'è l'equivalente SQL eseguibile.
@@ -77,7 +77,7 @@ Expected: exit 0. Se fallisce, annotare blocco e riga nella scheda: è un debito
 // per ogni [slug, obiettivi] di OBIETTIVI:
 test(`${slug}: nomina alla lettera i propri obiettivi d'esame`, () => {
   const testo = leggi(slug);                    // src/content/corso/real-time-analytics/<slug>.mdx
-  const blocco = estraiBloccoObiettivi(testo);  // righe del blockquote che inizia con "> **Obiettivi d'esame in questa lezione:**"
+  const blocco = estraiBloccoObiettivi(testo);  // righe del blockquote che inizia con "> **Obiettivi d'esame coperti:**"
   for (const o of obiettivi) expect(blocco).toContain(o);
 });
 test(`${slug}: contiene almeno un blocco sql`, () => {

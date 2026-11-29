@@ -81,7 +81,28 @@ Note: il README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1
 Fonti e decisioni: da compilare.
 
 ### clickhouse-fondamenti
-Fonti e decisioni: da compilare.
+Fonti verificate (Context7 `/clickhouse/clickhouse-docs` e clickhouse.com/docs, 2026-11-29):
+
+- `CREATE DATABASE [IF NOT EXISTS]`, motore di default `Atomic`: https://clickhouse.com/docs/reference/statements/create/database
+- Indice sparso, un'entrata ogni 8.192 righe (`index_granularity`), chiave primaria non unica: https://clickhouse.com/docs/concepts/core-concepts/primary-indexes, https://clickhouse.com/docs/get-started/quickstarts/creating-tables
+- `PRIMARY KEY` prefisso di `ORDER BY`, uguale a `ORDER BY` se omessa: https://clickhouse.com/docs/concepts/core-concepts/glossary
+- Ordine della chiave (cardinalità crescente, filtri della query dominante): https://clickhouse.com/docs/concepts/best-practices/choosing-a-primary-key
+- Partizione come gestione dei dati, cardinalità sotto 100–1.000: https://clickhouse.com/docs/concepts/best-practices/partitioning-keys
+- Tipi: `LowCardinality` sotto ~10.000 valori, `Nullable` con colonna `UInt8` separata, interi minimi, `DateTime` contro `DateTime64`, `Enum` con validazione all'inserimento: https://clickhouse.com/docs/concepts/best-practices/select-data-type, https://clickhouse.com/docs/reference/data-types/nullable
+- `Enum8` fino a 256 valori in `[-128, 127]`, `Enum16` fino a 65.536; valore non dichiarato rifiutato: https://clickhouse.com/docs/reference/data-types/enum
+- `Decimal(P, S)`: Decimal32 per P 1–9, range `(-10^(P-S), 10^(P-S))`: https://clickhouse.com/docs/reference/data-types/decimal
+- `DateTime64(precisione[, fuso])`: https://clickhouse.com/docs/reference/data-types/datetime64
+- Indici di salto `minmax` e `set(N)`, `ADD INDEX` + `MATERIALIZE INDEX`, verifica con `EXPLAIN indexes = 1`: https://clickhouse.com/docs/concepts/features/performance/skip-indexes/skipping-indexes-examples, https://clickhouse.com/docs/reference/statements/alter/skipping-index
+- Projection, `ADD PROJECTION` + `MATERIALIZE PROJECTION SETTINGS mutations_sync = 1`: https://clickhouse.com/docs/concepts/features/projections/projections, https://clickhouse.com/docs/reference/statements/alter/projection
+- Inferenza dello schema da file (`DESCRIBE file(...)`, colonne `Nullable` di default): https://clickhouse.com/docs/concepts/features/operations/insert/schema-inference
+
+Decisioni:
+
+- Dataset degli eventi come prima, più la colonna `data_iscrizione` (un cliente al giorno dal 2023-06-01, correlata con `id_cliente`) per mostrare un `minmax` che scarta granuli (56/612) accanto a un `set` che non scarta nulla (612/612). Tutti i numeri della prosa rimisurati con il runner (chDB 4.5.1 = ClickHouse 26.11.1.1).
+- I tipi si misurano su una tabella di confronto (`analytics.confronto_tipi`): stesso dato, stesso ordine, tipi diversi, spazio da `system.columns`. Sostituisce la vecchia frase «l'esperimento non separa il peso di ciascuna scelta».
+- La v1 ha 116 parti compatte e `EXPLAIN` riporta 580 granuli (non 612 come diceva la versione precedente); la prosa lo dice senza spiegare il formato compatto oltre il necessario.
+- Metà «matches a given file format» dell'obiettivo: solo citata in prosa con `DESCRIBE file(...)`, insegnata in `caricare-dati-file-s3` (vedi «Link da aggiungere»).
+- Comportamento chDB uguale al server per tutto ciò che la lezione usa (errori `BAD_ARGUMENTS`, `ILLEGAL_COLUMN`, `UNKNOWN_ELEMENT_OF_ENUM` come da documentazione).
 
 ### caricare-dati-file-s3
 Fonti e decisioni: da compilare.
@@ -118,3 +139,7 @@ Fonti e decisioni: da compilare.
 
 ### simulazione-esame
 Fonti e decisioni: da compilare.
+
+## Link da aggiungere
+
+- `src/content/corso/real-time-analytics/clickhouse-fondamenti.mdx` → `caricare-dati-file-s3`: sezione «Tre errori di schema che passano ogni test», sottosezione «Tipi larghi per abitudine», frase «Il caricamento da file e da S3 ha la sua lezione, la successiva del modulo.»

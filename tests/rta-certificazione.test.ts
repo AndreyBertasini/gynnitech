@@ -8,10 +8,19 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = [];
+const RISCRITTE: string[] = ["clickhouse-fondamenti"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
-const OBIETTIVI: Record<string, string[]> = {};
+const OBIETTIVI: Record<string, string[]> = {
+    "clickhouse-fondamenti": [
+        "Create a new database",
+        "Create a new table that satisfies a given criteria or matches a given file format",
+        "Choose efficient data types for columns when appropriate",
+        "Define an efficient primary key given a specific criteria of the types of queries that will be executed on a MergeTree table",
+        "Define a projection on a table",
+        "Define a set or minmax skipping index on a table",
+    ],
+};
 
 /** I 21 obiettivi pubblici dell'esame, nel testo ufficiale in inglese. */
 const TUTTI_GLI_OBIETTIVI: string[] = [
@@ -38,7 +47,7 @@ const TUTTI_GLI_OBIETTIVI: string[] = [
     "Implement an efficient strategy for performing frequent updates using the CollapsingMergeTree table engine",
 ];
 
-const INTESTAZIONE_OBIETTIVI = "> **Obiettivi d'esame in questa lezione:**";
+const INTESTAZIONE_OBIETTIVI = "> **Obiettivi d'esame coperti:**";
 
 function leggi(slug: string): string {
     return readFileSync(path.join(radice, `${slug}.mdx`), "utf8").replace(/\r\n/g, "\n");
