@@ -105,7 +105,31 @@ Decisioni:
 - Comportamento chDB uguale al server per tutto ciò che la lezione usa (errori `BAD_ARGUMENTS`, `ILLEGAL_COLUMN`, `UNKNOWN_ELEMENT_OF_ENUM` come da documentazione).
 
 ### caricare-dati-file-s3
-Fonti e decisioni: da compilare.
+Passo preliminare (2026-11-29): `s3()` raggiunge dal runner in WSL il bucket pubblico della documentazione, `https://datasets-documentation.s3.eu-west-3.amazonaws.com/nyc-taxi/trips_0.gz` (`TabSeparatedWithNames`, 1.000.660 righe, con e senza `NOSIGN`); `url()` legge lo stesso oggetto. Gli esempi `s3()` stanno quindi in blocchi `sql` eseguiti. Il runner con questa lezione dura circa un minuto (due letture complete del file remoto) e richiede rete.
+
+Fonti verificate (Context7 `/clickhouse/clickhouse-docs`, sorgenti mdx su GitHub `ClickHouse/ClickHouse/docs`, URL controllati con HTTP 200):
+
+- `file(path, format, structure)`, percorso relativo a `user_files_path`, `engine_file_truncate_on_insert` (default 0, append): https://clickhouse.com/docs/reference/functions/table-functions/file
+- `s3(url, [NOSIGN | key, secret], format, structure, compression)`, caratteri jolly `{N..M}`: https://clickhouse.com/docs/reference/functions/table-functions/s3
+- `url()`: https://clickhouse.com/docs/reference/functions/table-functions/url
+- `input(structure)` per trasformare dati inviati dal client: https://clickhouse.com/docs/reference/functions/table-functions/input
+- `INSERT INTO … SELECT` (colonne associate per posizione, cast se serve), `FROM INFILE` lato client: https://clickhouse.com/docs/reference/statements/insert-into
+- `clickhouse-client --query "… FORMAT …" < file`, impostazioni come opzioni: https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/native-tools/clickhouse-client, https://clickhouse.com/docs/guides/clickhouse/data-formats/csv-tsv
+- `CREATE TABLE … ENGINE = MergeTree ORDER BY … AS SELECT * FROM file('…', Parquet)`: https://clickhouse.com/docs/guides/clickhouse/data-formats/parquet
+- `input_format_csv_skip_first_lines`, `input_format_tsv_skip_first_lines`, `input_format_allow_errors_num`, `input_format_allow_errors_ratio` (tutti default 0): https://clickhouse.com/docs/reference/settings/formats/input-format
+- `format_csv_delimiter` (default `,`): https://clickhouse.com/docs/reference/settings/formats/format-csv
+- `schema_inference_make_columns_nullable` (default 3): https://clickhouse.com/docs/reference/settings/formats/schema-inference
+- `date_time_input_format`: default `best_effort` dalla 26.5, prima `basic` (VersionHistory nella pagina): https://clickhouse.com/docs/reference/settings/formats/date-time
+- `parseDateTimeBestEffort` (`DD/MM/YYYY hh:mm:ss` giorno prima) e `parseDateTimeBestEffortUS`: https://clickhouse.com/docs/reference/functions/regular-functions/type-conversion-functions
+
+Decisioni:
+
+- I file di esempio li scrive la lezione con `INSERT INTO FUNCTION file(...)` da una tabella `negozio.ordini_gestionale` (1.000 ordini sintetici), che resta il riferimento per i controlli riga per riga. L'export «italiano» (`ordini_gestionale.csv`: due righe descrittive, `;`, date `gg/mm/aaaa hh:mm`, virgola decimale, email maiuscole con spazi) si costruisce con `LineAsString`.
+- Il runner scrive i file nella cartella corrente (chDB: `file()` relativo alla cwd), cioè nella radice del repo con il comando P5: `ordini.csv`, `ordini.tsv`, `ordini.parquet`, `ordini_gestionale.csv`, aggiunti a `.gitignore`. `engine_file_truncate_on_insert = 1` rende la lezione rieseguibile (senza, Parquet fallisce con `CANNOT_APPEND_TO_FILE`).
+- Esempio svolto: con `input_format_allow_errors_ratio = 1` entrano 8 righe su 1.000 (quelle con importo intero); con `parseDateTimeBestEffortUS` entrano tutte ma 371 hanno giorno e mese scambiati (402 giorni ambigui meno 31 con giorno = mese), `max(ts)` 2026-12-03.
+- Errori non dimostrati con `-- errore atteso`: `Expected end of line` e `Cannot parse input: expected ';'` hanno il nome del codice solo nelle righe successive del messaggio, che il runner non legge; sono citati in prosa dall'output.
+- Comportamento chDB = server 26.11 per tutto ciò che la lezione usa: `date_time_input_format` vale `best_effort` in entrambi. Osservato in chDB e dichiarato in prosa: con `basic`, `file()` legge `10/01/2026 05:52` in una colonna `DateTime` come `1970-01-01 01:00:00` senza errore (mentre `format()` con la stessa stringa fallisce con `Cannot parse DateTime`). Il fuso della sessione chDB è `Europe/Berlin`.
+- Il dataset taxi ha mance quasi tutte su `CSH` e quasi nulle su `CRE` (colonne poco affidabili): il task d'esame su `s3()` usa distanza e data, non la mancia.
 
 ### clickhouse-ottimizzazione
 Fonti e decisioni: da compilare.
@@ -142,4 +166,4 @@ Fonti e decisioni: da compilare.
 
 ## Link da aggiungere
 
-- `src/content/corso/real-time-analytics/clickhouse-fondamenti.mdx` → `caricare-dati-file-s3`: sezione «Tre errori di schema che passano ogni test», sottosezione «Tipi larghi per abitudine», frase «Il caricamento da file e da S3 ha la sua lezione, la successiva del modulo.»
+Nessuna voce aperta.

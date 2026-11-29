@@ -193,6 +193,7 @@
 
 ✅ `caso-studio.mdx` — 3285w
 ⚠️ `cdc-pattern.mdx` — 3042w
+✅ `caricare-dati-file-s3.mdx` — 3200w
 📋 `cheat-sheet.mdx` — 1429w
 ✅ `clickhouse-fondamenti.mdx` — 4282w
 ✅ `clickhouse-ottimizzazione.mdx` — 4178w

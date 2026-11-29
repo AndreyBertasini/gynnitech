@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti"];
+const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -19,6 +19,13 @@ const OBIETTIVI: Record<string, string[]> = {
         "Define an efficient primary key given a specific criteria of the types of queries that will be executed on a MergeTree table",
         "Define a projection on a table",
         "Define a set or minmax skipping index on a table",
+    ],
+    "caricare-dati-file-s3": [
+        "Insert a local file into a table",
+        "Insert a file from cloud storage into a table",
+        "Insert a Parquet, CSV, or TSV file into a table",
+        "Provide minor transformations to columns as they are being inserted",
+        "Insert data from one table into another",
     ],
 };
 
