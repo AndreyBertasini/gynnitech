@@ -297,7 +297,22 @@ Decisioni:
 - Insert con `async_insert = 0`, come nelle lezioni precedenti.
 
 ### dashboards
-Fonti e decisioni: da compilare.
+Lezione di contesto (nessun obiettivo in proprio); la terza domanda finale è un task in stile esame (`-Merge` su bucket di 15 minuti).
+
+Fonti verificate (pagine `.md` lette il 2026-11-30; default letti da `system.settings` di chDB 4.5.1 = ClickHouse 26.11.1.1):
+
+- Query cache: `use_query_cache`, scadenza di default 60 secondi, cache non transazionale, voci non condivise tra utenti di default, risultati con funzioni non deterministiche (`now()`) non messi in cache: https://clickhouse.com/docs/concepts/features/performance/caches/query-cache
+- `query_cache_nondeterministic_function_handling` default `throw` (eccezione e nessuna scrittura in cache), `query_cache_ttl` 60: https://clickhouse.com/docs/reference/settings/session-settings/query-cache
+- `uniqExact` (stato senza limite), `uniq`, `WITH FILL`: vedi la sezione `funzioni-e-aggregazioni`; vista incrementale sui blocchi inseriti, `AggregatingMergeTree`, refreshable: vedi `materialized-views`.
+
+Decisioni:
+
+- Tenuti: il caso della sala controllo (16 pannelli, 40 browser, 128 query/s, 221 milioni di righe/s), il falso crollo, 42 rifiuti su 1.200, mermaid, i tre errori, la tabella operativa/analitica, la definizione YAML dei pannelli.
+- «Adesso» fisso (2026-11-27 11:00:12 UTC) al posto di `now()`: numeri ripetibili e minuto aperto con 8 eventi su 40. Il rollup ha il gateway in chiave (prima mancava, benché il caso sorvegliasse il tasso per gateway); l'incidente colpisce solo `gateway_b` (35%, totale 20%).
+- Rollup resistente ai retry (`uniqExactState`, `uniqExactIfState`), coerente con `streaming`: prima usava `countState`/`sumState`. Demo del retry: grezza 80, rollup 40.
+- Misurato (24 ore, `max_threads = 1`): grezza `count()` 59.400 righe e 237.600 byte; grezza `uniqExact` 59.400 e 712.800; rollup `uniqExact` 6.656 e 1.304.576; `uniq` 6.656 e 718.848; `count` 6.656 e 133.120. Il rollup riduce le righe ma con stati esatti legge più byte: la lezione lo dice. Nessun tempo misurato.
+- Corretta la freschezza (prima calcolata riga per riga); aggiunta la serie con `WITH FILL` a connettore fermo. Tolta la soglia «p99 sotto 50 ms», senza fonte: ora è un obiettivo di esempio.
+- **chDB diverso dal server (dichiarato in prosa):** `SELECT now() SETTINGS use_query_cache = true` gira senza errore, mentre la documentazione prevede l'eccezione.
 
 ### anomaly-detection
 Fonti e decisioni: da compilare.
