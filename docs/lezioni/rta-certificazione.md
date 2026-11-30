@@ -331,7 +331,20 @@ Decisioni:
 - Fix di revisione (2026-11-30): rilevazione e task d'esame aggregano prima per `piattaforma, minuto` (un rollup da vista ha una riga per blocco inserito finché non passa un merge); la tabella demo è dichiarata consolidata e la somma non resistente ai retry. In `dashboards` e qui la freschezza ferma significa solo «non arrivano dati»: per instradare serve un segnale indipendente (lag del consumer, heartbeat, contatori del produttore).
 
 ### cheat-sheet
-Fonti e decisioni: da compilare.
+Lezione di contesto (indice del modulo): tabella dei 21 obiettivi con sintassi minima e lezione responsabile, script `sql` unico sul database `ripasso`, mappa sintomo -> lezione, budget di latenza, tre antipattern; la prima domanda finale è un task in stile esame (vista con stati su `AggregatingMergeTree`).
+
+Fonti (2026-11-30):
+
+- Esame (2 ore, 10-12 task pratici, soglia 70%, documentazione di clickhouse.com ammessa, niente strumenti di IA): https://clickhouse.com/learn/certification
+- Sintassi, default e numeri citati: copiati dalle lezioni responsabili, con le fonti elencate nelle rispettive sezioni di questa scheda.
+
+Decisioni:
+
+- Tenuti dalla versione precedente: il caso della piattaforma di scommesse, il mermaid (ridisegnato), la mappa sintomo -> lezione (ora 12 righe nell'ordine nuovo, esclusa la scheda stessa), il budget di latenza (stessi numeri), i tre antipattern e le domande sul flush, sul budget e sull'allarme.
+- Corretti: il caso `TOO_MANY_PARTS` vale prima della 26.2 o con `async_insert = 0`; il vecchio scheletro SQL salvava `count()` in un rollup da vista (conta due volte i retry) ed è sostituito dallo script `ripasso`; il rollup esatto legge meno righe ma più byte; le righe lette con `FINAL` dipendono dai thread; la freschezza ferma non identifica il guasto; i minuti senza righe valgono zero.
+- Lo script usa `s3()` (con `LIMIT 1000`), quindi il runner richiede la rete. Scrive `ordini.csv`, `ordini.tsv`, `ordini.parquet` nella cartella corrente (già in `.gitignore`).
+- Non eseguite nello script, perché copiate dalle lezioni: `FROM INFILE` (clausola del client), `DELETE … IN PARTITION`.
+- `category` passata da «Sintesi Operativa» a `Tecnico`, come da vincoli del piano.
 
 ### caso-studio
 Fonti e decisioni: da compilare.

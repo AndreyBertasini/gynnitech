@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "streaming", "dashboards", "anomaly-detection"];
+const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "streaming", "dashboards", "anomaly-detection", "cheat-sheet"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -157,6 +157,19 @@ for (const slug of RISCRITTE) {
         });
     });
 }
+
+describe("rta-certificazione: cheat-sheet (mappa)", () => {
+    test("cheat-sheet: la tabella cita tutti e 21 gli obiettivi", () => {
+        const righe = leggi("cheat-sheet").split("\n");
+        for (const o of TUTTI_GLI_OBIETTIVI) {
+            const riga = righe.find((r) => r.startsWith(`| ${o} |`));
+            expect(riga, o).toBeDefined();
+            // La riga rimanda alla lezione responsabile dell'obiettivo.
+            const [slug] = Object.entries(OBIETTIVI).find(([, lista]) => lista.includes(o))!;
+            expect(riga).toContain(`](/course/real-time-analytics/${slug})`);
+        }
+    });
+});
 
 describe("rta-certificazione: estrattori (prova che i test sanno fallire)", () => {
     const FENCE = "```";
