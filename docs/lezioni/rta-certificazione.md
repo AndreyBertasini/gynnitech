@@ -315,7 +315,19 @@ Decisioni:
 - **chDB diverso dal server (dichiarato in prosa):** `SELECT now() SETTINGS use_query_cache = true` gira senza errore, mentre la documentazione prevede l'eccezione.
 
 ### anomaly-detection
-Fonti e decisioni: da compilare.
+Lezione di contesto (nessun obiettivo in proprio); la quarta domanda finale è un task in stile esame (mediana e MAD per piattaforma).
+
+Fonti verificate (2026-11-30):
+
+- Z modificato `0,6745 (x − mediana) / MAD`, soglia 3,5 in valore assoluto (Iglewicz e Hoaglin): https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h.htm
+- `quantile`/`median` (campione fino a 8.192 valori) e `WITH FILL`: vedi la sezione `funzioni-e-aggregazioni`. In `system.functions` di chDB 26.11 nessuna funzione per il MAD: si calcola con due `median`.
+
+Decisioni:
+
+- Tenuti: il caso (soglia 50, 240 notifiche a notte, 403.200 euro), la tabella soglia/baseline, la formula, mermaid, il conto con Poisson, i tre errori, la query su mediana e MAD, YAML di alerting, regole contro modelli.
+- Corretto: il rollup sintetico non ha più righe a zero (82.443 righe, 41.220 di iOS), come un rollup alimentato da eventi; la vecchia query, che partiva dalle righe osservate, durante il guasto non avrebbe trovato iOS. La rilevazione genera la griglia dei minuti dalla baseline e fa `LEFT JOIN` con `join_use_nulls = 0`.
+- Risultati: `ios` 3 minuti anomali, 0 contro 40,5, Z da -43 a -18; `web` 59,7 contro 59,5, Z da -2 a 2,7. Notifiche con `repeat_interval` 30 minuti: 8 (prima 9). Aggiunte la demo SQL di media contro MAD (limiti -337,66 e 35,31) e del conto di Poisson.
+- Tolto il link a Chandola (DOI che risponde 403 alle richieste automatiche, contenuto non letto); la soglia dell'80% di avvisi azionabili è ora un esempio.
 
 ### cheat-sheet
 Fonti e decisioni: da compilare.
