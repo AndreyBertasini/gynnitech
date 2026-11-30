@@ -328,6 +328,7 @@ Decisioni:
 - Corretto: il rollup sintetico non ha più righe a zero (82.443 righe, 41.220 di iOS), come un rollup alimentato da eventi; la vecchia query, che partiva dalle righe osservate, durante il guasto non avrebbe trovato iOS. La rilevazione genera la griglia dei minuti dalla baseline e fa `LEFT JOIN` con `join_use_nulls = 0`.
 - Risultati: `ios` 3 minuti anomali, 0 contro 40,5, Z da -43 a -18; `web` 59,7 contro 59,5, Z da -2 a 2,7. Notifiche con `repeat_interval` 30 minuti: 8 (prima 9). Aggiunte la demo SQL di media contro MAD (limiti -337,66 e 35,31) e del conto di Poisson.
 - Tolto il link a Chandola (DOI che risponde 403 alle richieste automatiche, contenuto non letto); la soglia dell'80% di avvisi azionabili è ora un esempio.
+- Fix di revisione (2026-11-30): rilevazione e task d'esame aggregano prima per `piattaforma, minuto` (un rollup da vista ha una riga per blocco inserito finché non passa un merge); la tabella demo è dichiarata consolidata e la somma non resistente ai retry. In `dashboards` e qui la freschezza ferma significa solo «non arrivano dati»: per instradare serve un segnale indipendente (lag del consumer, heartbeat, contatori del produttore).
 
 ### cheat-sheet
 Fonti e decisioni: da compilare.

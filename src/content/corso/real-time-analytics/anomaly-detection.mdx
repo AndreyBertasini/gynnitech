@@ -109,7 +109,9 @@ Il prezzo è il ritardo. Con il guasto iOS di 40 ordini al minuto, tre minuti di
 
 ## I dati del caso e la regola fragile
 
-Il blocco seguente costruisce in chDB i dati sintetici del caso: quattro settimane di storia al minuto per due piattaforme, più la domenica del guasto, il 15 novembre 2026, con iOS fermo dalle 15:00. La tabella si comporta come un rollup alimentato dagli eventi: se in un minuto una piattaforma non ha ordini, la riga non esiste. In produzione la riempie una [materialized view](/course/real-time-analytics/materialized-views), e i conteggi devono resistere ai retry, perché i doppioni possono coprire un calo.
+Il blocco seguente costruisce in chDB i dati sintetici del caso: quattro settimane di storia al minuto per due piattaforme, più la domenica del guasto, il 15 novembre 2026, con iOS fermo dalle 15:00. La tabella si comporta come un rollup alimentato dagli eventi: se in un minuto una piattaforma non ha ordini, la riga non esiste. Qui la tabella è il risultato già consolidato, con una sola riga per piattaforma e minuto.
+
+Un rollup vero, alimentato da una [materialized view](/course/real-time-analytics/materialized-views), non ha questa garanzia: la vista scrive una riga per piattaforma e minuto per ogni blocco inserito, e le righe si fondono solo quando passa un merge, con un motore come `SummingMergeTree` o `AggregatingMergeTree`. Prima di calcolare la baseline o confrontare il valore osservato bisogna quindi aggregare per `piattaforma` e `minuto`, con `sum` sui conteggi o con `uniqExactMerge` sugli stati. La query di rilevazione lo fa in un passaggio iniziale. Resta il tema dei retry: una somma di contatori `UInt32` conta due volte un evento rimandato, come il `countState` della lezione sulle [dashboard](/course/real-time-analytics/dashboards), e i doppioni possono coprire un calo. Se la deduplicazione a monte non è garantita, nel rollup serve uno stato come `uniqExactState` sull'identificativo dell'ordine.
 
 ```sql
 -- Rollup per minuto e piattaforma.
@@ -216,10 +218,18 @@ Torna una sola riga, quella di `web`, con 3 minuti e 179 ordini. `ios` non c'è,
 -- "adesso" è fissato per rendere il risultato riproducibile; in produzione è toStartOfMinute(now()).
 WITH
     toDateTime('2026-11-15 15:03:00', 'UTC') AS adesso,
+    per_minuto AS
+    (
+        -- Una riga per piattaforma e minuto, anche se il rollup ne ha diverse non ancora fuse.
+        -- Con stati esatti al posto di sum: uniqExactMerge(ordini_state).
+        SELECT piattaforma, minuto, sum(ordini) AS totale
+        FROM ordini_minuto
+        GROUP BY piattaforma, minuto
+    ),
     storico AS
     (
-        SELECT piattaforma, toDayOfWeek(minuto) AS dow, toHour(minuto) * 60 + toMinute(minuto) AS mdg, ordini
-        FROM ordini_minuto
+        SELECT piattaforma, toDayOfWeek(minuto) AS dow, toHour(minuto) * 60 + toMinute(minuto) AS mdg, totale AS ordini
+        FROM per_minuto
         WHERE minuto < toStartOfDay(adesso)
     ),
     mediane AS
@@ -245,13 +255,13 @@ WITH
     (
         SELECT
             g.piattaforma AS piattaforma,
-            o.ordini AS osservati,
+            o.totale AS osservati,
             b.mediana AS attesi,
-            (o.ordini - b.mediana) / greatest(1.4826 * b.mad, 1) AS z_robusto
+            (o.totale - b.mediana) / greatest(1.4826 * b.mad, 1) AS z_robusto
         FROM griglia AS g
         INNER JOIN baseline AS b
             ON g.piattaforma = b.piattaforma AND toDayOfWeek(g.minuto) = b.dow AND toHour(g.minuto) * 60 + toMinute(g.minuto) = b.mdg
-        LEFT JOIN ordini_minuto AS o
+        LEFT JOIN per_minuto AS o
             ON g.piattaforma = o.piattaforma AND g.minuto = o.minuto
     )
 SELECT
@@ -272,7 +282,7 @@ La riga `ios` ha 3 minuti anomali su 3 e `allarme` uguale a 1: zero ordini osser
 
 Il pavimento `greatest(1.4826 * b.mad, 1)` evita divisioni per zero quando la serie storica è molto stabile, e fissa a 1 ordine la dispersione minima. Con `join_use_nulls = 0`, il default, la riga mancante nel `LEFT JOIN` prende il valore di default del tipo, cioè 0 ordini; con l'impostazione a 1 arriverebbe `NULL`, da convertire con `ifNull`.
 
-La griglia protegge dal buco di oggi, non da quelli della storia: un minuto passato senza ordini non entra nella mediana. Sui segmenti piccoli, dove succede spesso, la guardia di volume li esclude. Restano tre cautele per la produzione. Se la pipeline si ferma, tutte le piattaforme risultano a zero: prima di accusare il checkout controlla la freschezza, come nella lezione sulle [dashboard](/course/real-time-analytics/dashboards), e manda quel caso al team dei dati. Se gli eventi arrivano in ritardo, l'ultimo minuto chiuso è ancora incompleto, quindi la finestra va spostata indietro del margine scelto. E il ciclo umano segue l'ora locale: per un pubblico italiano giorno e minuto del giorno si calcolano con il fuso `Europe/Rome`, altrimenti dopo il cambio dell'ora la baseline mescola settimane sfasate di un'ora.
+La griglia protegge dal buco di oggi, non da quelli della storia: un minuto passato senza ordini non entra nella mediana. Sui segmenti piccoli, dove succede spesso, la guardia di volume li esclude. Restano tre cautele per la produzione. Se non arrivano più dati, tutte le piattaforme risultano a zero. Una freschezza ferma, descritta nella lezione sulle [dashboard](/course/real-time-analytics/dashboards), dice solo questo: non distingue un checkout fuori servizio da un connettore morto. Per instradare l'allarme serve un segnale indipendente dagli eventi di ordine, come il ritardo del consumer, un heartbeat o i contatori del produttore: pipeline in ritardo al team dei dati, produttore muto al turno checkout, entrambi se il segnale manca. Se gli eventi arrivano in ritardo, l'ultimo minuto chiuso è ancora incompleto, quindi la finestra va spostata indietro del margine scelto. E il ciclo umano segue l'ora locale: per un pubblico italiano giorno e minuto del giorno si calcolano con il fuso `Europe/Rome`, altrimenti dopo il cambio dell'ora la baseline mescola settimane sfasate di un'ora.
 
 ## Severità, owner e rate limit
 
@@ -343,7 +353,7 @@ Dopo 3 minuti: 3 × 40 × 42 = 5.040 euro. Dopo 10 minuti: 10 × 40 × 42 = 16.8
 <details>
 <summary>Mostra risposta</summary>
 
-Si calcola la mediana per piattaforma in una sottoquery e poi la mediana degli scarti assoluti, filtrando su giorno della settimana, ora, minuto e date precedenti al guasto.
+Prima si ottiene una riga per piattaforma e minuto sommando le righe del rollup, filtrando su giorno della settimana, ora, minuto e date precedenti al guasto. Poi si calcola la mediana per piattaforma e infine la mediana degli scarti assoluti.
 
 Le domeniche sono quattro. La mediana è 43 per `ios` e 61 per `web`, con MAD pari a 0 e a 0,5: con una storia così corta il MAD può annullarsi, ed è il motivo del pavimento sulla dispersione.
 
@@ -351,10 +361,11 @@ Le domeniche sono quattro. La mediana è 43 per `ios` e 61 per `web`, con MAD pa
 WITH
     storia AS
     (
-        SELECT piattaforma, ordini
+        SELECT piattaforma, minuto, sum(ordini) AS ordini
         FROM ordini_minuto
         WHERE toDayOfWeek(minuto) = 7 AND toHour(minuto) = 15 AND toMinute(minuto) = 0
           AND minuto < toDateTime('2026-11-15 00:00:00', 'UTC')
+        GROUP BY piattaforma, minuto
     ),
     centro AS (SELECT piattaforma, median(ordini) AS mediana FROM storia GROUP BY piattaforma)
 SELECT
