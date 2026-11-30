@@ -343,6 +343,7 @@ Decisioni:
 - Tenuti dalla versione precedente: il caso della piattaforma di scommesse, il mermaid (ridisegnato), la mappa sintomo -> lezione (ora 12 righe nell'ordine nuovo, esclusa la scheda stessa), il budget di latenza (stessi numeri), i tre antipattern e le domande sul flush, sul budget e sull'allarme.
 - Corretti: il caso `TOO_MANY_PARTS` vale prima della 26.2 o con `async_insert = 0`; il vecchio scheletro SQL salvava `count()` in un rollup da vista (conta due volte i retry) ed è sostituito dallo script `ripasso`; il rollup esatto legge meno righe ma più byte; le righe lette con `FINAL` dipendono dai thread; la freschezza ferma non identifica il guasto; i minuti senza righe valgono zero.
 - Lo script usa `s3()` (con `LIMIT 1000`), quindi il runner richiede la rete. Scrive `ordini.csv`, `ordini.tsv`, `ordini.parquet` nella cartella corrente (già in `.gitignore`).
+- Fix di revisione (2026-11-30): confronto dei byte del rollup contro la grezza con `uniqExact` (712.800, non i 237.600 del `count()`); indici e projection dimostrati su `ripasso.ordini_indici` (granuli da 8 righe, ordinata per `ts`): `minmax` 10 granuli su 126, `set` 123, poi `ReadFromMergeTree (per_canale)` con 45 (runner).
 - Non eseguite nello script, perché copiate dalle lezioni: `FROM INFILE` (clausola del client), `DELETE … IN PARTITION`.
 - `category` passata da «Sintesi Operativa» a `Tecnico`, come da vincoli del piano.
 
