@@ -44,7 +44,7 @@ export const lessonLinks: Record<string, string[]> = {
   'viral-coefficient': ['marketing-data-science/customer-analytics'],
   'actionable-metrics': ['gestione-data-driven/okr-e-kpi', 'metriche-fondamenti/statistica-fondamenti'],
   arpu: ['analisi-prodotto/monetization-analytics', 'direzioni-analitica/unit-economics-cac-ltv-e-marginalita'],
-  backpressure: ['kafka-streaming/introduzione-streaming', 'real-time-analytics/streaming'],
+  backpressure: ['kafka-streaming/introduzione-streaming'],
   cdp: ['analisi-marketing/cdp-identity-resolution-audience-activation'],
   'churn-rate': ['marketing-data-science/churn-prediction', 'marketing-data-science/retention'],
   'columnar-storage': ['data-warehousing/fondamenti', 'real-time-analytics/clickhouse-fondamenti'],

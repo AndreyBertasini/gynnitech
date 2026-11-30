@@ -1,5 +1,7 @@
 # Spec: modulo `real-time-analytics` allineato alla ClickHouse Certified Developer
 
+> **Nota del 2026-11-29:** l'autore ha tolto la lezione `simulazione-esame`. Il modulo ha 13 lezioni (4 nuove) e il corso 252 lezioni core. Il testo che segue resta com'era approvato; le parti superate sono annotate.
+
 **Data:** 2026-11-29
 **Stato:** approvata dall'autore il 2026-11-29 (§7 resta aperta)
 **Ambito:** `src/content/corso/real-time-analytics/` (9 lezioni riscritte + 5 nuove), metadati del modulo, un collegamento da `data-warehousing/clickhouse`.
@@ -57,7 +59,7 @@ Richiesta dell'autore (2026-11-29): «riscrivere le lezioni già fatte, migliora
 
 **Obiettivi**
 1. Ognuno dei 21 obiettivi ha **una lezione responsabile** (tabella §5), con almeno un blocco `sql` che lo svolge davvero e almeno una domanda di autoverifica in stile task d'esame.
-2. Una lezione finale di **simulazione d'esame**: 12 task, tempo indicato, soluzione in `<details>`, griglia di autovalutazione al 70%.
+2. Una lezione finale di **simulazione d'esame**: 12 task, tempo indicato, soluzione in `<details>`, griglia di autovalutazione al 70%. *(Superato: obiettivo tolto dall'autore il 2026-11-29.)*
 3. Le 9 lezioni esistenti escono migliori di come sono entrate: nessun fatto corretto perso, nessun esempio funzionante tolto senza sostituto.
 4. Il lettore italiano riconosce la terminologia inglese dell'esame (nomi di obiettivi, funzioni, motori) senza traduzioni inventate.
 
@@ -119,7 +121,7 @@ Ordine proposto (cambiano i valori di `order`, non gli URL). Le nuove lezioni ha
 | 11 | `anomaly-detection` | riscritta | nessuno in proprio (riusa aggregate e quantili) |
 | 12 | `cheat-sheet` | riscritta | mappa dei 21 obiettivi → sintassi minima → lezione |
 | 13 | `caso-studio` | riscritta | progetto che usa almeno una volta ogni categoria |
-| 14 | `simulazione-esame` | **nuova** | tutti: 12 task costruiti, almeno 2 per categoria |
+| 14 | `simulazione-esame` | **nuova** | tutti: 12 task costruiti, almeno 2 per categoria *(superato: lezione tolta il 2026-11-29)* |
 
 ### Cosa cambia nelle lezioni riscritte
 

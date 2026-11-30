@@ -1,5 +1,7 @@
 # Modulo real-time-analytics per la ClickHouse Certified Developer: piano di implementazione
 
+> **Nota del 2026-11-29:** l'autore ha tolto la lezione `simulazione-esame`. Il modulo ha 13 lezioni (4 nuove) e il corso 252 lezioni core. Il testo che segue resta com'era approvato; le parti superate sono annotate.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** riscrivere le 9 lezioni del modulo 12 e aggiungerne 5, in modo che ognuno dei 21 obiettivi ufficiali dell'esame ClickHouse Certified Developer abbia una lezione responsabile con SQL che gira davvero.
@@ -193,6 +195,8 @@ Expected: nessun errore nuovo rispetto a prima della rinumerazione.
 - [ ] P1–P9, con questo contenuto: il progetto usa almeno una volta ogni categoria d'esame (caricamento da file, tipi e chiave, funzioni e aggregati, MV, deduplica/mutazioni). Una tabella finale indica dove ciascuna categoria compare.
 
 ### Task 15: `simulazione-esame` (nuova) e chiusura
+
+*(Annotazione del 2026-11-29: la lezione `simulazione-esame` è stata tolta dall'autore. Del task resta la chiusura, con 13 lezioni e totale 252; gli step sulla simulazione, i «14 slug» e il totale 241 non si eseguono.)*
 
 **Files:** Create `simulazione-esame.mdx` (`order: 14`, `prerequisites: [real-time-analytics/cheat-sheet]`, `difficulty: avanzato`); Modify `tests/rta-certificazione.test.ts`, `src/data/course-program.ts`, `public/llms.txt` (solo se elenca le lezioni del modulo), `src/data/glossary/lesson-links.ts` (se un termine ha una lezione nuova più pertinente); P8.
 

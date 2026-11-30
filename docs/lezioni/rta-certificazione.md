@@ -69,11 +69,13 @@ Note: il README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1
 | Perform a lightweight delete operation on a table | `delete-e-update` |
 | Implement an efficient strategy for performing frequent updates using the CollapsingMergeTree table engine | `delete-e-update` |
 
-`streaming`, `clickhouse-ottimizzazione`, `dashboards`, `anomaly-detection`: nessun obiettivo in proprio. `cheat-sheet` mappa tutti e 21; `caso-studio` e `simulazione-esame` li usano.
+`streaming`, `clickhouse-ottimizzazione`, `dashboards`, `anomaly-detection`: nessun obiettivo in proprio. `cheat-sheet` mappa tutti e 21; `caso-studio` li usa.
 
 ## Ordine (`order`)
 
-1 `streaming` · 2 `clickhouse-fondamenti` · 3 `caricare-dati-file-s3` · 4 `clickhouse-ottimizzazione` · 5 `funzioni-e-aggregazioni` · 6 `dizionari` · 7 `materialized-views` · 8 `cdc-pattern` · 9 `delete-e-update` · 10 `dashboards` · 11 `anomaly-detection` · 12 `cheat-sheet` · 13 `caso-studio` · 14 `simulazione-esame`.
+1 `streaming` · 2 `clickhouse-fondamenti` · 3 `caricare-dati-file-s3` · 4 `clickhouse-ottimizzazione` · 5 `funzioni-e-aggregazioni` · 6 `dizionari` · 7 `materialized-views` · 8 `cdc-pattern` · 9 `delete-e-update` · 10 `dashboards` · 11 `anomaly-detection` · 12 `cheat-sheet` · 13 `caso-studio`.
+
+Il modulo ha 13 lezioni.
 
 ## Lezioni
 
@@ -366,9 +368,6 @@ Decisioni:
 - Numeri dal runner (8 blocchi, 47 istruzioni). `SYSTEM STOP MERGES` su rollup e pagamenti per osservare le tabelle prima dei merge, riattivati prima dei delete. Il file `checkout_export.csv` scritto nella cartella corrente è in `.gitignore`.
 - Fix di revisione (2026-11-30): `quantileState` non regge i retry (p95 del rollup contro p95 con una copia per evento: 105 celle su 120 diverse, scarto massimo 13,15 ms, runner); idea chiave, obiettivo e commento limitati ai conteggi; la ricostruzione della cella legge la raw con `LIMIT 1 BY event_id`. Istante di valutazione passato come `toString(toStartOfMinute(now('UTC')))` (verificato nel runner: chDB ha fuso `Europe/Berlin`, `now()` differisce di un'ora; un'espressione come parametro della vista funziona). `SETTINGS join_use_nulls = 0` dentro la vista (con `join_use_nulls = 1` nella sessione l'allarme delle 12:17 restituisce ancora 1 riga). Tolto il mascheramento dei dati personali come motivo per il connettore esterno.
 - `category` da «Lab» a `Tecnico`; `duration` 50 -> 60 min; cheat-sheet: controllo della riga «Ricavi doppi» aggiornato (`sum` con `FINAL` sui pagamenti), stesso numero di parole.
-
-### simulazione-esame
-Fonti e decisioni: da compilare.
 
 ## Link da aggiungere
 

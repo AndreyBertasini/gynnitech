@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "streaming", "dashboards", "anomaly-detection", "cheat-sheet", "caso-studio"];
+const RISCRITTE: string[] = ["streaming", "clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "dashboards", "anomaly-detection", "cheat-sheet", "caso-studio"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -157,6 +157,42 @@ for (const slug of RISCRITTE) {
         });
     });
 }
+
+describe("rta-certificazione: chiusura del modulo", () => {
+    /** Ordine finale delle lezioni: la posizione nell'elenco è il valore di `order`. */
+    const ORDINE_FINALE = [
+        "streaming",
+        "clickhouse-fondamenti",
+        "caricare-dati-file-s3",
+        "clickhouse-ottimizzazione",
+        "funzioni-e-aggregazioni",
+        "dizionari",
+        "materialized-views",
+        "cdc-pattern",
+        "delete-e-update",
+        "dashboards",
+        "anomaly-detection",
+        "cheat-sheet",
+        "caso-studio",
+    ];
+
+    test("copertura: ogni obiettivo ha una lezione", () => {
+        expect(Object.values(OBIETTIVI).flat().sort()).toEqual([...TUTTI_GLI_OBIETTIVI].sort());
+    });
+
+    test("tutte e 13 le lezioni consegnate", () => {
+        expect(RISCRITTE).toEqual(ORDINE_FINALE);
+        const suDisco = readdirSync(radice)
+            .filter((f) => f.endsWith(".mdx"))
+            .map((f) => f.replace(/\.mdx$/, ""));
+        expect(suDisco.sort()).toEqual([...ORDINE_FINALE].sort());
+    });
+
+    test("order da 1 a 13 nell'ordine finale", () => {
+        const ordini = ORDINE_FINALE.map((slug) => Number(leggi(slug).match(/^order: (\d+)$/m)?.[1]));
+        expect(ordini).toEqual(ORDINE_FINALE.map((_, i) => i + 1));
+    });
+});
 
 describe("rta-certificazione: cheat-sheet (mappa)", () => {
     test("cheat-sheet: la tabella cita tutti e 21 gli obiettivi", () => {
