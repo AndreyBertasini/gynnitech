@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "streaming", "dashboards", "anomaly-detection", "cheat-sheet"];
+const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "streaming", "dashboards", "anomaly-detection", "cheat-sheet", "caso-studio"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {

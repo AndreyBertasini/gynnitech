@@ -348,7 +348,23 @@ Decisioni:
 - `category` passata da «Sintesi Operativa» a `Tecnico`, come da vincoli del piano.
 
 ### caso-studio
-Fonti e decisioni: da compilare.
+Lezione di contesto (nessun obiettivo in proprio): progetto unico dal file all'allarme che usa almeno una volta ogni categoria d'esame, con una tabella finale categoria -> punto del progetto -> lezione. La prima domanda finale è un task in stile esame (bucket di 10 minuti con `-Merge`).
+
+Fonti verificate (2026-11-30):
+
+- Vista incrementale come trigger sui blocchi inseriti (non reagisce a `DELETE`/`ALTER` sulla sorgente; il runner lo mostra: raw 150, rollup 180 dopo il delete): https://clickhouse.com/docs/materialized-view/incremental-materialized-view
+- Motore Kafka: `kafka_skip_broken_messages`, `kafka_handle_error_mode` con valori `default`, `stream` (colonne virtuali `_error`, `_raw_message`), `dead_letter_queue` (`system.dead_letter_queue`): https://clickhouse.com/docs/engines/table-engines/integrations/kafka
+- Esame e categorie: https://clickhouse.com/learn/certification
+- Il resto (file() e trasformazioni, `COMPLEX_KEY_HASHED` e `dictGet` con tupla, minmax, ReplacingMergeTree e FINAL, delete leggero e `lightweight_mutation_projection_mode`, `async_insert` dalla 26.2, `join_use_nulls`): fonti nelle sezioni delle lezioni responsabili.
+
+Decisioni:
+
+- Tenuti: lo scenario della vendita lampo (4 gateway, 150 tentativi al minuto, 30 minuti, guasto `PREPAID_IT` dalle 12:14, retry del 9%), la vista ingenua come controesempio, il rollup con stati `uniqExact`, l'allarme per gateway su tre minuti chiusi, il conto del danno (127 approvati al minuto, 22.860 euro), le domande su tre confronti, 12:17 e persistenza.
+- Nuovi: il caricamento da un export CSV con trasformazioni (ISO con `Z`, esito maiuscolo, centesimi); dizionario dei gateway per instradare; indice minmax su `order_id` (granuli da 256 righe: 15 su 76); tabella `pagamenti` `ReplacingMergeTree(ingested_at)` alimentata da una vista senza aggregazione, chiave `(payment_gateway, occurred_at, event_id)` (colonne immutabili per un tentativo); 30 pagamenti di prova tolti con `DELETE FROM` e cella del rollup ricostruita con `ALTER TABLE … DELETE` più `INSERT … SELECT`; allarme come vista parametrica con griglia dall'anagrafica e `LEFT JOIN`.
+- Tolti: la stima del ricavo `uniqExact × avgIf` (sostituita dai ricavi esatti con `FINAL`); il criterio «connettore esterno quando serve una dead letter queue» (il motore nativo la ha, `kafka_handle_error_mode`); il conto delle parti al minuto con flush a un secondo.
+- Corretti i punti segnalati: la freschezza ferma dice solo «non arrivano dati», instradamento con un segnale indipendente e sospensione dell'allarme per gateway quando tacciono tutti; minuti senza righe a zero (regola ingenua alle 12:33: nessuna riga; griglia: quattro gateway); il rollup ha 240 righe per 120 chiavi finché i merge sono fermi, quindi ogni lettura fonde con `-Merge` e `GROUP BY`; byte del rollup misurati (raw 19.632 righe e 320.167 byte, rollup 240 e 97.338: 82 volte meno righe, 3,3 volte meno byte), con rimando a `dashboards` dove il rollup esatto legge più byte; `async_insert = 0` con la nota sulla 26.2; la vista incrementale copia i retry anche in `pagamenti` (16.173 righe senza `FINAL`, 14.865 con).
+- Numeri dal runner (8 blocchi, 47 istruzioni). `SYSTEM STOP MERGES` su rollup e pagamenti per osservare le tabelle prima dei merge, riattivati prima dei delete. Il file `checkout_export.csv` scritto nella cartella corrente è in `.gitignore`.
+- `category` da «Lab» a `Tecnico`; `duration` 50 -> 60 min; cheat-sheet: controllo della riga «Ricavi doppi» aggiornato (`sum` con `FINAL` sui pagamenti), stesso numero di parole.
 
 ### simulazione-esame
 Fonti e decisioni: da compilare.
