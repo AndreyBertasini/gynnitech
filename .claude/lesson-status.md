@@ -199,6 +199,7 @@
 ✅ `clickhouse-ottimizzazione.mdx` — 4178w
 ✅ `clickhouse-rt.mdx` — 3027w
 ✅ `dashboards.mdx` — 3014w
+✅ `delete-e-update.mdx` — 3555w
 ✅ `dizionari.mdx` — 3121w
 ✅ `funzioni-e-aggregazioni.mdx` — 3737w
 ✅ `mv-incrementali-dictionaries.mdx` — 3285w
