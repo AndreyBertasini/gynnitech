@@ -1,7 +1,7 @@
 ---
 title: 'Fondamenti di stream processing'
 description: >-
-  Distinguere tempo di evento e tempo di arrivo, scegliere il tipo di finestra e neutralizzare i duplicati di una consegna at-least-once con una chiave di idempotenza.
+  Distinguere tempo di evento e tempo di arrivo, calcolare in SQL finestre tumbling, sliding e di sessione, decidere quando una finestra è definitiva e neutralizzare i duplicati di una consegna at-least-once con una chiave di idempotenza.
 module: "Modulo 12: Real-time analytics con ClickHouse"
 order: 1
 category: Tecnico
@@ -9,53 +9,58 @@ headerImage: /course-headers/real-time-analytics-streaming-ginnytech-ad.webp
 headerImageAlt: >-
   Stream Processing - immagine ufficiale della lezione su GinnyTech, creata da AD
 difficulty: advanced
-duration: 40 min
+duration: 45 min
 prerequisites: []
 learningObjectives:
   - Distinguere eventi che richiedono reazione immediata da quelli che tollerano il batch
-  - Scegliere tra tempo di evento e tempo di arrivo e tra finestre tumbling, sliding e di sessione
+  - Scegliere tra tempo di evento e tempo di arrivo e calcolare in SQL finestre tumbling, sliding e di sessione
+  - Dimensionare un watermark dai ritardi osservati e dire in quale istante una finestra diventa definitiva
   - Definire un event_id deterministico e una query di deduplicazione per neutralizzare retry e replay
 formato: "didattica-v2"
 binario: "ml-tabellare"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2026-11-29
 ---
 
-Un'applicazione di consegne a domicilio raggruppa gli ordini per fascia di quindici minuti usando l'orologio del server di ingestione. Seicento clienti completano l'ordine in una galleria alle 19:42 e i loro telefoni riescono a trasmettere solo alle 19:51. In più, un retry di rete invia due volte lo stesso evento. Il cruscotto mostra un calo alle 19:30 e un picco alle 19:45, con il 14% di ordini contati due volte. È uno scenario costruito con numeri di esempio, che il codice della lezione riproduce in chDB.
+Un'applicazione di consegne a domicilio raggruppa gli ordini per fascia di quindici minuti usando l'orologio del server che li riceve. Seicento clienti completano l'ordine in una galleria tra le 19:41 e le 19:45, e i loro telefoni riescono a trasmettere solo alle 19:51. In più, diversi telefoni non ricevono la conferma e inviano due volte lo stesso ordine. Il cruscotto mostra una fascia delle 19:30 più vuota del vero, una fascia delle 19:45 molto più piena e un totale gonfiato dai doppioni. È uno scenario costruito con numeri di esempio, che il codice SQL più sotto riproduce in chDB, il motore ClickHouse in-process per Python.
 
 > **Idea chiave:** uno stream produce gli stessi numeri del batch contabile solo se le finestre si ancorano al tempo in cui il fatto è avvenuto, se tolleri i ritardi entro un limite dichiarato e se neutralizzi i duplicati con una chiave deterministica.
 
+> **Obiettivi d'esame coperti:** nessuno, lezione di contesto
+
+Questa è la prima tappa del modulo sulla real-time analytics, che prepara anche all'esame [ClickHouse Certified Developer](https://clickhouse.com/learn/certification), una prova pratica su un servizio ClickHouse. Il percorso continua con [tabelle MergeTree](/course/real-time-analytics/clickhouse-fondamenti), [caricamento da file e S3](/course/real-time-analytics/caricare-dati-file-s3), [ingestion](/course/real-time-analytics/clickhouse-ottimizzazione), [funzioni e aggregazioni](/course/real-time-analytics/funzioni-e-aggregazioni), [dizionari](/course/real-time-analytics/dizionari), [materialized view](/course/real-time-analytics/materialized-views), [change data capture](/course/real-time-analytics/cdc-pattern) e [delete e update](/course/real-time-analytics/delete-e-update); poi passa a [dashboard](/course/real-time-analytics/dashboards) e [anomaly detection](/course/real-time-analytics/anomaly-detection), e si chiude con il [cheat sheet](/course/real-time-analytics/cheat-sheet) e il [progetto finale](/course/real-time-analytics/caso-studio).
+
 ## Sei minuti in galleria e quattordici percento di duplicati
 
-La piattaforma raccoglie gli eventi di checkout dai telefoni, li pubblica su un topic Kafka e alimenta una tabella ClickHouse che regola il prezzo dinamico di consegna quartiere per quartiere. Nell'ora di punta due fenomeni sono normali sulle reti mobili.
+La piattaforma raccoglie gli eventi di checkout dai telefoni, li pubblica tramite un gateway su un topic Kafka e alimenta una tabella ClickHouse che regola il prezzo dinamico di consegna quartiere per quartiere. Nell'ora di punta due fenomeni sono normali sulle reti mobili.
 
-Il primo è il ritardo. Gli ordini effettuati tra le 19:41 e le 19:45 arrivano alle 19:51. La pipeline raggruppa sul timestamp di ricezione, quindi la finestra 19:30-19:45 risulta più vuota del vero e la finestra 19:45-20:00 più piena, e il sistema attiva per errore il sovrapprezzo di alta domanda.
+Il primo è il ritardo. Gli ordini della galleria arrivano da circa sette a circa dieci minuti dopo essere stati fatti. La pipeline raggruppa sull'istante di ricezione, quindi la finestra 19:30-19:45 perde quegli ordini e la finestra 19:45-20:00 li riceve in regalo, e il sistema attiva per errore il sovrapprezzo di alta domanda.
 
-Il secondo è il retry. Se il client non riceve l'ACK entro due secondi, rinvia lo stesso pacchetto. Il broker registra entrambi i messaggi, perché la consegna è *at-least-once*, e un `count()` conta due volte l'ordine.
+Il secondo è il retry. Se il telefono non riceve la conferma entro due secondi, rinvia lo stesso pacchetto. Kafka garantisce di default la consegna *at-least-once*: i messaggi non si perdono, ma possono essere ripetuti. Il suo producer idempotente scarta i rinvii che il producer stesso fa verso il broker ([semantica di consegna di Kafka](https://kafka.apache.org/41/design/design/)), non una seconda richiesta del telefono, che per il gateway è un messaggio nuovo. Un `count()` conta quell'ordine due volte.
 
-Le due anomalie nascono dall'ignorare tre idee del modello Dataflow ([Akidau et al., 2015](https://doi.org/10.14778/2824032.2824076)): la distinzione tra tempo di evento e tempo di elaborazione, la semantica delle finestre con i watermark, la deduplicazione a valle.
+Le due anomalie nascono da tre distinzioni. Due vengono dal modello Dataflow ([Akidau et al., 2015](https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf)): tempo di evento contro tempo di elaborazione, e finestre con una stima di completezza, il watermark. La terza riguarda la consegna: chi legge deve assorbire i duplicati.
 
 ## Tempo di evento, finestre e idempotenza
 
-Elaborare un flusso illimitato senza distorsioni richiede tre meccanismi.
+Elaborare un flusso senza fine e senza distorsioni richiede tre meccanismi.
 
-Il primo è la distinzione tra **tempo di evento** (l'istante in cui il fatto è avvenuto sul dispositivo, per esempio `occurred_at`) e **tempo di elaborazione** (l'istante in cui il server legge il messaggio, per esempio `ingested_at`). La rete introduce ritardi variabili e riordinamenti, quindi le metriche di business, di fatturazione e di funnel si ancorano a `occurred_at`. La differenza `ingested_at - occurred_at` si monitora a parte, come metrica di latenza dell'infrastruttura.
+Il primo è la distinzione tra **tempo di evento**, cioè l'istante in cui il fatto è avvenuto sul dispositivo (nella tabella `occurred_at`), e **tempo di elaborazione**, cioè l'istante in cui la pipeline lo riceve (`ingested_at`). La [documentazione di Apache Flink](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/) usa la stessa coppia. La rete introduce ritardi variabili e riordinamenti, quindi le metriche di business, di fatturazione e di funnel si ancorano a `occurred_at`. La differenza `ingested_at - occurred_at` si monitora a parte, come latenza dell'infrastruttura.
 
-Il secondo è il taglio del flusso in finestre finite, governate da un watermark. Il watermark dichiara fino a quale ritardo massimo il sistema aspetta i ritardatari prima di considerare chiusa una finestra.
+Il secondo è il taglio del flusso in finestre finite, governate da un watermark. Il watermark dichiara fino a quale ritardo il sistema aspetta i ritardatari prima di considerare chiusa una finestra. È una stima, non una garanzia: il paper Dataflow osserva che può essere troppo veloce, lasciando fuori dati in ritardo, o troppo lento, rimandando i risultati per colpa di pochi eventi.
 
 | Tipo di finestra | Come taglia il flusso | Quando la usi |
 |---|---|---|
-| Tumbling | Blocchi contigui non sovrapposti (19:00-19:05, 19:05-19:10) | Conteggi contabili, ogni evento in un solo intervallo |
-| Sliding (hopping) | Ultimi 15 minuti ricalcolati ogni minuto | Medie mobili e soglie di allerta |
+| Tumbling | Blocchi contigui non sovrapposti (19:30-19:45, 19:45-20:00) | Conteggi contabili, ogni evento in un solo intervallo |
+| Sliding (hopping) | Ultimi 15 minuti ricalcolati a passo fisso, per esempio ogni 5 | Medie mobili e soglie di allerta |
 | Sessione | Eventi dello stesso utente finché non passano 30 minuti di silenzio | Comportamento di navigazione |
 
-Il terzo è l'idempotenza. Garantire che nessun messaggio si perda in caso di crash richiede che il produttore possa inviarlo più volte. Il motore di destinazione deve quindi assorbire i duplicati con una chiave deterministica (`event_id`, oppure `(order_id, version)`), usando un motore di deduplicazione come `ReplacingMergeTree` o aggregazioni idempotenti.
+Il terzo è l'idempotenza. Per non perdere messaggi in caso di guasto, il produttore deve poterli rinviare, e la destinazione deve assorbire i duplicati con una chiave deterministica (`event_id`, oppure la coppia `(order_id, version)`). In ClickHouse lo strumento tipico è il motore `ReplacingMergeTree`, oppure un'aggregazione che conta ogni chiave una volta sola.
 
 ```mermaid
 flowchart LR
-    A["Telefono (occurred_at, event_id)"] -->|"ritardo 0-10 min"| B["Gateway"]
+    A["Telefono (occurred_at, event_id)"] -->|"ritardo 0-10 min"| B["Gateway (ingested_at)"]
     B --> C["Kafka (at-least-once)"]
-    C --> D["ClickHouse (ingested_at)"]
+    C --> D["ClickHouse"]
     D --> E["Finestra su occurred_at"]
     D --> F["Deduplica per event_id"]
     E --> G["Dashboard dopo il watermark"]
@@ -64,7 +69,7 @@ flowchart LR
 
 ## Il guasto riprodotto in locale
 
-Il blocco seguente costruisce lo scenario. Genera 6.000 ordini in due blocchi da 15 minuti: nel primo, 600 ordini sono ricevuti alle 19:51; poi ritenta il 14% degli eventi. I merge sono fermi, così i duplicati restano visibili come in un flusso reale prima del merge in background.
+Il blocco seguente costruisce lo scenario. Genera 6.000 ordini in due fasce da 15 minuti; nella prima, 600 ordini sono ricevuti alle 19:51. Poi ritenta circa il 14% degli eventi: stesso `event_id`, ricevuto 4 secondi dopo la prima copia. I merge sono fermi, così i duplicati restano visibili. Su un server `ReplacingMergeTree` li elimina solo durante i merge in background, a un momento che non puoi prevedere ([ReplacingMergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replacingmergetree)).
 
 ```sql
 CREATE DATABASE lab ENGINE = Atomic;
@@ -81,10 +86,10 @@ CREATE TABLE checkout_events
 ENGINE = ReplacingMergeTree(ingested_at)
 ORDER BY (district_id, toStartOfHour(occurred_at), event_id);
 
--- I merge restano fermi: i duplicati di un retry coesistono finché il server non li fonde.
+-- I merge restano fermi: le due copie di un retry coesistono nella tabella.
 SYSTEM STOP MERGES checkout_events;
 
--- Seimila ordini in due blocchi da 15 minuti; 600 del primo sono ricevuti alle 19:51 (galleria).
+-- Seimila ordini in due fasce da 15 minuti; 600 della prima arrivano alle 19:51 (galleria).
 INSERT INTO checkout_events
 WITH
     intDiv(number, 3000) AS blocco,
@@ -99,7 +104,7 @@ SELECT
     toDecimal64(10 + n % 40, 2) AS amount_eur
 FROM numbers(6000);
 
--- Il 14% degli ordini viene ritentato: stesso event_id, ricevuto 4 secondi dopo.
+-- Il retry: stesso event_id e stessi dati, ricevuto 4 secondi dopo.
 INSERT INTO checkout_events
 SELECT occurred_at, ingested_at + toIntervalSecond(4), event_id, district_id, amount_eur
 FROM checkout_events
@@ -113,111 +118,172 @@ La prima verifica conta le righe contro gli ordini unici.
 SELECT count() AS righe, uniqExact(event_id) AS ordini_unici, round((count() - uniqExact(event_id)) * 100 / uniqExact(event_id), 1) AS duplicati_pct FROM checkout_events;
 ```
 
-Il risultato è 6.847 righe per 6.000 ordini unici, quindi 847 duplicati, cioè il 14,1% di sovrastima. Il rapporto atteso era 14%, e la differenza dipende dall'hash che sceglie i retry.
+Il risultato è 6.847 righe per 6.000 ordini unici, quindi 847 duplicati, cioè il 14,1% di sovrastima. La quota impostata era il 14%, e lo scarto dipende da come l'hash sceglie gli ordini da ritentare.
 
-Ora il pannello sbagliato, che raggruppa sul tempo di arrivo e conta le righe.
+Ora il pannello sbagliato, che raggruppa sul tempo di arrivo e conta le righe. La terza colonna conta anche gli ordini unici, per separare i due errori.
 
 ```sql
 -- Il pannello sbagliato: finestra sul tempo di arrivo e count() grezzo.
-SELECT toStartOfFifteenMinutes(ingested_at) AS finestra_errata, count() AS ordini_contati, sum(amount_eur) AS ricavo_eur
+SELECT
+    toStartOfFifteenMinutes(ingested_at) AS finestra_errata,
+    count() AS ordini_contati,
+    uniqExact(event_id) AS ordini_unici,
+    sum(amount_eur) AS ricavo_eur
 FROM checkout_events
 GROUP BY finestra_errata
 ORDER BY finestra_errata;
 ```
 
-Restituisce 2.743 ordini per la finestra 19:30 e 4.104 per la finestra 19:45. Il valore vero è 3.000 in entrambe. Lo scarto della prima è (2.743 - 3.000) / 3.000 = -8,6%, della seconda (4.104 - 3.000) / 3.000 = +36,8%. Il ricavo segue: 81.195 euro e 121.083 euro, per un totale di 202.278 euro contro i 177.000 euro reali, il 14,3% in più.
+Restituisce 2.743 ordini per la finestra 19:30 e 4.104 per la finestra 19:45, contro un valore vero di 3.000 in entrambe: -8,6% nella prima, +36,8% nella seconda. La colonna degli unici scompone lo scarto. Il ritardo da solo porta gli ordini a 2.400 e 3.600, cioè -20% e +20%, perché 600 ordini cambiano finestra. I duplicati aggiungono poi 343 righe alla prima (2.743 - 2.400) e 504 alla seconda (4.104 - 3.600), circa il 14% ciascuna. Nella finestra 19:30 i due errori si compensano in parte, e il numero sembra meno sbagliato di quanto è.
+
+Il ricavo segue: 81.195 euro e 121.083 euro, per un totale di 202.278 euro contro i 177.000 euro reali, il 14,3% in più.
 
 ## Tre errori di progettazione
 
 ### Raggruppare le metriche di business sul tempo di elaborazione
 
-**Sintomo:** vendite a zero per dieci minuti e poi un picco mille volte più alto.
+**Sintomo:** vendite a zero per dieci minuti e poi un picco molto più alto del normale.
 
-**Perché succede:** `ingested_at` è comoda perché cresce sempre e non cambia nel passato. Ma confonde la storia del business con la salute della rete: se un connettore si ferma per manutenzione e poi scarica la coda in trenta secondi, il grafico mostra il vuoto e poi l'esplosione.
+**Perché succede:** `ingested_at` è comoda, perché la assegna il tuo sistema, non dipende dall'orologio dei telefoni e non porta dati nel passato. Ma confonde la storia del business con la salute della rete: se un connettore si ferma per manutenzione e poi scarica la coda in trenta secondi, il grafico mostra il vuoto e poi l'esplosione.
 
-**Come si corregge:** finestra su `occurred_at`, con `ingested_at` usato solo per misurare il ritardo.
+**Come si corregge:** finestra su `occurred_at`, con `ingested_at` usato per misurare il ritardo.
 
 ### Assumere che ogni messaggio sia unico
 
 **Sintomo:** totali gonfiati senza una causa visibile. Nel caso costruito, il 14% in più di ordini.
 
-**Perché succede:** `count()` e `sum()` presuppongono una consegna *exactly-once* dal telefono al disco. Nessun client mobile o webhook esterno la garantisce: a ogni micro-disconnessione il client ritenta la chiamata HTTP.
+**Perché succede:** `count()` e `sum()` presuppongono che ogni fatto arrivi una volta sola dal telefono al disco. Un client che ritenta una chiamata HTTP dopo una disconnessione rompe l'ipotesi, e nessuna colonna segnala la copia.
 
-**Come si corregge:** un `event_id` generato all'origine e una deduplicazione per quella chiave.
+**Come si corregge:** un `event_id` generato all'origine e una deduplicazione per quella chiave. La deduplicazione degli insert di ClickHouse non basta: riconosce un lotto identico, o con lo stesso token, rimandato da chi scrive, mentre qui la copia viaggia in un altro lotto con un altro `ingested_at`. La differenza è spiegata nella lezione sui [pattern di ingestion](/course/real-time-analytics/clickhouse-ottimizzazione).
 
 ### Chiudere la finestra senza margine
 
-**Sintomo:** gli ultimi eventi di ogni minuto mancano nella tabella dei risultati.
+**Sintomo:** gli ultimi eventi di ogni fascia mancano nella tabella dei risultati.
 
-**Perché succede:** tra il clic, il buffer del produttore, il broker e il flush del consumer passano da 2 a 15 secondi. Chiudere la finestra al secondo zero perde la coda: nel caso della galleria, 609 secondi.
+**Perché succede:** tra il clic, il buffer del produttore, il broker e il flush del consumer passano diversi secondi anche quando tutto funziona. Chiudere la finestra al secondo zero perde la coda, e nel caso della galleria la coda dura minuti.
 
-**Come si corregge:** esponi solo finestre il cui estremo superiore è più vecchio del watermark, calcolato dal percentile alto del ritardo osservato.
+**Come si corregge:** considera definitive solo le finestre il cui estremo superiore è più vecchio del watermark, calcolato da un percentile alto del ritardo osservato, e segnala le altre come provvisorie.
 
 ## Finestre sul tempo di evento con deduplicazione
 
 I criteri, in ordine di priorità:
 
-1. Ogni payload porta due timestamp, `occurred_at` generato alla sorgente in UTC e `ingested_at` aggiunto all'arrivo, e un `event_id` deterministico.
-2. Ancora tutte le finestre a `occurred_at` e usa `ingested_at - occurred_at` solo per il monitoraggio.
-3. Scrivi su `ReplacingMergeTree` ordinata per una chiave che contiene `event_id`, oppure deduplica in lettura con `argMax` per `event_id`. Il motore fonde i duplicati solo al merge, quindi in lettura la deduplica esplicita resta necessaria.
-4. Mostra nei cruscotti solo le finestre più vecchie del watermark.
+1. Ogni evento porta `occurred_at`, generato alla sorgente in UTC, `ingested_at`, aggiunto all'arrivo, e un `event_id` deterministico.
+2. Tutte le finestre di business si ancorano a `occurred_at`; `ingested_at - occurred_at` serve al monitoraggio.
+3. La tabella usa `ReplacingMergeTree` con `event_id` nella chiave di ordinamento, e la query deduplica comunque in lettura, con `FINAL` o con `argMax` raggruppando per `event_id`.
+4. La dashboard distingue le finestre definitive, più vecchie del watermark, da quelle provvisorie.
+
+Sul terzo punto serve attenzione. `ReplacingMergeTree` considera duplicate le righe con gli stessi valori in tutte le colonne di `ORDER BY`, quindi le due copie di un ordine si fondono solo se hanno lo stesso `district_id`, la stessa ora di `occurred_at` e lo stesso `event_id`. Un retry deve perciò rimandare il messaggio originale, non ricostruirlo con un nuovo orario. E finché il merge non è passato, solo la query garantisce il conteggio giusto.
 
 La query corretta sul caso ricostruito:
 
 ```sql
--- La finestra giusta: tempo di evento, un solo record per event_id, ritardo misurato a parte.
+-- La finestra giusta: tempo di evento, un solo record per event_id, ritardo sul primo arrivo.
 WITH eventi_unici AS (
     SELECT
         event_id,
         min(occurred_at) AS event_time,
-        argMax(amount_eur, ingested_at) AS amount_eur,
-        max(dateDiff('second', occurred_at, ingested_at)) AS lag_secondi
+        argMax(amount_eur, ingested_at) AS importo,
+        dateDiff('second', min(occurred_at), min(ingested_at)) AS lag_secondi
     FROM checkout_events
     GROUP BY event_id
 )
 SELECT
     toStartOfFifteenMinutes(event_time) AS finestra,
     count() AS ordini_unici,
-    sum(amount_eur) AS ricavo_eur,
-    quantile(0.99)(lag_secondi) AS lag_p99_sec,
-    max(lag_secondi) AS lag_max_sec
+    sum(importo) AS ricavo_eur,
+    round(quantile(0.99)(lag_secondi)) AS lag_p99_sec,
+    max(lag_secondi) AS lag_max_sec,
+    countIf(lag_secondi > 30) AS oltre_30_sec,
+    countIf(lag_secondi > 600) AS oltre_10_minuti
 FROM eventi_unici
 GROUP BY finestra
 ORDER BY finestra;
 ```
 
-Il risultato è 3.000 ordini e 88.500 euro in ciascuna finestra, esattamente il valore vero. La colonna `lag_max_sec` mostra la causa del guasto: 609 secondi per la finestra 19:30, contro 6 secondi per la 19:45. Il 99° percentile del ritardo, 587 secondi, è il valore che dimensiona il watermark: una finestra 19:30-19:45 non è definitiva prima delle 19:45 + 587 secondi, cioè circa le 19:55. Tutti i 600 ordini della galleria finiscono nella loro finestra naturale e i duplicati vengono collassati.
+Il risultato è 3.000 ordini e 88.500 euro in ciascuna finestra, esattamente il valore vero. Il ritardo è misurato sulla prima copia arrivata, perché da quel momento l'ordine è disponibile: il retry non lo rende più tardivo. La colonna `lag_max_sec` mostra la causa del guasto, 606 secondi nella finestra 19:30 contro 2 secondi nella 19:45. Il 99° percentile della finestra 19:30 è 587 secondi.
 
-Lato produttore, l'identificativo si genera in modo deterministico: lo stesso ordine con la stessa versione produce sempre lo stesso `event_id`, anche dopo un retry.
+Lato produttore, l'identificativo deriva dall'operazione: lo stesso ordine con la stessa versione produce sempre lo stesso `event_id`. L'orario del fatto entra come parametro, fissato quando l'ordine avviene, così un secondo invio porta lo stesso contenuto.
 
 ```python
-# Costruzione dell'evento lato produttore: event_id deterministico e due timestamp.
+# Costruzione dell'evento lato produttore: event_id deterministico e orario fissato all'origine.
 import json
 import uuid
 from datetime import datetime, timezone
 
 NAMESPACE = uuid.UUID("6f1c2a3e-0000-4000-8000-000000000001")  # costante del servizio
 
-def costruisci_evento(order_id: int, version: int, amount_eur: str, district: str) -> str:
+def costruisci_evento(order_id: int, version: int, occurred_at: datetime, amount_eur: str, district: str) -> str:
     # Stessa coppia (order_id, version) -> stesso event_id, anche dopo un retry.
     event_id = str(uuid.uuid5(NAMESPACE, f"{order_id}:{version}"))
     evento = {
         "event_id": event_id,
-        "occurred_at": datetime.now(timezone.utc).isoformat(),  # istante del fatto, mai l'arrivo
+        "occurred_at": occurred_at.isoformat(),  # istante del fatto, mai quello dell'invio
         "order_id": order_id,
         "district_id": district,
         "amount_eur": amount_eur,
     }
     return json.dumps(evento)
 
-print(costruisci_evento(1042, 1, "24.90", "centro"))
+confermato = datetime.now(timezone.utc)  # si legge una volta, quando l'ordine avviene
+primo_invio = costruisci_evento(1042, 1, confermato, "24.90", "centro")
+retry = costruisci_evento(1042, 1, confermato, "24.90", "centro")
+print(primo_invio == retry)  # True
 ```
 
-Il tempo di evento si genera sul dispositivo. Se l'orologio del telefono è sballato, per esempio impostato su un anno passato, il gateway deve correggere lo scarto confrontando il timestamp di invio con il momento della richiesta HTTP.
+Il tempo di evento nasce sul dispositivo, e l'orologio del telefono può essere sbagliato. Un rimedio è allegare a ogni invio anche l'ora del dispositivo in quel momento: il gateway la confronta con la propria, stima lo scarto e corregge `occurred_at` della stessa quantità.
+
+## Sliding e sessione in SQL
+
+La query precedente usa finestre tumbling, ottenute arrotondando l'orario con `toStartOfFifteenMinutes`. Una finestra sliding richiede un passaggio in più, perché ogni evento appartiene a più intervalli. Con ampiezza di 15 minuti e passo di 5, ogni ordine cade in tre finestre: `arrayMap` calcola i tre istanti di inizio e `arrayJoin` produce una riga per ciascuno.
+
+```sql
+-- Finestre sliding: 15 minuti di ampiezza, passo di 5; ogni evento entra in tre finestre.
+SELECT
+    inizio,
+    inizio + toIntervalMinute(15) AS fine,
+    uniqExact(event_id) AS ordini_unici
+FROM
+(
+    SELECT
+        event_id,
+        arrayJoin(arrayMap(k -> toStartOfFiveMinutes(occurred_at) - toIntervalMinute(5 * k), range(3))) AS inizio
+    FROM checkout_events
+)
+GROUP BY inizio
+ORDER BY inizio;
+```
+
+Le finestre sono otto, dalle 19:20 alle 19:55. Le quattro interne, da 19:30 a 19:45 come inizio, contano 3.000 ordini; quelle ai bordi ne contano meno (1.035, 2.069, 1.965, 931) perché coprono in parte istanti senza dati. La somma di tutte è 18.000, cioè 3 × 6.000: una colonna sliding non si somma mai per ottenere un totale.
+
+La sessione non ha confini fissi: si chiude quando un utente resta in silenzio oltre una soglia. In SQL si segna con 1 ogni evento distante almeno 30 minuti dal precedente, poi la somma progressiva di quei segni numera le sessioni. La funzione `lagInFrame` legge la riga precedente nella finestra di ciascun utente; per la prima riga il valore di riserva è l'orario stesso, quindi la distanza è zero.
+
+```sql
+-- Sessioni con 30 minuti di silenzio, su sei click di due utenti (esempio costruito).
+SELECT utente, sessione + 1 AS numero_sessione, min(ts) AS inizio, max(ts) AS fine, count() AS click
+FROM
+(
+    SELECT utente, ts, sum(nuova) OVER (PARTITION BY utente ORDER BY ts) AS sessione
+    FROM
+    (
+        SELECT
+            utente,
+            ts,
+            dateDiff('second', lagInFrame(ts, 1, ts) OVER (PARTITION BY utente ORDER BY ts), ts) >= 1800 AS nuova
+        FROM values('utente String, ts DateTime',
+            ('anna', '2026-03-06 19:00:00'), ('anna', '2026-03-06 19:10:00'), ('anna', '2026-03-06 19:35:00'),
+            ('anna', '2026-03-06 20:20:00'), ('bruno', '2026-03-06 19:05:00'), ('bruno', '2026-03-06 19:50:00'))
+    )
+)
+GROUP BY utente, sessione
+ORDER BY utente, sessione;
+```
+
+Escono quattro sessioni. Anna ne ha due: la prima va dalle 19:00 alle 19:35 con tre click, perché le pause di 10 e 25 minuti restano sotto la soglia, e la seconda è il click delle 20:20. I due click di Bruno distano 45 minuti, quindi formano due sessioni. La prima sessione di Anna dura 35 minuti: la soglia limita il silenzio, non la durata. E un evento in ritardo che cade in un buco può fondere due sessioni già pubblicate.
 
 ## Il budget di latenza di una finestra
 
-Il watermark non è l'unico ritardo della catena: ogni stadio ne aggiunge uno, e la somma decide quando la dashboard può mostrare un numero affidabile. Il conto con numeri costruiti per una pipeline di checkout, in condizioni normali:
+Ogni stadio della catena aggiunge un ritardo, e la somma decide quando la dashboard può mostrare un numero affidabile. Un conto con numeri di esempio, in condizioni normali:
 
 | Stadio | Ritardo tipico |
 |---|---:|
@@ -226,19 +292,36 @@ Il watermark non è l'unico ritardo della catena: ogni stadio ne aggiunge uno, e
 | Broker Kafka | 0,5 s |
 | Flush del consumer verso ClickHouse | 5 s |
 | Insert e visibilità in tabella | 1 s |
-| Totale senza watermark | 10 s |
+| Totale | 10 s |
 
-Il totale è 2 + 1,5 + 0,5 + 5 + 1 = 10 secondi. Se la pipeline concede un watermark di 30 secondi per i ritardatari ordinari, una finestra si chiude 10 + 30 = 40 secondi dopo il suo estremo superiore. Il requisito del turno operativo è 60 secondi, quindi il margine è 60 - 40 = 20 secondi.
+Il totale è 2 + 1,5 + 0,5 + 5 + 1 = 10 secondi: con un watermark più corto resterebbero fuori anche eventi regolari, quelli avvenuti negli ultimi secondi della finestra. Con un watermark di 30 secondi restano 30 - 10 = 20 secondi per i singhiozzi ordinari. Se la dashboard si aggiorna ogni 10 secondi, il numero definitivo compare al più tardi 30 + 10 = 40 secondi dopo la fine della finestra. Con un requisito di 60 secondi, il margine è 60 - 40 = 20 secondi.
 
-Questo budget regge finché la rete è normale. Il caso della galleria ha un ritardo massimo di 609 secondi, molto oltre i 30 del watermark: gli eventi arrivano dopo la chiusura e vanno trattati come correzioni. Le strade sono due. Si può riaprire la finestra e riscrivere il totale, a patto che la tabella di destinazione accetti aggiornamenti, oppure si pubblica il numero provvisorio con un'etichetta e si consolida in un secondo passaggio quando il 99° percentile del ritardo lo permette. In entrambi i casi si misura la quota di eventi che arrivano dopo il watermark: se supera l'1% del totale, il watermark è troppo corto o la fonte ha un problema da risolvere a monte.
+Il budget regge finché la rete è normale. Nel caso della galleria 600 ordini su 6.000, il 10%, superano i 30 secondi di ritardo (colonna `oltre_30_sec` della query corretta). Allungare il watermark a 10 minuti, un arrotondamento per eccesso dei 587 secondi osservati, cambia ciò che la dashboard può dichiarare. La query seguente ricostruisce tre istanti: considera solo le righe già arrivate e marca come definitiva una finestra quando sono passati 10 minuti dalla sua fine.
+
+```sql
+-- Che cosa vede il cruscotto in tre istanti, con un watermark di 10 minuti.
+SELECT
+    arrayJoin([toDateTime('2026-03-06 19:50:00'), toDateTime('2026-03-06 19:55:00'), toDateTime('2026-03-06 19:56:00')]) AS adesso,
+    toStartOfFifteenMinutes(occurred_at) AS finestra,
+    uniqExact(event_id) AS ordini_visti,
+    if(adesso >= finestra + toIntervalMinute(15) + toIntervalMinute(10), 'definitiva', 'provvisoria') AS stato
+FROM checkout_events
+WHERE ingested_at <= adesso
+GROUP BY adesso, finestra
+ORDER BY adesso, finestra;
+```
+
+Alle 19:50 la finestra 19:30 mostra 2.400 ordini ed è provvisoria: chi la leggesse come definitiva vedrebbe il 20% in meno. Alle 19:55 mostra 3.000 ordini ed è definitiva. La finestra 19:45 passa da 1.032 a 2.066 e poi a 2.273 ordini, sempre provvisoria. La colonna `oltre_10_minuti` segnala 9 ordini con un ritardo superiore a 600 secondi, eppure rientrano, perché il watermark si conta dalla fine della finestra e quegli ordini erano avvenuti minuti prima della chiusura.
+
+Il watermark lungo costa freschezza: ogni numero definitivo arriva con dieci minuti di ritardo, troppo per un prezzo dinamico. L'alternativa è pubblicare subito il valore provvisorio, etichettato, e correggerlo quando arrivano i ritardatari; la destinazione deve allora accettare riscritture, oppure ricalcolare la finestra in lettura come fanno le query di questa pagina. In entrambi i casi si misura la quota di eventi che arrivano dopo la chiusura della propria finestra. Se supera la soglia che hai dichiarato, per esempio l'1%, il watermark è troppo corto oppure la fonte ha un problema da risolvere a monte.
 
 ## Streaming continuo o micro-batch
 
-Prima delle finestre va deciso se serve davvero lo streaming. Il criterio: **usa lo stream processing continuo solo quando una macchina o un operatore prende una decisione entro pochi secondi dall'evento (blocco frodi, prezzo dinamico, allerta su guasti di checkout), usa il micro-batch o il batch pianificato per reportistica direzionale, contabilità, attribuzione e coorti.**
+Prima delle finestre va deciso se serve davvero lo streaming. Il criterio: **usa lo stream processing continuo solo quando una macchina o un operatore prende una decisione entro pochi secondi dall'evento (blocco frodi, prezzo dinamico, allerta su guasti di checkout); usa il micro-batch o il batch pianificato per reportistica direzionale, contabilità, attribuzione e coorti.**
 
-La confusione comune è costruire una pipeline Kafka, Flink e ClickHouse con latenza di 500 millisecondi per un report che il direttore guarda il lunedì alle nove. Sbagliare questa scelta moltiplica i costi infrastrutturali e la complessità di reperibilità (offset, ribilanciamento dei consumer, eventi fuori ordine) senza nessun vantaggio economico.
+L'errore tipico è costruire una pipeline Kafka, Flink e ClickHouse con latenza di 500 millisecondi per un report che il direttore guarda il lunedì alle nove. Sbagliare questa scelta moltiplica i costi infrastrutturali e il lavoro di reperibilità (offset, ribilanciamento dei consumer, eventi fuori ordine) senza alcun vantaggio economico.
 
-Restano fuori dalla lezione i motori con stato distribuito come Apache Flink, con i checkpoint, e i join tra due stream con buffer temporale.
+Restano fuori da qui i motori con stato distribuito come Apache Flink, con i loro checkpoint, e i join tra due stream con buffer temporale. In ClickHouse l'approccio è quello visto sopra: salvare gli eventi grezzi e calcolare le finestre in lettura, oppure mantenerle aggiornate con le [materialized view](/course/real-time-analytics/materialized-views).
 
 ## Verifica prima del rilascio di una pipeline
 
@@ -247,29 +330,29 @@ Restano fuori dalla lezione i motori con stato distribuito come Apache Flink, co
 <details>
 <summary>Mostra risposta</summary>
 
-Il ritardo sposta ordini da una finestra all'altra: nell'esempio 600 ordini passano dalla finestra 19:30 alla 19:45. I duplicati gonfiano entrambe di circa il 14%. Per distinguerli confronti `count()` con `uniqExact(event_id)` e il ritardo `ingested_at - occurred_at` per finestra.
+Il ritardo sposta ordini da una finestra all'altra: nell'esempio 600 ordini passano dalla finestra 19:30 alla 19:45. I duplicati gonfiano entrambe di circa il 14%. Per distinguerli confronti nella stessa query `count()` con `uniqExact(event_id)`, poi raggruppi gli ordini unici prima sul tempo di arrivo e poi sul tempo di evento.
 
 </details>
 
-2. Il 99° percentile del ritardo è 587 secondi. A che ora chiudi in modo definitivo la finestra 19:30-19:45?
+2. Il 99° percentile del ritardo è 587 secondi e lo usi come watermark. A che ora diventa definitiva la finestra 19:30-19:45?
 
 <details>
 <summary>Mostra risposta</summary>
 
-L'estremo superiore è 19:45:00; aggiungi il watermark di 587 secondi, circa 10 minuti, e ottieni le 19:54:47 circa. Prima di allora la finestra è provvisoria e va mostrata come tale.
+All'estremo superiore, 19:45:00, aggiungi 587 secondi, cioè 9 minuti e 47 secondi, e ottieni le 19:54:47. Prima di allora la finestra è provvisoria e va mostrata come tale.
 
 </details>
 
-3. Perché `uuid4()` generato a ogni invio non basta come `event_id`?
+3. Perché un `uuid4()` generato a ogni invio non funziona come `event_id`?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Un retry rigenera un identificativo diverso, quindi la deduplicazione non riconosce il duplicato. Serve un identificativo derivato dall'operazione, per esempio `uuid5` su `(order_id, version)`, che resta uguale a ogni tentativo.
+Un retry genera un identificativo diverso, quindi la deduplicazione non riconosce la copia. Serve un identificativo derivato dall'operazione, per esempio `uuid5` su `(order_id, version)`, uguale a ogni tentativo.
 
 </details>
 
-4. Per quale dei casi scegli lo streaming continuo: blocco frodi su un pagamento, report mensile di attribuzione, prezzo dinamico di consegna?
+4. Per quali casi scegli lo streaming continuo: blocco frodi su un pagamento, report mensile di attribuzione, prezzo dinamico di consegna?
 
 <details>
 <summary>Mostra risposta</summary>
@@ -278,11 +361,22 @@ Blocco frodi e prezzo dinamico, perché una decisione automatica cambia entro po
 
 </details>
 
-5. Quale finestra scegli per un conteggio contabile, quale per una soglia di allerta?
+5. Task in stile esame: sulla tabella `lab.checkout_events`, restituisci per ogni quartiere e finestra di 15 minuti sul tempo di evento il numero di ordini e il ricavo, contando una sola volta le righe ripetute anche se nessun merge è ancora passato. Quale query scrivi?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Tumbling per il conteggio contabile, perché ogni evento cade in un solo intervallo e i totali si sommano senza sovrapposizioni. Sliding per la soglia di allerta, che richiede una media mobile ricalcolata a intervalli brevi.
+`FINAL` applica in lettura la logica di `ReplacingMergeTree`: per ogni valore della chiave di ordinamento resta la copia con `ingested_at` più alto. Qui le copie di un ordine condividono tutta la chiave, quindi il conteggio è esatto: 1.500 ordini per ogni coppia, con 43.500 euro per il centro e 45.000 euro per la periferia in ciascuna finestra.
+
+```sql
+SELECT
+    district_id,
+    toStartOfFifteenMinutes(occurred_at) AS finestra,
+    count() AS ordini_unici,
+    sum(amount_eur) AS ricavo_eur
+FROM lab.checkout_events FINAL
+GROUP BY district_id, finestra
+ORDER BY district_id, finestra;
+```
 
 </details>

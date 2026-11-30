@@ -78,7 +78,24 @@ Note: il README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1
 ## Lezioni
 
 ### streaming
-Fonti e decisioni: da compilare.
+Lezione di contesto (nessun obiettivo in proprio), apertura del modulo: roadmap delle 13 lezioni e rimando all'esame; l'ultima domanda è un task in stile esame (`FINAL` + `GROUP BY` su finestre di 15 minuti).
+
+Fonti verificate (2026-11-30):
+
+- Dataflow: finestre fisse, sliding e di sessione; tempo di evento e di elaborazione; watermark euristico, a volte troppo veloce o troppo lento: https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf (il DOI https://doi.org/10.14778/2824032.2824076 risponde 403 alle richieste automatiche, per questo il link è al PDF VLDB)
+- Event time, processing time, watermark, finestre: https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/
+- Kafka at-least-once di default, producer idempotente (producer id e numero di sequenza): https://kafka.apache.org/41/design/design/
+- `ReplacingMergeTree` deduplica solo ai merge, a un momento non prevedibile; `FINAL` deduplica in lettura: https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replacingmergetree
+- `lagInFrame` rispetta la cornice, valore di riserva fuori cornice: https://clickhouse.com/docs/reference/functions/window-functions/lagInFrame
+- Esame: https://clickhouse.com/learn/certification
+- Deduplicazione degli insert (blocco identico o token): vedi la sezione `clickhouse-ottimizzazione`.
+
+Decisioni:
+
+- Tenuti dalla versione precedente: il caso della galleria, lo schema e i dati sintetici, il pannello sbagliato (2.743 e 4.104 ordini, 81.195 e 121.083 euro), i tre errori, il budget di latenza, il criterio streaming contro batch.
+- Il ritardo ora si misura sulla prima copia arrivata (`min(ingested_at)`): prima `max` includeva i 4 secondi del retry (massimo 609 e 6 secondi, ora 606 e 2; p99 587 invariato).
+- Corretti: la deduplicazione non è un'idea del modello Dataflow; il budget sommava la latenza di trasporto al watermark che già la contiene; il writer Python ricalcolava `occurred_at` a ogni invio; «picco mille volte più alto» non era sostenuto da nulla.
+- Nuovo: scomposizione ritardo/duplicati (2.400 e 3.600 unici), finestre sliding con `arrayJoin` (8 finestre, somma 18.000), sessioni con `lagInFrame` (4 sessioni), cruscotto alle 19:50/19:55/19:56 con watermark di 10 minuti. Le funzioni `tumble`/`hop` non sono usate (la pagina https://clickhouse.com/docs/reference/functions/regular-functions/time-window-functions le dà come sperimentali).
 
 ### clickhouse-fondamenti
 Fonti verificate (Context7 `/clickhouse/clickhouse-docs` e clickhouse.com/docs, 2026-11-29):
