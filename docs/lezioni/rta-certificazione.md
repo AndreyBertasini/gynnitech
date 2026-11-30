@@ -41,7 +41,7 @@ wsl -e bash -c "cd /mnt/c/Users/User/Desktop/gynnitech && PYTHONPATH=~/chlib pyt
 
 Verifica: lo stesso comando su `src/content/corso/real-time-analytics/cdc-pattern.mdx` deve uscire con 0 e stampare «6 blocchi, 43 istruzioni eseguite» (dalla riscrittura del Task 8) e «ClickHouse 26.11.1.1 · chDB 26.11.1». Il venv `<scratchpad>/chvenv` di Windows non serve.
 
-Note: il README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1»; qui gira 26.11.1.1, quindi rifare il confronto se un comportamento differisce. `cdc-pattern.mdx` passa: nessun debito da sanare nel Task 7.
+Note: il modulo è verificato su chDB 4.5.1 = ClickHouse 26.11.1.1; con un'altra versione rifare il confronto se un comportamento differisce. `cdc-pattern.mdx` passa: nessun debito da sanare nel Task 7.
 
 ## Obiettivo d'esame -> lezione
 
@@ -123,6 +123,7 @@ Decisioni:
 - La v1 ha 116 parti compatte e `EXPLAIN` riporta 580 granuli (non 612 come diceva la versione precedente); la prosa lo dice senza spiegare il formato compatto oltre il necessario.
 - Metà «matches a given file format» dell'obiettivo: solo citata in prosa con `DESCRIBE file(...)`, insegnata in `caricare-dati-file-s3` (vedi «Link da aggiungere»).
 - Comportamento chDB uguale al server per tutto ciò che la lezione usa (errori `BAD_ARGUMENTS`, `ILLEGAL_COLUMN`, `UNKNOWN_ELEMENT_OF_ENUM` come da documentazione).
+- Revisione finale (2026-11-30): projection aggregata (`GROUP BY` nella projection, anche dentro `CREATE TABLE`): https://clickhouse.com/docs/concepts/features/projections/projections; `index_granularity_bytes` 10485760 letto da `system.merge_tree_settings`; database `Shared` in Cloud: https://clickhouse.com/docs/products/cloud/features/infrastructure/shared-catalog
 
 ### caricare-dati-file-s3
 Passo preliminare (2026-11-29): `s3()` raggiunge dal runner in WSL il bucket pubblico della documentazione, `https://datasets-documentation.s3.eu-west-3.amazonaws.com/nyc-taxi/trips_0.gz` (`TabSeparatedWithNames`, 1.000.660 righe, con e senza `NOSIGN`); `url()` legge lo stesso oggetto. Gli esempi `s3()` stanno quindi in blocchi `sql` eseguiti. Il runner con questa lezione dura circa un minuto (due letture complete del file remoto) e richiede rete.
@@ -348,6 +349,11 @@ Decisioni:
 - Fix di revisione (2026-11-30): confronto dei byte del rollup contro la grezza con `uniqExact` (712.800, non i 237.600 del `count()`); indici e projection dimostrati su `ripasso.ordini_indici` (granuli da 8 righe, ordinata per `ts`): `minmax` 10 granuli su 126, `set` 123, poi `ReadFromMergeTree (per_canale)` con 45 (runner).
 - Non eseguite nello script, perché copiate dalle lezioni: `FROM INFILE` (clausola del client), `DELETE … IN PARTITION`.
 - `category` passata da «Sintesi Operativa» a `Tecnico`, come da vincoli del piano.
+- Revisione finale (2026-11-30), ambiente e ClickHouse Cloud: la pagina d'esame parla di «a ClickHouse service» con `clickhouse-client` in un ambiente HackerRank e non nomina ClickHouse Cloud: https://clickhouse.com/learn/certification
+- Motori in Cloud (`MergeTree` -> `SharedMergeTree`, visibile in `SHOW CREATE TABLE`): https://clickhouse.com/docs/products/cloud/guides/cloud-compatibility, https://clickhouse.com/docs/products/cloud/features/infrastructure/shared-merge-tree
+- Database `Shared` assegnato automaticamente: https://clickhouse.com/docs/products/cloud/features/infrastructure/shared-catalog
+- Deduplicazione degli insert su Shared MergeTree: https://clickhouse.com/docs/integrations/language-clients/python/advanced-inserting; finestra `replicated_deduplication_window` (ClickPipes): https://clickhouse.com/docs/integrations/clickpipes/kafka/best-practices
+- `file()` relativo a `user_files_path` del server: https://clickhouse.com/docs/reference/functions/table-functions/file; file locali da `clickhouse-client` verso un servizio Cloud: https://clickhouse.com/docs/integrations/data-ingestion/insert-local-files
 
 ### caso-studio
 Lezione di contesto (nessun obiettivo in proprio): progetto unico dal file all'allarme che usa almeno una volta ogni categoria d'esame, con una tabella finale categoria -> punto del progetto -> lezione. La prima domanda finale è un task in stile esame (bucket di 10 minuti con `-Merge`).

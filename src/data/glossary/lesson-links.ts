@@ -48,6 +48,7 @@ export const lessonLinks: Record<string, string[]> = {
   cdp: ['analisi-marketing/cdp-identity-resolution-audience-activation'],
   'churn-rate': ['marketing-data-science/churn-prediction', 'marketing-data-science/retention'],
   'columnar-storage': ['data-warehousing/fondamenti', 'real-time-analytics/clickhouse-fondamenti'],
+  cdc: ['real-time-analytics/cdc-pattern', 'kafka-streaming/kafka-connect'],
   'data-contract': ['kafka-streaming/kafka-schema-registry', 'data-warehousing/schema-evolution'],
   'data-warehouse': ['data-warehousing/fondamenti', 'data-warehousing/caso-studio'],
   glue: ['s3-data-lake/governance', 's3-data-lake/query-engines'],
