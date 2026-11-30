@@ -1,141 +1,257 @@
 ---
 title: Dashboard real-time e monitoring operativo
 description: >-
-  Progettare pannelli operativi su ClickHouse che leggono rollup al minuto, nascondono il minuto aperto e confrontano ogni metrica con la baseline di sette giorni prima.
+  Progettare pannelli operativi su ClickHouse che leggono un rollup al minuto resistente ai retry, nascondono il minuto aperto, mostrano la freschezza del dato e confrontano ogni metrica con la stessa ora di sette giorni prima.
 module: "Modulo 12: Real-time analytics con ClickHouse"
-order: 5
-category: Decisione
+order: 10
+category: Tecnico
 headerImage: /course-headers/real-time-analytics-dashboards-ginnytech-ad.webp
-headerImageAlt: >-
-  Dashboard real-time - immagine ufficiale della lezione su GinnyTech
+headerImageAlt: "Dashboard real-time e monitoring operativo - immagine ufficiale della lezione su GinnyTech, creata da AD"
 difficulty: advanced
-duration: 40 min
+duration: 45 min
 prerequisites:
-  - real-time-analytics/cdc-pattern
+  - real-time-analytics/funzioni-e-aggregazioni
+  - real-time-analytics/materialized-views
 learningObjectives:
-  - Calcolare il carico di query di una dashboard con auto-refresh e ridurlo leggendo da un rollup al minuto
+  - Calcolare il carico di query di una dashboard con auto-refresh e confrontare righe e byte letti dalla tabella grezza e da tre rollup al minuto
   - Scrivere la query di un pannello che esclude il minuto aperto, mostra la freschezza e confronta con la baseline a 7 giorni
   - Distinguere una dashboard operativa da una analitica e collegare ogni soglia a un owner e a un runbook
 formato: "didattica-v2"
 binario: "ml-tabellare"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2026-11-29
 ---
 
-Durante un Black Friday una dashboard in sala controllo ha sedici pannelli che si aggiornano ogni cinque secondi interrogando direttamente la tabella grezza degli eventi in ClickHouse. Quaranta operatori tengono la pagina aperta sul proprio browser. I nodi arrivano al 100% di CPU, l'ingestione da Kafka rallenta e il grafico degli ordini mostra l'ultimo minuto sempre dimezzato, come un falso crollo delle vendite. È uno scenario costruito, con numeri di esempio: la causa non è il traffico dei clienti, è il modo in cui è stata disegnata la dashboard.
+Durante un Black Friday una dashboard in sala controllo ha sedici pannelli che si aggiornano ogni cinque secondi interrogando direttamente la tabella grezza degli eventi in ClickHouse. Quaranta operatori tengono la pagina aperta sul proprio browser. I nodi arrivano al 100% di CPU, l'ingestione da Kafka rallenta e il grafico dei pagamenti mostra l'ultimo minuto quasi ogni volta sotto gli altri, come un falso crollo delle vendite. È uno scenario costruito, con numeri di esempio: la causa non è il traffico dei clienti, è il modo in cui è stata disegnata la dashboard.
 
 > **Idea chiave:** una dashboard real-time è operativa solo se legge tabelle pre-aggregate al minuto, nasconde il bucket ancora aperto, mostra il ritardo del dato e confronta ogni numero con la stessa ora di sette giorni prima.
 
+> **Obiettivi d'esame coperti:** nessuno, lezione di contesto
+
 ## Quaranta browser aperti e il falso crollo dell'ultimo minuto
 
-Il negozio incassa 1.200 tentativi di pagamento al minuto nell'ora di punta e vuole sorvegliare il tasso di rifiuto per gateway. Il team costruisce sedici pannelli con refresh a 5 secondi, ciascuno con una `SELECT` sulla tabella grezza delle ultime 24 ore.
+Il negozio riceve 1.200 tentativi di pagamento al minuto nell'ora di punta e vuole sorvegliare il tasso di rifiuto per gateway, il servizio esterno che autorizza la carta. Il team costruisce sedici pannelli con refresh a 5 secondi, ciascuno con una `SELECT` sulla tabella grezza delle ultime 24 ore.
 
-Il carico si calcola in tre righe. Ogni browser lancia 16 / 5 = 3,2 query al secondo. Con 40 browser sono 3,2 × 40 = 128 query al secondo. Ogni query scansiona 24 ore × 60 minuti × 1.200 tentativi = 1.728.000 righe, quindi il cluster legge 128 × 1.728.000 = 221.184.000 righe al secondo, solo per tenere aggiornato un monitor.
+Il carico si calcola in tre righe. Ogni browser lancia 16 / 5 = 3,2 query al secondo. Con 40 browser sono 3,2 × 40 = 128 query al secondo. Se il traffico restasse quello di punta per 24 ore, ogni query dovrebbe leggere 24 × 60 × 1.200 = 1.728.000 righe, quindi il cluster leggerebbe 128 × 1.728.000 = 221.184.000 righe al secondo, solo per tenere aggiornato un monitor.
 
-Il secondo guasto è visivo. Il grafico raggruppa per minuto fino a `now()`. Quando un dirigente guarda lo schermo al secondo 12 del minuto corrente, l'ultimo punto contiene 12 secondi di ordini invece di 60, cioè il 20% del valore normale: la linea scende dell'80% a ogni minuto, e sembra un blocco del sito.
+Il secondo guasto è visivo. Il grafico raggruppa per minuto fino a `now()`. Quando un dirigente guarda lo schermo al secondo 12 del minuto corrente, l'ultimo punto contiene 12 secondi di tentativi invece di 60, cioè il 20% del valore normale: la linea scende dell'80% e sembra un blocco del sito.
 
-Il terzo guasto è di significato. Un contatore rosso dice «42 pagamenti rifiutati nell'ultimo minuto». Su 1.200 tentativi sono 42 / 1.200 = 3,5%, ma nessuno sa se sia normale per il venerdì alle 11:00 o un'anomalia rispetto alla settimana prima.
+Il terzo guasto è di significato. Un contatore rosso dice «42 pagamenti rifiutati nell'ultimo minuto». Su 1.200 tentativi sono 42 / 1.200 = 3,5%, ma nessuno sa se sia normale per un venerdì alle 11:00 o un'anomalia rispetto alla settimana prima.
 
 ## Rollup, minuto aperto, baseline
 
 Tre meccanismi correggono i tre guasti.
 
-Il primo disaccoppia lo stream dalle query dei pannelli con una tabella di rollup al minuto, alimentata da una materialized view (vedi la lezione precedente su `AggregatingMergeTree`). Il pannello chiede sempre gli stessi raggruppamenti, quindi li calcoliamo una volta sola in ingestione. Nel caso del negozio una giornata passa da 1.728.000 righe grezze a 1.440 righe di rollup, un rapporto di 1.728.000 / 1.440 = 1.200 a 1. Il carico del paragrafo precedente scende a 128 × 1.440 = 184.320 righe al secondo.
+Il primo separa lo stream dalle query dei pannelli con una tabella di rollup, cioè una tabella che contiene gli aggregati per minuto e gateway, riempita da una [materialized view](/course/real-time-analytics/materialized-views) a ogni insert. Il pannello chiede sempre gli stessi raggruppamenti, quindi si preparano in ingestione. Con due gateway e un rollup completamente fuso, una giornata passa da 1.728.000 righe grezze a 1.440 × 2 = 2.880 righe, un rapporto di 600 a 1. Il carico del paragrafo precedente scende a 128 × 2.880 = 368.640 righe al secondo.
 
-Il secondo esclude il bucket aperto. Il minuto corrente è incompleto per definizione, quindi la serie si ferma a `minuto < toStartOfMinute(now())`. Un indicatore separato mostra la freschezza, cioè quanti secondi sono passati dall'ultimo evento ricevuto. Così distingui «zero ordini perché il sito è fermo» da «zero ordini perché il connettore Kafka è morto».
+Il secondo esclude il bucket aperto. Il minuto corrente è incompleto per definizione, quindi la serie si ferma a `minuto < toStartOfMinute(now())`. Un indicatore separato mostra la freschezza, cioè quanti secondi sono passati dall'ultimo evento ricevuto. Un ritardo che cresce dice una cosa sola: non stanno arrivando dati. Può essere fermo il checkout, che non produce eventi, oppure il connettore Kafka, che non li consegna, e il timestamp dell'ultimo evento è identico nei due casi. Per distinguerli serve un segnale indipendente dagli eventi di pagamento: il ritardo del consumer sul topic, un evento di heartbeat che il checkout invia anche senza vendite, oppure i contatori del produttore. Se il ritardo del consumer cresce, o il produttore continua a contare mentre la tabella è ferma, si chiama la piattaforma dati; se tacciono anche heartbeat e produttore, il turno checkout; senza nessun segnale, entrambi.
 
-Il terzo ancora il numero alla baseline: il valore della stessa ora sette giorni prima, che assorbe l'effetto del giorno della settimana. Ogni soglia riporta nel titolo il proprietario e l'azione, per esempio «se il tasso di rifiuto supera l'8% per 3 minuti, chiama il turno checkout e passa al gateway B».
+Il terzo ancora il numero a una baseline, un valore di riferimento: la stessa ora di sette giorni prima, che assorbe l'effetto del giorno della settimana. Ogni soglia ha un proprietario e un'azione, per esempio «se il tasso di rifiuto di un gateway supera l'8% per 3 minuti, il turno checkout sposta il traffico sull'altro».
 
 ```mermaid
 flowchart LR
     A["Eventi di pagamento (Kafka)"] --> B["Tabella grezza"]
     B --> C["Materialized view"]
-    C --> D["Rollup al minuto"]
+    C --> D["Rollup per minuto e gateway"]
     D --> E["Pannelli (refresh 10-30 s)"]
     B -. "solo analisi ad hoc" .-> F["Query esplorative"]
 ```
 
 ## Lo scenario in locale
 
-Per toccare i numeri, il blocco seguente costruisce lo scenario in chDB. Genera otto giorni di storia con 20 tentativi al minuto, per tenere la tabella piccola. Il tasso normale di rifiuto è 1 su 20, cioè 5%; negli ultimi 10 minuti chiusi sale a 4 su 20, cioè 20%; il minuto aperto ha ricevuto solo 4 eventi su 20. Gli istanti sono calcolati rispetto a `now()`, quindi i minuti cambiano a ogni esecuzione, mentre i conteggi restano uguali.
+Per toccare i numeri, il blocco seguente costruisce lo scenario in chDB, il motore ClickHouse in-process per Python. Genera otto giorni di storia con 40 tentativi al minuto, 20 per gateway, per tenere la tabella piccola. In condizioni normali ogni gateway rifiuta 1 tentativo su 20, cioè il 5%. Negli ultimi 10 minuti chiusi `gateway_b` ne rifiuta 7 su 20, il 35%. L'istante «adesso» è fissato alle 11:00:12 UTC di venerdì 27 novembre 2026, così ogni esecuzione dà gli stessi numeri; in produzione al suo posto c'è `now()`. Il minuto delle 11:00 è quindi aperto e ha ricevuto 8 eventi su 40.
 
 ```sql
-CREATE DATABASE lab ENGINE = Atomic;
-USE lab;
+CREATE DATABASE lab;
 
-CREATE TABLE eventi_pagamento
+CREATE TABLE lab.eventi_pagamento
 (
-    occurred_at DateTime,
-    ingested_at DateTime,
+    id_tentativo UInt64,
+    occurred_at DateTime('UTC'),
+    ingested_at DateTime('UTC'),
     gateway LowCardinality(String),
     esito LowCardinality(String)
 )
 ENGINE = MergeTree
 ORDER BY occurred_at;
 
-CREATE TABLE agg_pagamenti_1m
+CREATE TABLE lab.agg_pagamenti_1m
 (
-    minuto DateTime,
-    tentativi_state AggregateFunction(count),
-    falliti_state AggregateFunction(sum, UInt64),
-    ultimo_ingest_state AggregateFunction(max, DateTime)
+    minuto DateTime('UTC'),
+    gateway LowCardinality(String),
+    tentativi_state AggregateFunction(uniqExact, UInt64),
+    rifiutati_state AggregateFunction(uniqExactIf, UInt64, UInt8),
+    ultimo_ingest_state AggregateFunction(max, DateTime('UTC'))
 )
 ENGINE = AggregatingMergeTree
-ORDER BY minuto;
+ORDER BY (minuto, gateway);
 
-CREATE MATERIALIZED VIEW agg_pagamenti_1m_mv TO agg_pagamenti_1m AS
+CREATE MATERIALIZED VIEW lab.agg_pagamenti_1m_mv TO lab.agg_pagamenti_1m AS
 SELECT
     toStartOfMinute(occurred_at) AS minuto,
-    countState() AS tentativi_state,
-    sumState(toUInt64(esito = 'rifiutato')) AS falliti_state,
+    gateway,
+    uniqExactState(id_tentativo) AS tentativi_state,
+    uniqExactIfState(id_tentativo, esito = 'rifiutato') AS rifiutati_state,
     maxState(ingested_at) AS ultimo_ingest_state
-FROM eventi_pagamento
-GROUP BY minuto;
+FROM lab.eventi_pagamento
+GROUP BY minuto, gateway;
 
--- Otto giorni di storia, 20 tentativi al minuto. Un minuto k fa vale toStartOfMinute(now()) - k minuti.
--- Normale: 1 rifiuto su 20 (5%). Negli ultimi 10 minuti chiusi: 4 su 20 (20%).
--- Il minuto aperto (k = 0) ha ricevuto solo 4 eventi su 20.
-INSERT INTO eventi_pagamento
+-- k = quanti minuti prima delle 11:00; pos = posizione nel minuto (0-39).
+-- Posizioni pari: gateway_a. Dispari: gateway_b. j = indice del tentativo dentro il gateway.
+INSERT INTO lab.eventi_pagamento
 SELECT
-    toStartOfMinute(now()) - toIntervalMinute(intDiv(number, 20)) + toIntervalSecond((number % 20) * 3) AS occurred_at,
+    number AS id_tentativo,
+    toDateTime('2026-11-27 11:00:00', 'UTC') - toIntervalMinute(k) + toIntervalSecond(intDiv(pos * 3, 2)) AS occurred_at,
     occurred_at + toIntervalSecond(2) AS ingested_at,
-    if(number % 2 = 0, 'gateway_a', 'gateway_b') AS gateway,
-    if((number % 20) < if(intDiv(number, 20) BETWEEN 1 AND 10, 4, 1), 'rifiutato', 'ok') AS esito
-FROM numbers(8 * 1440 * 20)
-WHERE intDiv(number, 20) > 0 OR (number % 20) < 4;
+    if(pos % 2 = 0, 'gateway_a', 'gateway_b') AS gateway,
+    if(j < if(gateway = 'gateway_b' AND k BETWEEN 1 AND 10, 7, 1), 'rifiutato', 'ok') AS esito
+FROM
+(
+    SELECT number, intDiv(number, 40) AS k, number % 40 AS pos, intDiv(pos, 2) AS j
+    FROM numbers(8 * 1440 * 40)
+)
+WHERE k > 0 OR pos < 8;
 
-SELECT count() AS righe_grezze, (SELECT count() FROM agg_pagamenti_1m) AS righe_rollup FROM eventi_pagamento;
+-- Fusione forzata solo per contare le righe del rollup a merge completati.
+OPTIMIZE TABLE lab.agg_pagamenti_1m FINAL;
+
+SELECT
+    (SELECT count() FROM lab.eventi_pagamento) AS righe_grezze,
+    (SELECT count() FROM lab.agg_pagamenti_1m) AS righe_rollup;
 ```
 
-La `SELECT` finale del blocco di setup conta le righe: 230.384 righe grezze contro 11.520 righe di rollup, perché 8 giorni × 1.440 minuti = 11.520 e 11.520 × 20 = 230.400, meno le 16 righe che mancano al minuto aperto (ne ha 4 invece di 20). Il rapporto è circa 20 a 1, che coincide con i tentativi al minuto. Con 1.200 tentativi al minuto sarebbe 1.200 a 1.
+Le righe grezze sono 460.768 e quelle del rollup 23.040. Otto giorni sono 8 × 1.440 = 11.520 minuti, che per 2 gateway fanno le 23.040 righe di rollup; le grezze sono 11.520 × 40 = 460.800 meno le 32 che mancano al minuto aperto. Il rapporto è circa 20 a 1, cioè i 40 tentativi al minuto divisi tra le due righe. Con 1.200 tentativi al minuto sarebbe 600 a 1.
 
-La tabella di rollup usa tre colonne di stato: il conteggio dei tentativi, la somma dei rifiuti e il massimo del timestamp di ingestione. Sono tutte fondibili, quindi la lettura con `countMerge`, `sumMerge` e `maxMerge` resta corretta anche quando un lotto in ritardo lascia due righe per lo stesso minuto. Il tasso di rifiuto non si memorizza mai come percentuale, perché una percentuale non si somma: si conservano numeratore e denominatore e si divide solo in lettura. È lo stesso principio della lezione sulle materialized view, applicato a un pannello, e spiega perché la query del pannello calcola `falliti * 100.0 / tentativi` solo nell'ultimo passaggio, con `nullIf` per evitare la divisione per zero in un minuto senza traffico.
+La scelta delle colonne di stato merita una spiegazione. Una vista incrementale elabora ogni blocco che entra nella sorgente, copie dei retry comprese, e non sa se un evento è già arrivato. Con `countState` e `sumState` un messaggio rimandato conterebbe due volte. Gli stati `uniqExactState` e `uniqExactIfState` sull'identificativo del tentativo non cambiano se lo stesso identificativo ripassa, la regola già vista nella lezione sullo [streaming](/course/real-time-analytics/streaming). La deduplicazione degli insert non basta: riconosce un blocco identico, o con lo stesso token, solo quando la sua finestra è attiva, e su una `MergeTree` non replicata di default non lo è ([pattern di ingestion](/course/real-time-analytics/clickhouse-ottimizzazione)).
 
-## Tre errori nella progettazione dei pannelli
-
-Questa è la query di un pannello mal disegnato. Interroga la tabella grezza, include il minuto corrente e non offre né rapporto percentuale né confronto.
+La prova: i 40 eventi delle 10:55 arrivano una seconda volta, con un orario di arrivo più tardo.
 
 ```sql
--- Il pannello costruito male: tabella grezza e minuto aperto fino a now().
+-- Retry: gli stessi tentativi, con un nuovo orario di arrivo.
+INSERT INTO lab.eventi_pagamento
+SELECT id_tentativo, occurred_at, ingested_at + toIntervalSecond(5), gateway, esito
+FROM lab.eventi_pagamento
+WHERE occurred_at >= '2026-11-27 10:55:00' AND occurred_at < '2026-11-27 10:56:00'
+SETTINGS async_insert = 0;
+
 SELECT
-    toStartOfMinute(occurred_at) AS minuto,
-    count() AS tentativi
-FROM eventi_pagamento
-WHERE occurred_at >= now() - INTERVAL 6 HOUR
-GROUP BY minuto
-ORDER BY minuto DESC
-LIMIT 3;
+    (SELECT count() FROM lab.eventi_pagamento
+     WHERE occurred_at >= '2026-11-27 10:55:00' AND occurred_at < '2026-11-27 10:56:00') AS righe_grezze,
+    uniqExactMerge(tentativi_state) AS tentativi_rollup,
+    uniqExactIfMerge(rifiutati_state) AS rifiutati_rollup
+FROM lab.agg_pagamenti_1m
+WHERE minuto = '2026-11-27 10:55:00';
 ```
 
-Il risultato mostra 20 tentativi per ogni minuto chiuso e 4 per il minuto aperto: è il crollo a scogliera, 4 / 20 = 20% del valore normale.
+La tabella grezza ora ha 80 righe per quel minuto, il rollup continua a contare 40 tentativi e 8 rifiuti. Il prezzo è la dimensione dello stato: `uniqExactState` conserva gli identificativi, quindi occupa spazio in proporzione agli eventi distinti e non al numero di righe del rollup ([uniqExact](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqExact)). Se i duplicati vengono tolti a monte, prima dell'insert, e questo è garantito, `countState` e `sumState` sono molto più leggeri. `uniqState` è una via di mezzo: stima invece di contare, con un campione di dimensione limitata ([uniq contro uniqExact](/course/real-time-analytics/funzioni-e-aggregazioni#uniq-contro-uniqexact-quanto-sbaglia-la-stima)).
+
+Il tasso di rifiuto non si memorizza mai come percentuale, perché le percentuali non si sommano: si conservano numeratore e denominatore e si divide solo in lettura.
+
+## Lo stesso pannello su tabella grezza e su rollup
+
+Il pannello mal disegnato interroga la tabella grezza, include il minuto aperto e conta le righe. Quello sotto fa la stessa domanda al rollup. Le due query usano `max_threads = 1` per rendere ripetibili le righe lette.
+
+```sql
+-- Il pannello costruito male: tabella grezza, 24 ore, minuto aperto compreso.
+WITH toDateTime('2026-11-27 11:00:12', 'UTC') AS adesso
+SELECT toStartOfMinute(occurred_at) AS minuto, count() AS tentativi
+FROM lab.eventi_pagamento
+WHERE occurred_at >= adesso - INTERVAL 24 HOUR AND occurred_at <= adesso
+GROUP BY minuto
+ORDER BY minuto DESC
+LIMIT 3
+SETTINGS max_threads = 1;
+
+-- La stessa domanda sul rollup, solo minuti chiusi.
+WITH toDateTime('2026-11-27 11:00:12', 'UTC') AS adesso
+SELECT minuto, uniqExactMerge(tentativi_state) AS tentativi
+FROM lab.agg_pagamenti_1m
+WHERE minuto >= toStartOfMinute(adesso) - INTERVAL 24 HOUR AND minuto < toStartOfMinute(adesso)
+GROUP BY minuto
+ORDER BY minuto DESC
+LIMIT 3
+SETTINGS max_threads = 1;
+```
+
+La prima query restituisce 8 tentativi per le 11:00 e 40 per le 10:59 e le 10:58: è il crollo a scogliera, 8 / 40 = 20% del valore normale. La seconda mostra 40, 40, 40. Le righe lette sono 59.400 sulla tabella grezza e 6.656 sul rollup, circa 9 volte meno. Il conto teorico direbbe 20 volte (57.600 righe grezze contro 2.880), ma ClickHouse legge a granuli interi, di 8.192 righe al massimo, e su un rollup così piccolo l'arrotondamento pesa molto.
+
+I byte raccontano un'altra storia: 237.600 sulla grezza e 1.304.576 sul rollup, 5,5 volte di più. La query grezza legge una sola colonna di quattro byte per riga, il rollup legge stati che contengono identificativi. Per capire quanto del costo dipende dal tipo di stato, il blocco seguente riempie altri due rollup dalla stessa tabella, uno con `uniqState` e uno con `countState`, e aggiunge il confronto onesto sulla grezza: quello che deduplica con `uniqExact`.
+
+```sql
+CREATE TABLE lab.agg_stime_1m
+(
+    minuto DateTime('UTC'),
+    gateway LowCardinality(String),
+    tentativi_state AggregateFunction(uniq, UInt64)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (minuto, gateway);
+
+CREATE TABLE lab.agg_conteggi_1m
+(
+    minuto DateTime('UTC'),
+    gateway LowCardinality(String),
+    tentativi_state AggregateFunction(count)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (minuto, gateway);
+
+INSERT INTO lab.agg_stime_1m
+SELECT toStartOfMinute(occurred_at) AS minuto, gateway, uniqState(id_tentativo)
+FROM lab.eventi_pagamento GROUP BY minuto, gateway;
+
+INSERT INTO lab.agg_conteggi_1m
+SELECT toStartOfMinute(occurred_at) AS minuto, gateway, countState()
+FROM lab.eventi_pagamento GROUP BY minuto, gateway;
+
+OPTIMIZE TABLE lab.agg_stime_1m FINAL;
+OPTIMIZE TABLE lab.agg_conteggi_1m FINAL;
+
+-- Tabella grezza deduplicata in lettura.
+SELECT toStartOfMinute(occurred_at) AS minuto, uniqExact(id_tentativo) AS tentativi
+FROM lab.eventi_pagamento
+WHERE occurred_at >= '2026-11-26 11:00:00' AND occurred_at < '2026-11-27 11:00:00'
+GROUP BY minuto ORDER BY minuto DESC LIMIT 3
+SETTINGS max_threads = 1;
+
+-- Le stesse 24 ore dai due rollup alternativi.
+SELECT minuto, uniqMerge(tentativi_state) AS tentativi
+FROM lab.agg_stime_1m
+WHERE minuto >= '2026-11-26 11:00:00' AND minuto < '2026-11-27 11:00:00'
+GROUP BY minuto ORDER BY minuto DESC LIMIT 3
+SETTINGS max_threads = 1;
+
+SELECT minuto, countMerge(tentativi_state) AS tentativi
+FROM lab.agg_conteggi_1m
+WHERE minuto >= '2026-11-26 11:00:00' AND minuto < '2026-11-27 11:00:00'
+GROUP BY minuto ORDER BY minuto DESC LIMIT 3
+SETTINGS max_threads = 1;
+
+-- Il minuto con il retry, letto dai due rollup.
+SELECT
+    (SELECT uniqMerge(tentativi_state) FROM lab.agg_stime_1m WHERE minuto = '2026-11-27 10:55:00') AS con_uniq,
+    (SELECT countMerge(tentativi_state) FROM lab.agg_conteggi_1m WHERE minuto = '2026-11-27 10:55:00') AS con_count;
+```
+
+| Sorgente della serie (24 ore) | Righe lette | Byte letti | Regge i retry |
+|---|---:|---:|---|
+| Grezza, `count()` (minuto aperto compreso) | 59.400 | 237.600 | no |
+| Grezza, `uniqExact` | 59.400 | 712.800 | sì |
+| Rollup, `uniqExactState` | 6.656 | 1.304.576 | sì |
+| Rollup, `uniqState` | 6.656 | 718.848 | sì, stima |
+| Rollup, `countState` | 6.656 | 133.120 | no |
+
+Sugli ultimi minuti chiusi le tre nuove query rispondono 40, ma sul minuto del retry `uniq` dice 40 e `count` dice 80. Il rollup riduce sempre le righe da raggruppare, ma i byte dipendono dallo stato scelto: `countState` ne legge un decimo di `uniqExactState` (133.120 / 1.304.576), e proprio per questo non può sapere se un evento è già passato. Con 1.200 tentativi al minuto ogni stato esatto conterrebbe circa 600 identificativi invece di 20, e crescerebbe il divario di byte letti tra il rollup con `uniqExactState` e quello con `countState`. La decisione quindi è dove deduplicare: a monte, se puoi garantirlo, e il rollup resta fatto di conteggi leggeri; nel rollup, se non puoi, accettando il peso. Una terza strada è consolidare in numeri semplici i minuti ormai fuori dalla finestra dei retry, con una [vista refreshable](/course/real-time-analytics/materialized-views) o un job pianificato. Byte e righe lette non sono tempi: prima di scegliere, misura la durata delle query su un servizio con il tuo volume.
+
+## Tre errori nella progettazione dei pannelli
 
 ### Puntare il refresh automatico sulla tabella grezza
 
 **Sintomo:** CPU al 100% quando la sala controllo apre la pagina, ingestione che rallenta, query che si accodano.
 
-**Perché succede:** i pannelli chiedono sempre gli stessi raggruppamenti, ma ogni browser li ricalcola dai dati grezzi. Con i numeri del primo paragrafo sono 221 milioni di righe al secondo contro 184 mila.
+**Perché succede:** i pannelli chiedono sempre gli stessi raggruppamenti, ma ogni browser li ricalcola dai dati grezzi. Con i numeri del primo paragrafo sono circa 221 milioni di righe al secondo da raggruppare contro 369 mila. Sembra ragionevole perché in prova, con un solo browser, la query risponde subito.
 
-**Come si corregge:** pannelli solo su rollup, tabella grezza riservata all'analisi manuale.
+**Come si corregge:** pannelli solo sul rollup, con lo stato più leggero che la tua pipeline permette, e tabella grezza riservata all'analisi manuale.
 
 ### Includere il minuto ancora in corso
 
@@ -143,7 +259,7 @@ Il risultato mostra 20 tentativi per ogni minuto chiuso e 4 per il minuto aperto
 
 **Perché succede:** il filtro finisce a `now()` e il bucket contiene solo i secondi trascorsi. Sembra innocuo perché il dato è «il più fresco possibile».
 
-**Come si corregge:** ferma la serie all'ultimo minuto chiuso e mostra a parte la freschezza.
+**Come si corregge:** ferma la serie all'ultimo minuto chiuso e mostra a parte la freschezza. Se gli eventi arrivano con parecchi secondi di ritardo, anche il minuto appena chiuso è incompleto: escludilo o segnalalo come provvisorio, con lo stesso ragionamento del watermark visto nello [streaming](/course/real-time-analytics/streaming).
 
 ### Contatori assoluti senza denominatore né freschezza
 
@@ -162,71 +278,120 @@ I criteri, in ordine di priorità:
 3. Affianca alla metrica corrente il valore della stessa finestra sette giorni prima, con tasso percentuale e scostamento.
 4. Limita la dashboard operativa a 5-7 pannelli e scrivi in ciascuno soglia, team responsabile e link al runbook.
 
-La query del pannello principale, sul rollup dello scenario:
+La query del pannello principale confronta gli ultimi 10 minuti chiusi con gli stessi minuti di sette giorni prima, gateway per gateway. Il filtro sul tempo prende le due finestre insieme e il combinatore `-If` le separa nell'aggregazione.
 
 ```sql
-WITH oggi AS (
-    SELECT
-        minuto,
-        countMerge(tentativi_state) AS tentativi_oggi,
-        sumMerge(falliti_state) AS falliti_oggi,
-        maxMerge(ultimo_ingest_state) AS ultimo_ingest
-    FROM agg_pagamenti_1m
-    WHERE minuto >= toStartOfMinute(now()) - INTERVAL 3 HOUR
-      AND minuto < toStartOfMinute(now())
-    GROUP BY minuto
-),
-settimana_scorsa AS (
-    SELECT
-        minuto + INTERVAL 7 DAY AS minuto_allineato,
-        countMerge(tentativi_state) AS tentativi_7d,
-        sumMerge(falliti_state) AS falliti_7d
-    FROM agg_pagamenti_1m
-    WHERE minuto >= toStartOfMinute(now()) - INTERVAL 7 DAY - INTERVAL 3 HOUR
-      AND minuto < toStartOfMinute(now()) - INTERVAL 7 DAY
-    GROUP BY minuto_allineato
-)
+WITH
+    toStartOfMinute(toDateTime('2026-11-27 11:00:12', 'UTC')) AS fine,
+    fine - INTERVAL 10 MINUTE AS inizio
 SELECT
-    o.minuto,
-    o.tentativi_oggi,
-    round(o.falliti_oggi * 100.0 / nullIf(o.tentativi_oggi, 0), 2) AS error_rate_oggi_pct,
-    round(s.falliti_7d * 100.0 / nullIf(s.tentativi_7d, 0), 2) AS error_rate_baseline_7d_pct,
-    dateDiff('second', o.ultimo_ingest, now()) AS freshness_lag_sec
-FROM oggi AS o
-LEFT JOIN settimana_scorsa AS s ON o.minuto = s.minuto_allineato
-ORDER BY o.minuto DESC
-LIMIT 12;
+    gateway,
+    uniqExactMergeIf(tentativi_state, minuto >= inizio) AS tentativi_oggi,
+    round(uniqExactIfMergeIf(rifiutati_state, minuto >= inizio) * 100 / nullIf(tentativi_oggi, 0), 1) AS rifiuto_oggi_pct,
+    uniqExactMergeIf(tentativi_state, minuto < inizio) AS tentativi_7g,
+    round(uniqExactIfMergeIf(rifiutati_state, minuto < inizio) * 100 / nullIf(tentativi_7g, 0), 1) AS rifiuto_7g_pct,
+    round(rifiuto_oggi_pct - rifiuto_7g_pct, 1) AS scarto_punti
+FROM lab.agg_pagamenti_1m
+WHERE (minuto >= inizio AND minuto < fine)
+   OR (minuto >= inizio - INTERVAL 7 DAY AND minuto < fine - INTERVAL 7 DAY)
+GROUP BY gateway
+ORDER BY gateway;
 ```
 
-Nello scenario, il rollup restituisce 180 righe al massimo per finestra di tre ore, invece delle 3.600 grezze (180 minuti × 20 tentativi). Il tasso di rifiuto di oggi è 5% per i minuti normali e 20% negli ultimi 10 minuti chiusi, mentre la baseline a sette giorni resta al 5%. Lo scostamento è 20% - 5% = 15 punti percentuali, e per 10 minuti consecutivi: quello che fa scattare la soglia, che il singolo minuto da 4 rifiuti su 20 non farebbe scattare da solo. La colonna `freshness_lag_sec` parte da pochi secondi per l'ultimo minuto chiuso e cresce di 60 per ogni riga più vecchia, perché misura il tempo dall'ultimo ingest di quel minuto.
+Su 200 tentativi per gateway, `gateway_a` resta al 5% come una settimana prima. `gateway_b` è al 35% contro il 5% della baseline: lo scarto è 35 - 5 = 30 punti percentuali. Un pannello sul solo totale avrebbe mostrato (10 + 70) / 400 = 20%, un numero che segnala il problema ma non dice quale servizio escludere. Per questo il gateway sta nella chiave del rollup. Il `nullIf` evita la divisione per zero in una finestra senza traffico.
 
-Il controllo di freschezza vero è uno solo, sull'ingestione più recente, ed è la regola di allarme. Il file seguente descrive due pannelli e le loro soglie nel formato interno usato come esempio: ogni soglia ha un proprietario e un'azione.
+La regola di allarme guarda i tre minuti chiusi più recenti e chiede che tutti superino la soglia, così un singolo minuto sfortunato non sveglia nessuno.
+
+```sql
+-- Gateway sopra l'8% di rifiuti in ciascuno degli ultimi 3 minuti chiusi.
+WITH toStartOfMinute(toDateTime('2026-11-27 11:00:12', 'UTC')) AS fine
+SELECT
+    gateway,
+    countIf(rifiuto_pct > 8) AS minuti_sopra_soglia,
+    round(min(rifiuto_pct), 1) AS minimo_pct
+FROM
+(
+    SELECT
+        gateway,
+        minuto,
+        uniqExactIfMerge(rifiutati_state) * 100 / uniqExactMerge(tentativi_state) AS rifiuto_pct
+    FROM lab.agg_pagamenti_1m
+    WHERE minuto >= fine - INTERVAL 3 MINUTE AND minuto < fine
+    GROUP BY gateway, minuto
+)
+GROUP BY gateway
+HAVING minuti_sopra_soglia = 3;
+```
+
+Esce solo `gateway_b`, con tre minuti su tre e un minimo del 35%. Le soglie che si adattano all'ora e al segmento sono l'argomento della lezione sull'[anomaly detection](/course/real-time-analytics/anomaly-detection).
+
+Resta la freschezza, che si calcola sull'ingestione più recente in assoluto e non riga per riga. La prima query qui sotto la misura due volte: all'istante dello scenario e tre minuti dopo, immaginando un connettore fermo che non ha portato più nulla. La seconda disegna la serie come la si vedrebbe alle 11:03:12.
+
+```sql
+-- Secondi dall'ultimo ingest, alle 11:00:12 e alle 11:03:12.
+SELECT
+    dateDiff('second', maxMerge(ultimo_ingest_state), toDateTime('2026-11-27 11:00:12', 'UTC')) AS ritardo_alle_11_00_12,
+    dateDiff('second', maxMerge(ultimo_ingest_state), toDateTime('2026-11-27 11:03:12', 'UTC')) AS ritardo_alle_11_03_12
+FROM lab.agg_pagamenti_1m
+WHERE minuto >= '2026-11-27 10:00:00';
+
+-- La serie vista alle 11:03:12, con i minuti senza righe riempiti a zero.
+SELECT minuto, uniqExactMerge(tentativi_state) AS tentativi
+FROM lab.agg_pagamenti_1m
+WHERE minuto >= '2026-11-27 10:58:00' AND minuto < '2026-11-27 11:03:00'
+GROUP BY minuto
+ORDER BY minuto WITH FILL
+    FROM toDateTime('2026-11-27 10:58:00', 'UTC')
+    TO toDateTime('2026-11-27 11:03:00', 'UTC')
+    STEP INTERVAL 1 MINUTE;
+```
+
+Il ritardo passa da 0 a 180 secondi. La serie mostra 40, 40, 8, 0, 0: il rollup non ha righe per le 11:01 e le 11:02, e senza `WITH FILL` il grafico si fermerebbe alle 11:00 senza segnalare niente. Il funzionamento di `FROM`, `TO` e `STEP` è nella sezione sul [GROUP BY a intervalli di tempo](/course/real-time-analytics/funzioni-e-aggregazioni#group-by-a-intervalli-di-tempo-con-with-fill). Il minuto delle 11:00, ormai chiuso, vale 8 su 40: la freschezza dice che da allora non arriva nulla, quindi quei numeri non vanno letti come un normale calo delle vendite, ma non dice dove si è rotta la catena. L'allarme va instradato con un secondo segnale. Se il ritardo del consumer cresce, o i contatori del produttore continuano a salire mentre la tabella è ferma, tocca al team della piattaforma dati. Se anche il produttore e l'heartbeat del checkout tacciono, tocca al turno checkout. Senza nessuno di questi segnali l'avviso va a entrambi.
+
+La definizione dei pannelli tiene insieme metriche, soglie e responsabili. Il formato è un esempio, non quello di uno strumento specifico.
 
 ```yaml
-# Definizione dei pannelli operativi (formato di esempio, non di uno strumento specifico).
+# Definizione dei pannelli operativi (formato di esempio).
 dashboard: pagamenti-operativa
-refresh: 15s            # mai sotto i 5 secondi su rollup
-sorgente: realtime.agg_pagamenti_1m
+refresh: 15s
+sorgente: lab.agg_pagamenti_1m
 pannelli:
-  - nome: tasso-rifiuto
-    metrica: falliti / tentativi
-    finestra: ultimi 180 minuti chiusi
+  - nome: tasso-rifiuto-per-gateway
+    metrica: rifiutati / tentativi
+    finestra: ultimi 10 minuti chiusi
     baseline: stessa finestra, 7 giorni prima
-    soglia: "> 8% per 3 minuti"
+    soglia: "> 8% per 3 minuti su un gateway"
     owner: turno-checkout
-    runbook: runbook/pagamenti-passa-a-gateway-b
+    runbook: runbook/pagamenti-sposta-traffico-gateway
   - nome: freschezza
     metrica: secondi dall'ultimo ingest
-    soglia: "> 30 s"
-    owner: piattaforma-dati
-    runbook: runbook/pipeline-kafka-ferma
+    soglia: "> 30 s senza dati in arrivo"
+    instrada_con: [consumer_lag, heartbeat_checkout, contatori_produttore]
+    owner: piattaforma-dati se il lag cresce, turno-checkout se tace il produttore
+    runbook: runbook/nessun-dato-in-arrivo
 ```
 
-Aggiungere la condizione sul minuto chiuso costa una riga. Lasciare che il turno di reperibilità apra incidenti per un grafico che crolla a ogni inizio minuto costa fiducia e sonno.
+## Cinquanta spettatori e la query cache
+
+Il rollup riduce il lavoro di ogni query, ma il numero di query resta quello. Quando cinquanta persone guardano lo stesso pannello, le richieste possono essere identiche, e la [query cache](https://clickhouse.com/docs/concepts/features/performance/caches/query-cache) di ClickHouse risponde con il risultato già calcolato. Si attiva con `use_query_cache`, e ogni voce scade dopo `query_cache_ttl` secondi, 60 di default: per un refresh a 15 secondi serve un valore più basso. La cache è dichiaratamente non transazionale, cioè fino alla scadenza può restituire un numero vecchio.
+
+C'è una trappola. I risultati di query con funzioni non deterministiche, tra cui `now()`, non vengono messi in cache, e l'impostazione `query_cache_nondeterministic_function_handling` vale `throw` di default: la query fallisce con un errore ([impostazioni della query cache](https://clickhouse.com/docs/reference/settings/session-settings/query-cache)). chDB, nella versione usata qui, esegue invece `SELECT now()` con la cache attiva senza errori, quindi questo comportamento va verificato su un server. Il rimedio è far calcolare all'applicazione i limiti della finestra, arrotondati al minuto, e inserirli come costanti: i browser che usano lo stesso utente mandano lo stesso testo per tutto il minuto.
+
+```sql
+-- Limiti calcolati dall'applicazione: stesso testo per tutti, quindi stessa voce di cache.
+SELECT gateway, uniqExactMerge(tentativi_state) AS tentativi
+FROM lab.agg_pagamenti_1m
+WHERE minuto >= '2026-11-27 10:50:00' AND minuto < '2026-11-27 11:00:00'
+GROUP BY gateway
+ORDER BY gateway
+SETTINGS use_query_cache = true, query_cache_ttl = 10;
+```
+
+Ogni gateway ha 200 tentativi nella finestra. Le voci della cache non sono condivise tra utenti diversi di default, per ragioni di sicurezza: se ogni spettatore accede con il proprio utente di database, il beneficio si riduce molto.
 
 ## Operativa o analitica
 
-Un solo cruscotto ibrido non serve né chi gestisce l'emergenza né chi analizza i trend. Il criterio: **costruisci una dashboard operativa su ClickHouse (refresh da 10 a 30 secondi, massimo sei pannelli su rollup al minuto, soglie e runbook) per chi deve intervenire entro cinque minuti, costruisci una dashboard analitica su tabelle modellate (aggiornamento orario o giornaliero, filtri per categoria, coorte e campagna) per prodotto, marketing e direzione.**
+Un solo cruscotto ibrido non serve né chi gestisce l'emergenza né chi analizza i trend. Il criterio: **costruisci una dashboard operativa su ClickHouse (refresh da 10 a 30 secondi, pochi pannelli su rollup al minuto, soglie e runbook) per chi deve intervenire entro cinque minuti, e una dashboard analitica su tabelle modellate (aggiornamento orario o giornaliero, filtri per categoria, coorte e campagna) per prodotto, marketing e direzione.**
 
 | Caratteristica | Operativa | Analitica |
 |---|---|---|
@@ -236,18 +401,16 @@ Un solo cruscotto ibrido non serve né chi gestisce l'emergenza né chi analizza
 | Filtri | Quasi nessuno | Molti (regione, campagna, coorte) |
 | Domanda | Devo intervenire adesso? | Che cosa è cambiato e perché? |
 
-La confusione comune è aggiungere venti filtri a una dashboard al secondo, o un refresh a 10 secondi a un report mensile. Il primo caso produce un cruscotto che nessuno sa usare durante un incidente, il secondo ricalcola continuamente metriche che cambiano una volta al giorno.
-
-Restano fuori dalla lezione la cache HTTP davanti a Grafana o Superset e il calcolo statistico degli allarmi, trattato nella lezione sull'anomaly detection. Se la dashboard è esposta a migliaia di clienti dentro un prodotto, oltre al rollup serve una cache applicativa con un TTL di 5-10 secondi, oppure la cache di query di ClickHouse.
+La confusione comune è aggiungere venti filtri a una dashboard al secondo, o un refresh a 10 secondi a un report mensile. Il primo caso produce un cruscotto che nessuno sa usare durante un incidente, il secondo ricalcola continuamente metriche che cambiano una volta al giorno. Un indicatore utile per giudicare il risultato è il 99° percentile del tempo di esecuzione delle query dei pannelli sotto carico concorrente, confrontato con un obiettivo scelto dal team, per esempio 200 millisecondi.
 
 ## Controllo prima di pubblicare un pannello
 
-1. Una dashboard con 25 browser aperti e 12 pannelli con refresh a 10 secondi legge una tabella grezza da 864.000 righe al giorno per pannello. Quante righe al secondo scansiona il cluster, e quante con un rollup al minuto?
+1. Una dashboard con 25 browser aperti e 12 pannelli con refresh a 10 secondi legge 24 ore di una tabella grezza che riceve 600 righe al minuto. Quante righe al secondo scansiona il cluster, e quante con un rollup al minuto per due gateway?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Query al secondo: 25 × 12 / 10 = 30. Righe grezze al secondo: 30 × 864.000 = 25.920.000. Il rollup al minuto ha 1.440 righe al giorno, quindi 30 × 1.440 = 43.200 righe al secondo, circa 600 volte meno (864.000 / 1.440 = 600).
+Le query al secondo sono 25 × 12 / 10 = 30. Le 24 ore grezze sono 600 × 1.440 = 864.000 righe, quindi 30 × 864.000 = 25.920.000 righe al secondo. Il rollup ha 1.440 × 2 = 2.880 righe al giorno, quindi 86.400 righe al secondo, 300 volte meno. Il conto ignora l'arrotondamento ai granuli e le righe non ancora fuse.
 
 </details>
 
@@ -260,29 +423,41 @@ No. Il minuto aperto ha 12 secondi su 60, quindi ne aspetti circa 120 × 12 / 60
 
 </details>
 
-3. Un pannello mostra «9 rifiuti nell'ultimo minuto». Che cosa aggiungi per renderlo decidibile?
+3. Sul rollup di questa pagina, quale query restituisce per ogni gateway tentativi e tasso di rifiuto a intervalli di 15 minuti tra le 10:30 e le 11:00?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Il denominatore, per avere un tasso (9 rifiuti su 20 sono il 45%, su 900 sono l'1%), la baseline della stessa ora sette giorni prima e i secondi dall'ultimo evento, per escludere un flusso fermo.
+Si raggruppa sull'intervallo e si fondono gli stati con le funzioni `-Merge`, che restano corrette anche attraverso più minuti. Escono quattro righe da 300 tentativi ciascuna. Nell'intervallo delle 10:45 `gateway_b` è al 25%, perché 10 minuti con 7 rifiuti e 5 minuti con 1 fanno 75 rifiuti su 300; le altre tre righe sono al 5%.
+
+```sql
+SELECT
+    toStartOfInterval(minuto, INTERVAL 15 MINUTE) AS quarto,
+    gateway,
+    uniqExactMerge(tentativi_state) AS tentativi,
+    round(uniqExactIfMerge(rifiutati_state) * 100 / tentativi, 1) AS rifiuto_pct
+FROM lab.agg_pagamenti_1m
+WHERE minuto >= '2026-11-27 10:30:00' AND minuto < '2026-11-27 11:00:00'
+GROUP BY quarto, gateway
+ORDER BY quarto, gateway;
+```
 
 </details>
 
-4. Per quale dei due pubblici scegli la dashboard operativa, e quando ti serve un filtro per campagna?
+4. Perché il rollup di questa pagina usa `uniqExactState` e non `countState`, e quando sceglieresti il secondo?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Operativa per il turno che interviene entro cinque minuti. Il filtro per campagna appartiene alla dashboard analitica su tabelle modellate, aggiornata a ore, perché la domanda è esplorativa.
+La vista elabora anche le copie dei retry: un `countState` le conterebbe di nuovo, mentre l'insieme degli identificativi non cambia. `countState` conviene quando la deduplicazione avviene prima dell'insert ed è garantita, perché il suo stato è molto più piccolo.
 
 </details>
 
-5. Quale metrica certifica che la dashboard è ben progettata?
+5. Un pannello usa `use_query_cache = true` e filtra con `now()`. Che cosa succede sul server con le impostazioni di default, e come lo correggi?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Il 99° percentile del tempo di esecuzione delle query dei pannelli sotto carico concorrente. Su rollup al minuto deve restare sotto i 50 millisecondi, con tutti i browser aperti.
+Con il default `throw` la query fallisce, perché `now()` non è deterministica. L'applicazione calcola i limiti della finestra arrotondati al minuto, li inserisce come costanti e tiene `query_cache_ttl` sotto l'intervallo di refresh.
 
 </details>

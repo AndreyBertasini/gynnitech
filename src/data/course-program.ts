@@ -796,14 +796,14 @@ export const COURSE_MODULES: CourseModule[] = [
     id: 'real-time-analytics',
     title: 'Real-time analytics con ClickHouse',
     description:
-      'Trasforma il realtime da slogan a sistema robusto con ingestion pattern, MergeTree thinking e cost control.',
+      'Trasforma il realtime da slogan a sistema robusto con ClickHouse: ingestion, MergeTree, materialized view e dashboard, con la preparazione alla ClickHouse Certified Developer.',
     objective: 'Trasformare il realtime da slogan a sistema robusto.',
     phase: 'stack',
     prerequisites: ['Moduli 9-11 consigliati: warehouse, lakehouse e streaming.', 'Conoscenza base di OLAP, latenza e serving layer.'],
     seoTitle: 'Real-time analytics con ClickHouse | GinnyTech',
     seoDescription:
-      'ClickHouse engine design, ingestion realtime, materialized views, late events, deduplica e dashboard operative.',
-    seoKeywords: ['real-time analytics', 'clickhouse', 'mergetree', 'materialized views', 'late events', 'serving layer'],
+      'Preparazione alla ClickHouse Certified Developer: MergeTree, ingestion, aggregazioni, dizionari, materialized view, upsert e dashboard real-time.',
+    seoKeywords: ['real-time analytics', 'clickhouse', 'mergetree', 'materialized views', 'late events', 'serving layer', 'clickhouse certified developer'],
     icon: 'Zap',
     color: 'from-yellow-400 to-orange-500',
     completionPack: {
@@ -819,8 +819,8 @@ export const COURSE_MODULES: CourseModule[] = [
       },
       cheatSheet: {
         title: 'Cheat sheet: realtime con ClickHouse',
-        summary: 'Pattern rapidi per ingestion, MergeTree, materialized views, late events e tuning di produzione.',
-        deliverables: ['Schema decisions.', 'Ops checklist.', 'Cost levers.'],
+        summary: 'I 21 obiettivi della ClickHouse Certified Developer con sintassi minima, mappa dal sintomo alla lezione, budget di latenza e antipattern.',
+        deliverables: ['Mappa degli obiettivi.', 'Schema decisions.', 'Ops checklist.'],
       },
       rubric: {
         title: 'Rubrica di valutazione modulo',
@@ -836,10 +836,14 @@ export const COURSE_MODULES: CourseModule[] = [
     coreLessons: [
       { title: 'Fondamenti di stream processing' },
       { title: 'ClickHouse: database colonnare e MergeTree' },
+      { title: 'Caricare dati da file, S3 e altre tabelle' },
       { title: 'Pattern di ingestion in tempo reale' },
-      { title: 'Change data capture (CDC)' },
-      { title: 'Dashboard real-time e monitoring operativo' },
+      { title: 'Funzioni e aggregazioni: filtri, quantili e bucket di tempo' },
+      { title: 'Dizionari: lookup in memoria con dictGet' },
       { title: 'Materialized view e aggregazioni continue' },
+      { title: 'Change data capture (CDC)' },
+      { title: 'DELETE e UPDATE: delete leggero, mutation e CollapsingMergeTree' },
+      { title: 'Dashboard real-time e monitoring operativo' },
       { title: 'Alerting e anomaly detection su stream' },
       { title: 'Cheat sheet: real-time analytics' },
       { title: 'Progetto: pipeline real-time end-to-end' },

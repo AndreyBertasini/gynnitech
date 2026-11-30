@@ -124,7 +124,7 @@ const staticSidebarSections = [
     label: 'Real-Time Analytics & Streaming',
     items: [
       { label: 'Streaming Ingestion', link: '/course/real-time-analytics/streaming/' },
-      { label: 'ClickHouse Real-Time Features', link: '/course/real-time-analytics/clickhouse-rt/' },
+      { label: 'ClickHouse e MergeTree', link: '/course/real-time-analytics/clickhouse-fondamenti/' },
       { label: 'Live Dashboards & Alerting', link: '/course/real-time-analytics/dashboards/' },
     ],
   },

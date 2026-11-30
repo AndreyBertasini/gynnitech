@@ -1,0 +1,449 @@
+---
+title: "DELETE e UPDATE: delete leggero, mutation e CollapsingMergeTree"
+description: >-
+  Cancellare e aggiornare righe in ClickHouse: DELETE FROM e la maschera _row_exists, quando le righe spariscono dal disco, ALTER TABLE … UPDATE e DELETE come mutation da seguire in system.mutations, UPDATE leggero, CollapsingMergeTree con righe di annullamento e somme con segno, VersionedCollapsingMergeTree e una tabella per scegliere.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 9
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  DELETE e UPDATE: delete leggero, mutation e CollapsingMergeTree - immagine del modulo Real-time analytics su GinnyTech
+difficulty: avanzato
+duration: 50 min
+prerequisites:
+  - real-time-analytics/cdc-pattern
+learningObjectives:
+  - Eseguire un delete leggero con DELETE FROM, spiegare la maschera _row_exists e dire quando le righe lasciano davvero il disco
+  - Lanciare e seguire una mutation con ALTER TABLE … UPDATE o DELETE, leggendo system.mutations, e distinguerla dall'UPDATE leggero con patch part
+  - Implementare aggiornamenti frequenti con CollapsingMergeTree, scrivendo righe di annullamento e leggendo con sum(x * segno) e HAVING sum(segno) > 0
+  - Riconoscere quando l'ordine d'arrivo rompe CollapsingMergeTree, passare a VersionedCollapsingMergeTree e scegliere tra Replacing, Collapsing, delete leggero e mutation
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-29
+---
+
+Il cliente 42 chiede la cancellazione dei suoi dati. Il team esegue `DELETE FROM ordini WHERE id_cliente = 42`, il comando torna senza errori e il conteggio delle sue righe scende a zero. Due settimane dopo, una verifica sul disco trova ancora tutte le sue 60 righe d'ordine. Nessuno ha sbagliato il comando: è così che funziona il delete leggero.
+
+> **Idea chiave:** in ClickHouse le parti di dati non si modificano. Ogni cancellazione o aggiornamento sceglie fra quattro strade: riscrivere le parti (mutation), mascherare le righe (delete leggero), aggiungere una patch (update leggero) oppure inserire righe nuove che il merge fonde (Replacing e Collapsing). Ogni strada ha un costo diverso e un momento diverso in cui il dato vecchio sparisce.
+
+> **Obiettivi d'esame coperti:**
+> - Perform a lightweight delete operation on a table
+> - Implement an efficient strategy for performing frequent updates using the CollapsingMergeTree table engine
+
+## Sessanta righe che nessuno vede più
+
+Il caso è ricostruito con numeri di esempio: 300.000 ordini su tre mesi, generati dal codice di questa pagina ed eseguiti con chDB 4.5.1, il motore ClickHouse 26.11 in-process per Python. Le cifre le ritrovi rieseguendo i blocchi `sql` nell'ordine in cui compaiono.
+
+Dopo il `DELETE`, le query vedono 299.940 ordini invece di 300.000, quindi le 60 righe del cliente sono uscite da ogni risultato. Basta però spegnere la maschera, con l'impostazione `apply_deleted_mask = 0`, e le 60 righe tornano. Il `DELETE FROM` ha scritto un segno accanto alle righe e le ha lasciate dove stavano: le toglierà il prossimo merge che passa da quelle parti, quando il server lo decide.
+
+Per un'analisi va benissimo, perché le query danno subito il risultato giusto. Per una richiesta di cancellazione con una scadenza no: lì serve sapere quando il dato lascia il disco, e saperlo forzare. La stessa domanda (quando sparisce il dato vecchio, e quanto costa) vale per gli aggiornamenti. Un flusso di cambi di stato gestito con un `ALTER TABLE … UPDATE` per evento fa riscrivere parti a ogni evento; lo stesso flusso gestito con `CollapsingMergeTree` scrive solo insert.
+
+## Quattro modi di cambiare dati immutabili
+
+Una parte di una tabella `MergeTree` si scrive una volta e poi si legge. Le modifiche passano quindi da uno di questi meccanismi, ciascuno descritto nella documentazione dei comandi [DELETE](https://clickhouse.com/docs/reference/statements/delete), [UPDATE](https://clickhouse.com/docs/reference/statements/update), [mutation](https://clickhouse.com/docs/reference/statements/alter#mutations) e [CollapsingMergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/collapsingmergetree):
+
+| Meccanismo | Che cosa scrive | Quando il risultato cambia | Quando il dato vecchio lascia il disco |
+|---|---|---|---|
+| `DELETE FROM` (delete leggero) | la colonna nascosta `_row_exists` nelle parti toccate | quando il comando torna (di default aspetta) | al merge successivo di quelle parti |
+| `UPDATE … SET` (update leggero) | una patch part con le sole righe e colonne cambiate | quando il comando torna | quando merge o mutation incorporano la patch |
+| `ALTER TABLE … UPDATE` / `DELETE` (mutation) | una nuova versione di ogni parte toccata | parte per parte, mentre la mutation procede | a mutation finita |
+| `ReplacingMergeTree`, `CollapsingMergeTree` | righe nuove, con versione o segno | subito, se la query aggrega o usa `FINAL` | al merge, quando il server lo pianifica |
+
+La colonna più importante è l'ultima. Solo la mutation dà un momento preciso in cui il dato vecchio non c'è più, e lo paga riscrivendo le parti. Le altre tre strade sono veloci in scrittura perché rimandano il lavoro al merge, e lasciano alle query il compito di ignorare quello che il merge non ha ancora tolto.
+
+## DELETE FROM: una maschera su _row_exists
+
+La tabella del caso ha una partizione per mese e 100.000 ordini in ognuna. Ogni insert porta `async_insert = 0` perché resti una parte a sé ([insert asincroni](/course/real-time-analytics/clickhouse-ottimizzazione)).
+
+```sql
+-- Tre mesi di ordini, una partizione per mese, 100.000 righe ciascuna.
+CREATE TABLE ordini
+(
+    id_ordine UInt64,
+    id_cliente UInt32,
+    data Date,
+    stato LowCardinality(String),
+    importo Decimal(10, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(data)
+ORDER BY id_ordine;
+
+INSERT INTO ordini SETTINGS async_insert = 0
+SELECT number + 1, number % 5000 + 1, toDate('2026-09-01') + number % 30, 'pagato', round((cityHash64(number) % 20000) / 100, 2)
+FROM numbers(100000);
+INSERT INTO ordini SETTINGS async_insert = 0
+SELECT number + 100001, number % 5000 + 1, toDate('2026-10-01') + number % 31, 'pagato', round((cityHash64(number + 100000) % 20000) / 100, 2)
+FROM numbers(100000);
+INSERT INTO ordini SETTINGS async_insert = 0
+SELECT number + 200001, number % 5000 + 1, toDate('2026-11-01') + number % 30, 'pagato', round((cityHash64(number + 200000) % 20000) / 100, 2)
+FROM numbers(100000);
+
+-- Il cliente 42 ha 20 ordini al mese: 60 righe.
+SELECT count() AS righe FROM ordini WHERE id_cliente = 42;
+
+-- Il delete leggero.
+DELETE FROM ordini WHERE id_cliente = 42;
+
+-- Le query non le vedono più: 299.940 righe.
+SELECT count() AS righe, sum(importo) AS fatturato FROM ordini;
+
+-- Senza maschera tornano tutte e 60: sono ancora nelle parti.
+SELECT count() AS righe FROM ordini WHERE id_cliente = 42 SETTINGS apply_deleted_mask = 0;
+
+-- Le tre parti hanno la maschera; il suffisso del nome è la versione della mutation.
+SELECT partition, name, rows, has_lightweight_delete FROM system.parts WHERE table = 'ordini' AND active ORDER BY name;
+
+-- Il DELETE è diventato una mutation sulla colonna nascosta.
+SELECT command, is_done FROM system.mutations WHERE table = 'ordini';
+```
+
+Prima del comando il cliente ha 60 righe. Dopo, la tabella conta 300.000 − 60 = 299.940 righe e 29.972.620,19 euro di fatturato, ma con `apply_deleted_mask = 0` le righe del cliente sono ancora 60. In `system.parts` le tre parti hanno `has_lightweight_delete = 1`, e ciascuna conta ancora 100.000 righe. In `system.mutations` il comando registrato è `UPDATE _row_exists = 0 WHERE id_cliente = 42`.
+
+È il meccanismo della [guida al delete leggero](https://clickhouse.com/docs/concepts/features/operations/delete/lightweight-delete). La maschera è una colonna nascosta, `_row_exists`, che esiste solo nelle parti in cui qualcosa è stato cancellato. Ogni `SELECT` su quelle parti diventa `SELECT … PREWHERE _row_exists WHERE …`, quindi le righe cancellate vengono scartate prima di leggere il resto. Il `DELETE FROM … WHERE` stesso, con l'impostazione di default `lightweight_delete_mode = 'alter_update'`, diventa la mutation `ALTER TABLE … UPDATE _row_exists = 0 WHERE …`: per ogni parte conta le righe che corrispondono, riscrive solo la colonna della maschera nelle parti toccate (in formato Wide; le parti Compact vanno riscritte intere) e collega con hard link tutto il resto. Per questo costa molto meno di un `ALTER TABLE … DELETE`, che riscrive tutte le colonne.
+
+Il comando aspetta che la maschera sia scritta. Lo decide `lightweight_deletes_sync`, che vale 2 di default sia nella [documentazione](https://clickhouse.com/docs/reference/settings/session-settings/lightweight#lightweight_deletes_sync) sia in chDB: aspetta su tutte le repliche. Con 0 il comando torna subito, e le righe restano visibili finché la mutation in background non finisce.
+
+Tre limiti vanno conosciuti. Su una tabella con proiezioni il `DELETE` fallisce di default, finché l'impostazione di tabella `lightweight_mutation_projection_mode` non dice che cosa fare delle proiezioni. Molte righe cancellate rallentano le `SELECT`, che devono leggere e applicare la maschera. E se le cancellazioni sono frequenti e seguono il tempo, la documentazione indica di partizionare e usare `ALTER TABLE … DROP PARTITION`, che toglie le parti di un mese intero senza riscriverne nessuna.
+
+### Quando le righe spariscono davvero
+
+Le righe mascherate escono dal disco quando un merge riscrive la parte che le contiene. Il blocco forza un merge su un solo mese, poi applica la maschera ovunque.
+
+```sql
+-- Un merge forzato sul solo mese di settembre.
+OPTIMIZE TABLE ordini PARTITION 202609 FINAL;
+
+-- Settembre ha 99.980 righe e nessuna maschera; ottobre e novembre ancora 100.000.
+SELECT partition, name, rows, has_lightweight_delete FROM system.parts WHERE table = 'ordini' AND active ORDER BY name;
+
+-- Senza maschera restano 40 righe del cliente: quelle di ottobre e novembre.
+SELECT count() AS righe FROM ordini WHERE id_cliente = 42 SETTINGS apply_deleted_mask = 0;
+
+-- APPLY DELETED MASK: una mutation pesante che toglie le righe mascherate da tutte le parti.
+ALTER TABLE ordini APPLY DELETED MASK SETTINGS mutations_sync = 1;
+
+SELECT partition, name, rows, has_lightweight_delete FROM system.parts WHERE table = 'ordini' AND active ORDER BY name;
+SELECT count() AS righe FROM ordini WHERE id_cliente = 42 SETTINGS apply_deleted_mask = 0;
+```
+
+Dopo l'`OPTIMIZE` sul solo settembre, la parte di quel mese passa da 100.000 a 99.980 righe, cioè 100.000 − 20, e non ha più la maschera. Le altre due restano a 100.000 con la maschera, e le righe del cliente lette senza maschera scendono da 60 a 40. Dopo [`APPLY DELETED MASK`](https://clickhouse.com/docs/reference/statements/alter/apply-deleted-mask), che equivale a `ALTER TABLE … DELETE WHERE _row_exists = 0`, tutte e tre le parti hanno 99.980 righe e senza maschera il cliente non ha più nessuna riga.
+
+Per una cancellazione con una scadenza le leve sono quindi tre: `APPLY DELETED MASK` o `ALTER TABLE … DELETE` quando serve subito, pagando la riscrittura; l'impostazione di tabella `min_age_to_force_merge_seconds`, che la documentazione indica per forzare i merge entro un tempo prevedibile; `DROP PARTITION` quando il periodo intero va eliminato. Aspettare il merge in background non dà nessuna data.
+
+## Mutation: ALTER TABLE … UPDATE e DELETE
+
+Una [mutation](https://clickhouse.com/docs/reference/statements/alter#mutations) produce una nuova versione di ogni parte toccata, riscrivendola. Il prefisso `ALTER TABLE` è voluto: la documentazione lo descrive come il segnale di un'operazione pesante, non pensata per l'uso frequente. Le mutation di una tabella sono ordinate per creazione e si applicano a ogni parte in quell'ordine; non bloccano gli insert, e toccano solo i dati inseriti prima di essere create. Una mutation non si annulla: se resta bloccata si ferma con `KILL MUTATION`.
+
+Sul server il comando torna appena la mutation è registrata, perché `mutations_sync` vale 0 di default; il lavoro procede in background. Qui c'è una differenza con chDB, dove `mutations_sync` vale 1 di default (letto da `system.settings`): per avere lo stesso comportamento ovunque, il blocco lo scrive esplicitamente.
+
+```sql
+-- Una mutation: riscrive le parti che contengono l'ordine 4242.
+ALTER TABLE ordini UPDATE stato = 'rimborsato' WHERE id_ordine = 4242 SETTINGS mutations_sync = 1;
+
+-- La coda delle mutation della tabella, la più recente in fondo.
+SELECT command, is_done, parts_to_do, latest_fail_reason FROM system.mutations WHERE table = 'ordini' ORDER BY create_time, mutation_id;
+
+-- L'update leggero chiede le colonne _block_number e _block_offset.
+-- errore atteso: NOT_IMPLEMENTED
+UPDATE ordini SET stato = 'spedito' WHERE id_ordine = 4243;
+
+ALTER TABLE ordini MODIFY SETTING enable_block_number_column = 1, enable_block_offset_column = 1;
+UPDATE ordini SET stato = 'spedito' WHERE id_ordine = 4243;
+
+SELECT id_ordine, stato FROM ordini WHERE id_ordine IN (4242, 4243) ORDER BY id_ordine;
+
+-- L'update leggero ha scritto una patch part da una riga, in una partizione a sé.
+SELECT partition, name, rows FROM system.parts WHERE table = 'ordini' AND active ORDER BY name;
+```
+
+[`system.mutations`](https://clickhouse.com/docs/reference/system-tables/mutations) è il posto dove si segue il lavoro: `is_done` dice se la mutation è finita, `parts_to_do` quante parti restano, `latest_fail_reason` perché una parte non si riesce a mutare. Il blocco ne mostra tre, tutte con `is_done = 1`.
+
+L'`UPDATE … SET` senza `ALTER` è l'[update leggero](https://clickhouse.com/docs/reference/statements/update). Non riscrive le parti: scrive una patch part con le sole righe e colonne cambiate, che le `SELECT` applicano subito e che merge e mutation incorporano più tardi. Dalla 25.8 `enable_lightweight_update` vale 1 di default (da `system.settings_changes`), ma la tabella deve avere `enable_block_number_column` ed `enable_block_offset_column`: senza, chDB risponde con `NOT_IMPLEMENTED` e indica l'impostazione da attivare. Dopo il `MODIFY SETTING`, l'ordine 4243 risulta `spedito` e in `system.parts` compare una parte da una riga in una partizione `patch-…-202609`. La documentazione lo pensa per poche righe, fino a circa il 10% della tabella, e avverte che update piccoli e troppo frequenti portano all'errore «too many parts»: è uno strumento per correzioni, non per un flusso di eventi.
+
+## CollapsingMergeTree: annullare invece di aggiornare
+
+Un flusso di cambi di stato chiede una strategia in cui ogni aggiornamento sia un insert. `CollapsingMergeTree(segno)` la offre con una colonna `Int8`: una riga con segno 1 è uno stato, una riga con segno −1 annulla uno stato precedente con la stessa chiave. Per cambiare lo stato di un ordine si inseriscono due righe: l'annullamento, che copia lo stato vecchio con segno −1, e lo stato nuovo con segno 1. Per cancellare l'ordine basta l'annullamento.
+
+Al merge, per ogni gruppo di righe consecutive con la stessa chiave `ORDER BY`, il motore applica le regole della [pagina del motore](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/collapsingmergetree). Le regole descrivono un singolo merge del gruppo; quando le righe di una chiave passano per più merge successivi, il risultato può essere diverso, come mostra il caso difficile più avanti.
+
+| Situazione nel gruppo | Che cosa resta |
+|---|---|
+| tanti stati quanti annullamenti, e l'ultima riga è uno stato | il primo annullamento e l'ultimo stato |
+| più stati che annullamenti | l'ultimo stato |
+| più annullamenti che stati | il primo annullamento |
+| tutti gli altri casi (stessi conteggi, l'ultima riga è un annullamento) | nessuna riga |
+
+Due conseguenze guidano le query. La prima: le regole parlano di righe consecutive, quindi presuppongono che per ogni chiave le righe arrivino nell'ordine giusto, stato e poi annullamento. La seconda: il merge non garantisce che tutte le righe di una chiave finiscano nella stessa parte, quindi una lettura corretta deve finire il lavoro da sola. Si sostituisce `count()` con `sum(segno)`, `sum(x)` con `sum(x * segno)`, e si scartano le chiavi annullate con `HAVING sum(segno) > 0`. `count`, `sum` e `avg` si calcolano così; `min` e `max` no, perché gli stati collassati non lasciano traccia. `FINAL` restituisce l'ultimo stato di ogni chiave senza aggregare, ma la pagina lo sconsiglia quando si leggono milioni di righe.
+
+Chi scrive deve conoscere lo stato precedente per poterlo annullare: lo tiene l'applicazione, oppure lo rilegge dalla tabella. In cambio ottiene scritture che sono solo insert, raggruppabili a blocchi, e una tabella che si riduce da sola a una riga viva per chiave.
+
+## Il conto prima e dopo il collasso
+
+L'esempio svolto genera i cambi di stato di centomila ordini, con gli stessi importi della [lezione sul CDC](/course/real-time-analytics/cdc-pattern). Ogni ordine nasce «nuovo»; gli id pari passano a «pagato», i multipli di 4 a «spedito», i multipli di 10 vengono cancellati. Ogni passo è un insert, e i merge sono fermi per guardare la tabella prima del collasso.
+
+```sql
+CREATE TABLE stati_ordine
+(
+    id_ordine UInt64,
+    stato LowCardinality(String),
+    importo Decimal(10, 2),
+    segno Int8
+)
+ENGINE = CollapsingMergeTree(segno)
+ORDER BY id_ordine;
+
+SYSTEM STOP MERGES stati_ordine;
+
+-- Passo 1: 100.000 ordini nuovi.
+INSERT INTO stati_ordine SETTINGS async_insert = 0
+SELECT number + 1, 'nuovo', round((cityHash64(number) % 20000) / 100, 2), 1 FROM numbers(100000);
+
+-- Passo 2: gli id pari pagano. Annullamento di «nuovo», poi stato «pagato».
+INSERT INTO stati_ordine SETTINGS async_insert = 0
+SELECT id_ordine, r.1, importo, r.2
+FROM (SELECT number + 1 AS id_ordine, round((cityHash64(number) % 20000) / 100, 2) AS importo FROM numbers(100000) WHERE id_ordine % 2 = 0)
+ARRAY JOIN [('nuovo', toInt8(-1)), ('pagato', toInt8(1))] AS r;
+
+-- Passo 3: i multipli di 4 partono. Annullamento di «pagato», poi stato «spedito».
+INSERT INTO stati_ordine SETTINGS async_insert = 0
+SELECT id_ordine, r.1, importo, r.2
+FROM (SELECT number + 1 AS id_ordine, round((cityHash64(number) % 20000) / 100, 2) AS importo FROM numbers(100000) WHERE id_ordine % 4 = 0)
+ARRAY JOIN [('pagato', toInt8(-1)), ('spedito', toInt8(1))] AS r;
+
+-- Passo 4: i multipli di 10 vengono cancellati. Solo l'annullamento dello stato corrente.
+INSERT INTO stati_ordine SETTINGS async_insert = 0
+SELECT number + 1 AS id_ordine, if(id_ordine % 4 = 0, 'spedito', 'pagato'), round((cityHash64(number) % 20000) / 100, 2), -1
+FROM numbers(100000)
+WHERE id_ordine % 10 = 0;
+
+-- Le righe grezze: 260.000, e una somma degli importi che non significa nulla.
+SELECT count() AS righe, sum(importo) AS somma_grezza FROM stati_ordine;
+
+-- Con il segno: 90.000 ordini e 9.025.122,29 euro.
+SELECT sum(segno) AS ordini, sum(importo * segno) AS fatturato FROM stati_ordine;
+
+-- Il conteggio per stato senza segno: 150.000 «nuovo», 80.000 «pagato», 30.000 «spedito».
+SELECT stato, count() AS righe FROM stati_ordine GROUP BY stato ORDER BY stato;
+
+-- Il conteggio per stato con il segno.
+SELECT stato, sum(segno) AS ordini, sum(importo * segno) AS fatturato
+FROM stati_ordine
+GROUP BY stato
+HAVING sum(segno) > 0
+ORDER BY stato;
+
+-- I merge ripartono e si forza il collasso completo.
+SYSTEM START MERGES stati_ordine;
+OPTIMIZE TABLE stati_ordine FINAL;
+
+-- Una riga per ordine vivo, nessun annullamento rimasto.
+SELECT count() AS righe, countIf(segno = -1) AS annullamenti, sum(importo * segno) AS fatturato FROM stati_ordine;
+```
+
+Il passo 1 scrive 100.000 righe. Il passo 2 scrive due righe per ciascuno dei 50.000 id pari: 100.000 righe. Il passo 3 due righe per ciascuno dei 25.000 multipli di 4: 50.000 righe. Il passo 4 una riga per ciascuno dei 10.000 multipli di 10. Il totale è 100.000 + 100.000 + 50.000 + 10.000 = 260.000 righe, ed è il numero che restituisce `count()`.
+
+La somma dei segni dà gli ordini vivi: ogni coppia dei passi 2 e 3 vale −1 + 1 = 0, quindi resta 100.000 − 10.000 = 90.000 ordini. Il runner restituisce 90.000 ordini e 9.025.122,29 euro, lo stesso fatturato della sorgente nel CDC. La somma grezza degli importi, 26.069.704,29 euro, conta ogni importo una volta per riga, annullamenti compresi.
+
+Per stato il conto senza segno è sbagliato in tutte e tre le righe. «Nuovo» ha 100.000 stati e 50.000 annullamenti: 150.000 righe. «Pagato» ha 50.000 stati, 25.000 annullamenti al passo 3 e 5.000 al passo 4, cioè i multipli di 10 che non sono multipli di 4: 80.000 righe. «Spedito» ha 25.000 stati e 5.000 annullamenti, i multipli di 20: 30.000 righe. Con il segno restano 150.000 − 2 × 50.000 = 50.000 nuovi, 80.000 − 2 × 30.000 = 20.000 pagati e 30.000 − 2 × 5.000 = 20.000 spediti, per un totale di 50.000 + 20.000 + 20.000 = 90.000.
+
+Dopo l'`OPTIMIZE TABLE … FINAL` la tabella passa da 260.000 a 90.000 righe, con zero annullamenti e lo stesso fatturato di 9.025.122,29 euro. Il collasso ha tolto 170.000 righe senza cambiare nessuna somma con segno: è la proprietà che rende sicura la lettura con `sum(segno)` prima e dopo il merge, a patto che l'ordine delle righe sia quello giusto.
+
+## Tre errori con delete e update
+
+### Contare le righe invece dei segni
+
+Sintomo: il conteggio degli ordini su una `CollapsingMergeTree` cambia nel corso della giornata senza che arrivino ordini nuovi, e a notte fonda «guarisce». Sembra ragionevole perché `count()` funziona su ogni altra tabella. Qui le 260.000 righe dell'esempio diventano 90.000 al merge, e il numero dipende da quando il server l'ha fatto. Si corregge scrivendo ogni lettura con `sum(segno)`, `sum(x * segno)` e `HAVING sum(segno) > 0`, che danno 90.000 prima e dopo.
+
+### Una mutation per ogni evento
+
+Sintomo: la coda di `system.mutations` cresce, le parti vengono riscritte di continuo e i cambi di stato compaiono con minuti di ritardo. L'`ALTER TABLE … UPDATE` sembra la traduzione diretta di un `UPDATE` relazionale. Ma ogni mutation riscrive le parti che toccano le righe, e le mutation di una tabella si applicano a ogni parte nell'ordine in cui sono state create, quindi ognuna aspetta le precedenti. La pagina di [ALTER TABLE … DELETE](https://clickhouse.com/docs/reference/statements/alter/delete) indica `ReplacingMergeTree` o `CollapsingMergeTree` per i carichi con cancellazioni e correzioni frequenti. La mutation resta lo strumento delle correzioni rare e massive.
+
+### Un insert ripetuto
+
+Sintomo: dopo un errore di rete il producer ripete l'insert, e il conteggio con segno di quell'oggetto vale 2. Una tabella `Replicated…MergeTree` ricorda gli hash degli ultimi blocchi inseriti (`replicated_deduplication_window`, 10.000 in chDB 26.11) e scarta un blocco identico; una `MergeTree` semplice su un server self-managed no ([in Cloud è diverso](/course/real-time-analytics/clickhouse-ottimizzazione)): `non_replicated_deduplication_window` vale 0 (valori letti in `system.merge_tree_settings`), quindi il secondo insert entra. Il blocco lo mostra su un oggetto e su un annullamento senza stato.
+
+```sql
+CREATE TABLE prova_segni (id UInt64, valore UInt32, segno Int8) ENGINE = CollapsingMergeTree(segno) ORDER BY id;
+
+-- Lo stesso stato inserito due volte, e un annullamento per un oggetto mai scritto.
+INSERT INTO prova_segni SETTINGS async_insert = 0 VALUES (7, 10, 1);
+INSERT INTO prova_segni SETTINGS async_insert = 0 VALUES (7, 10, 1);
+INSERT INTO prova_segni SETTINGS async_insert = 0 VALUES (8, 5, -1);
+
+SELECT id, sum(segno) AS segni, sum(valore * segno) AS valore FROM prova_segni GROUP BY id ORDER BY id;
+
+OPTIMIZE TABLE prova_segni FINAL;
+SELECT id, valore, segno FROM prova_segni ORDER BY id;
+```
+
+Prima del merge l'oggetto 7 vale 2 segni e 20 di valore, il doppio del vero; l'oggetto 8 vale −1, e `HAVING sum(segno) > 0` lo scarta. Dopo il merge l'oggetto 7 ha una riga sola, perché con due stati e nessun annullamento resta l'ultimo stato, mentre l'8 tiene il suo annullamento. Il merge ha corretto il doppione, ma solo a un'ora che non si sceglie, e la documentazione tratta il caso come un errore logico da registrare nel log. La correzione sta prima, nel producer o nella tabella: attivare la deduplica degli insert con `non_replicated_deduplication_window`, perché un blocco ripetuto non entri due volte.
+
+## Quando l'ordine d'arrivo rompe tutto
+
+Il caso difficile è quello dei consumer paralleli. Un evento «pagato», con il suo annullamento di «nuovo», arriva prima della riga «nuovo» originale. Le tre righe sono giuste, l'ordine no. La pagina di [VersionedCollapsingMergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/versionedcollapsingmergetree) lo dice chiaramente: `CollapsingMergeTree` ammette solo un inserimento strettamente consecutivo, mentre `VersionedCollapsingMergeTree(segno, versione)` accetta qualunque ordine.
+
+```sql
+CREATE TABLE ordini_collapsing (id_ordine UInt64, stato String, segno Int8)
+ENGINE = CollapsingMergeTree(segno)
+ORDER BY id_ordine;
+
+CREATE TABLE ordini_versioned (id_ordine UInt64, stato String, segno Int8, versione UInt64)
+ENGINE = VersionedCollapsingMergeTree(segno, versione)
+ORDER BY id_ordine;
+
+SYSTEM STOP MERGES ordini_collapsing;
+SYSTEM STOP MERGES ordini_versioned;
+
+-- Tre insert in ordine sbagliato: annullamento di «nuovo», stato «pagato», poi «nuovo».
+INSERT INTO ordini_collapsing SETTINGS async_insert = 0 VALUES (1, 'nuovo', -1);
+INSERT INTO ordini_collapsing SETTINGS async_insert = 0 VALUES (1, 'pagato', 1);
+INSERT INTO ordini_collapsing SETTINGS async_insert = 0 VALUES (1, 'nuovo', 1);
+
+INSERT INTO ordini_versioned SETTINGS async_insert = 0 VALUES (1, 'nuovo', -1, 1);
+INSERT INTO ordini_versioned SETTINGS async_insert = 0 VALUES (1, 'pagato', 1, 2);
+INSERT INTO ordini_versioned SETTINGS async_insert = 0 VALUES (1, 'nuovo', 1, 1);
+
+-- Collapsing con FINAL: «nuovo», sbagliato. Versioned: «pagato».
+SELECT stato FROM ordini_collapsing FINAL;
+SELECT stato FROM ordini_versioned FINAL;
+
+-- Prima del merge la somma con segno di Collapsing è ancora giusta: «pagato».
+SELECT stato, sum(segno) AS ordini FROM ordini_collapsing GROUP BY stato HAVING sum(segno) > 0;
+
+-- Dopo il merge non più.
+SYSTEM START MERGES ordini_collapsing;
+SYSTEM START MERGES ordini_versioned;
+OPTIMIZE TABLE ordini_collapsing FINAL;
+OPTIMIZE TABLE ordini_versioned FINAL;
+
+SELECT stato, sum(segno) AS ordini FROM ordini_collapsing GROUP BY stato HAVING sum(segno) > 0;
+SELECT stato, segno, versione FROM ordini_versioned;
+
+-- La versione è entrata nella chiave di ordinamento da sola.
+SELECT sorting_key FROM system.tables WHERE name = 'ordini_versioned';
+
+-- Il caso realistico: annullamento e «pagato» nello stesso insert, poi «nuovo».
+CREATE TABLE ordini_coppia (id_ordine UInt64, stato String, segno Int8)
+ENGINE = CollapsingMergeTree(segno)
+ORDER BY id_ordine;
+
+SYSTEM STOP MERGES ordini_coppia;
+INSERT INTO ordini_coppia SETTINGS async_insert = 0 VALUES (1, 'nuovo', -1), (1, 'pagato', 1);
+INSERT INTO ordini_coppia SETTINGS async_insert = 0 VALUES (1, 'nuovo', 1);
+SYSTEM START MERGES ordini_coppia;
+OPTIMIZE TABLE ordini_coppia FINAL;
+
+-- Restano due righe di «nuovo» con segno opposto: FINAL dice «nuovo», la somma con segno non trova l'ordine.
+SELECT stato, segno FROM ordini_coppia ORDER BY segno;
+SELECT stato FROM ordini_coppia FINAL;
+SELECT count() AS ordini_vivi FROM (SELECT id_ordine FROM ordini_coppia GROUP BY id_ordine HAVING sum(segno) > 0);
+```
+
+Con `CollapsingMergeTree` la lettura con `FINAL` restituisce «nuovo», lo stato di partenza. La somma con segno, prima del merge, dà ancora «pagato»: una somma non dipende dall'ordine delle righe. Ma il merge sì, e il risultato dipende da come le righe ci arrivano. Con tre insert separati e un solo `OPTIMIZE`, le tre righe entrano insieme in un merge, nell'ordine di arrivo: un annullamento e due stati. È la seconda regola, e resta l'ultimo stato, «nuovo» con segno 1; dopo l'`OPTIMIZE` anche la somma con segno restituisce «nuovo».
+
+Su un server vero, con i merge in background, le righe di una chiave possono passare per più merge. È il caso di `ordini_coppia`: annullamento e «pagato» nello stesso insert, che con `optimize_on_insert` attivo (il default) passa già dalla logica del collasso, oppure un merge in background prima che «nuovo» arrivi. In chDB 26.11, dopo l'`OPTIMIZE` restano due righe, «nuovo» con −1 e «nuovo» con 1. `FINAL` mostra ancora «nuovo», mentre la somma con segno con `HAVING sum(segno) > 0` non restituisce nessuna riga: l'ordine è sparito dai conteggi. È un comportamento osservato, che la pagina del motore non descrive: le regole spiegano un singolo merge, non una sequenza. In tutti i casi il merge ha trasformato un errore di lettura in un errore nei dati, e nessuna query ha restituito un errore.
+
+`VersionedCollapsingMergeTree` dà «pagato» in tutti e due i momenti. Al merge cancella le coppie con la stessa chiave, la stessa versione e segno opposto, e l'ordine delle righe non conta. Per questo la riga di annullamento deve portare la stessa versione dello stato che annulla: qui −1 «nuovo» ha versione 1, come lo stato «nuovo» originale, e solo «pagato» ha versione 2, che è la riga che resta dopo il merge. Se la versione non è nella chiave, il motore la aggiunge in fondo: `system.tables` riporta `id_ordine, versione` come chiave di ordinamento. Il prezzo è lo stesso di `ReplacingMergeTree`: una versione che viene dalla sorgente e cresce con l'ordine reale delle modifiche.
+
+Il criterio pratico: `CollapsingMergeTree` quando un solo scrittore produce gli eventi di ogni chiave in ordine, per esempio un consumer per partizione di un topic partizionato per chiave; `VersionedCollapsingMergeTree` appena l'ordine non è garantito.
+
+## Quale strumento per quale cambiamento
+
+La scelta dipende da tre domande: quante righe cambiano e quanto spesso, se serve la riga corrente o una somma, e se il dato vecchio deve lasciare il disco entro una data.
+
+| Cambiamento | Strumento | Come si legge | Costo e limite |
+|---|---|---|---|
+| Riga corrente di un'entità aggiornata spesso (CDC, upsert) | `ReplacingMergeTree(versione, eliminato)` | `FINAL` o `argMax` | versione dalla sorgente; righe vecchie fino al merge |
+| Conteggi e somme su stati che cambiano spesso | `CollapsingMergeTree(segno)`, `VersionedCollapsingMergeTree` se l'ordine non è garantito | `sum(x * segno)`, `HAVING sum(segno) > 0` | chi scrive conosce lo stato precedente |
+| Cancellazioni occasionali (richieste dei clienti, errori di carico) | `DELETE FROM … WHERE` | normale, la maschera è automatica | righe su disco fino al merge; niente proiezioni di default |
+| Correzione occasionale di poche righe | `UPDATE … SET … WHERE` | normale, le patch si applicano in lettura | colonne `_block_number` e `_block_offset`; fino a circa il 10% |
+| Correzione massiva una tantum, o rimozione fisica subito | `ALTER TABLE … UPDATE` / `DELETE`, `APPLY DELETED MASK` | normale, a mutation finita | riscrive le parti; coda sequenziale in `system.mutations` |
+| Dati di un periodo da eliminare | `ALTER TABLE … DROP PARTITION` | normale | serve una chiave di partizione sul tempo |
+
+Le prime due righe sono strategie di modello dei dati: si decidono quando si crea la tabella e costano solo insert. Le altre sono operazioni sui dati già scritti. Una tabella sana usa le prime per il flusso continuo e le altre per le eccezioni.
+
+## Verifica: delete e update come in un task d'esame
+
+1. Task in stile esame: dalla tabella `ordini` elimina con un delete leggero, limitandolo alla partizione di ottobre 2026, gli ordini con importo inferiore a 1 euro. Verifica che le query non li vedano più e quante righe restano nella tabella. Quale codice scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Il delete leggero è `DELETE FROM … WHERE`; la clausola `IN PARTITION` va prima del `WHERE` e limita il lavoro a un mese. Su una tabella replicata ClickHouse riconosce da solo le condizioni sulla chiave di partizione (con `optimize_mutations_with_partition_pruning`, attiva di default), mentre su una `MergeTree` semplice come `ordini` la [pagina di DELETE](https://clickhouse.com/docs/reference/statements/delete) chiede di scriverla. Gli ordini di ottobre sotto 1 euro sono 548, e dopo il comando la tabella conta 299.392 righe: le 299.940 rimaste dopo la cancellazione del cliente 42, meno 548. Il secondo conteggio, con `apply_deleted_mask = 0`, mostra che le righe sono ancora nelle parti finché un merge non le toglie.
+
+```sql
+SELECT count() AS da_cancellare FROM ordini WHERE toYYYYMM(data) = 202610 AND importo < 1;
+
+DELETE FROM ordini IN PARTITION 202610 WHERE importo < 1;
+
+SELECT count() AS visibili FROM ordini WHERE toYYYYMM(data) = 202610 AND importo < 1;
+SELECT count() AS ancora_su_disco FROM ordini WHERE toYYYYMM(data) = 202610 AND importo < 1 SETTINGS apply_deleted_mask = 0;
+SELECT count() AS righe FROM ordini;
+```
+
+</details>
+
+2. Task in stile esame: una pagina di analytics aggiorna di continuo pagine viste e durata della sessione di ogni utente. Crea la tabella `sessioni` con `CollapsingMergeTree`, scrivi lo stato iniziale degli utenti 1 (4 pagine, 120 secondi) e 2 (3 pagine, 40 secondi), aggiorna l'utente 1 a 7 pagine e 210 secondi senza mutation, e restituisci pagine e durata correnti per utente. Quale codice scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+L'aggiornamento è un insert di due righe: l'annullamento, che ripete lo stato vecchio con segno −1, e lo stato nuovo con segno 1. La lettura somma con il segno e tiene solo gli utenti con `sum(segno) > 0`. Il risultato è l'utente 1 con 7 pagine e 210 secondi e l'utente 2 con 3 pagine e 40 secondi, prima e dopo qualunque merge.
+
+```sql
+CREATE TABLE sessioni
+(
+    id_utente UInt64,
+    pagine UInt16,
+    durata UInt32,
+    segno Int8
+)
+ENGINE = CollapsingMergeTree(segno)
+ORDER BY id_utente;
+
+INSERT INTO sessioni SETTINGS async_insert = 0 VALUES (1, 4, 120, 1), (2, 3, 40, 1);
+INSERT INTO sessioni SETTINGS async_insert = 0 VALUES (1, 4, 120, -1), (1, 7, 210, 1);
+
+SELECT id_utente, sum(pagine * segno) AS pagine, sum(durata * segno) AS durata
+FROM sessioni
+GROUP BY id_utente
+HAVING sum(segno) > 0
+ORDER BY id_utente;
+```
+
+</details>
+
+3. Su `stati_ordine`, prima del merge, `count()` restituisce 260.000 e `sum(segno)` 90.000. Quale dei due numeri è quello degli ordini, e che cosa restituisce ciascuno dopo `OPTIMIZE TABLE … FINAL`?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Gli ordini sono 90.000, cioè `sum(segno)`: le 260.000 righe comprendono 50.000 + 25.000 + 10.000 = 85.000 annullamenti e altrettanti stati superati, cioè 175.000 stati scritti meno i 90.000 vivi. Dopo il collasso completo `count()` scende a 90.000 e `sum(segno)` resta 90.000. Solo la seconda forma è giusta in ogni momento, perché non dipende da quanti merge sono già passati.
+
+</details>
+
+4. Un cliente chiede la cancellazione dei dati entro 72 ore. Il collega esegue `DELETE FROM ordini WHERE id_cliente = 42` e chiude la richiesta. Che cosa gli fai aggiungere, e perché?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Il delete leggero ha solo mascherato le righe: con `apply_deleted_mask = 0` tornano tutte e 60, e lasciano il disco al prossimo merge di ogni parte, a un'ora che il server sceglie. Per rispettare la scadenza serve `ALTER TABLE ordini APPLY DELETED MASK` (oppure un `ALTER TABLE … DELETE`), una mutation pesante che riscrive le parti, seguita fino a `is_done = 1` in `system.mutations`. In alternativa, se succede spesso, l'impostazione di tabella `min_age_to_force_merge_seconds` rende prevedibile il momento dei merge.
+
+</details>
+
+5. Sul server di produzione un `ALTER TABLE ordini UPDATE …` torna in un istante, ma i dati non cambiano. Perché, e come controlli a che punto è?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Sul server `mutations_sync` vale 0 di default, quindi il comando torna appena la mutation è registrata e il lavoro procede in background, applicando a ogni parte le mutation nell'ordine di creazione; in chDB invece vale 1 e il comando aspetta. Lo stato si legge in `system.mutations`: `is_done` a 0 vuol dire che non è finita, `parts_to_do` quante parti mancano, `latest_fail_reason` se una parte fallisce. Una mutation bloccata non si annulla: si ferma con `KILL MUTATION`.
+
+```sql
+SELECT command, is_done, parts_to_do, latest_fail_reason
+FROM system.mutations
+WHERE table = 'ordini' AND is_done = 0;
+```
+
+</details>

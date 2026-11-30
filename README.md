@@ -8,7 +8,7 @@ Il repository contiene tutto: i contenuti (corso, blog, glossario), il codice de
 
 | Sezione | Contenuto |
 | :-- | :-- |
-| **Corso** (`/course/`) | 21 moduli e 236 lezioni su SQL, ClickHouse, dbt, data warehouse, Kafka, metriche, A/B test, AI agentica e altro. Ogni lezione ha codice eseguibile, riepilogo e link al modulo e alle lezioni vicine. |
+| **Corso** (`/course/`) | 21 moduli e 252 lezioni su SQL, ClickHouse, dbt, data warehouse, Kafka, metriche, A/B test, AI agentica e altro. Ogni lezione ha codice eseguibile, riepilogo e link al modulo e alle lezioni vicine. |
 | **Blog** (`/blog/`) | Articoli tecnici su analytics, growth e AI. |
 | **Glossario** (`/glossario/`) | 97 termini, una pagina per termine con definizione, esempio e link alle lezioni. |
 | **Ricerca** | Ricerca full-text con Pagefind, generata in build. |

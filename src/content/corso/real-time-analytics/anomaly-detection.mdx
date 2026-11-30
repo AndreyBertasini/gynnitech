@@ -1,28 +1,34 @@
 ---
 title: "Alerting e anomaly detection su stream"
 description: >-
-  Costruire in ClickHouse un allarme su baseline stagionale per piattaforma con mediana, MAD e persistenza su tre minuti, calcolarne i falsi positivi con Poisson e instradarlo con severità, owner e rate limit.
+  Costruire in ClickHouse un allarme su baseline stagionale per piattaforma con mediana, MAD e persistenza su tre minuti che vede anche i minuti senza righe, calcolarne i falsi positivi con Poisson e instradarlo con severità, owner e rate limit.
 module: "Modulo 12: Real-time analytics con ClickHouse"
-order: 7
+order: 11
 category: Tecnico
 headerImage: /course-headers/real-time-analytics-anomaly-detection-ginnytech-ad-v3.webp
 headerImageAlt: >-
   Alerting e anomaly detection su stream - immagine ufficiale della lezione su GinnyTech, creata da AD
 difficulty: avanzato
-duration: 45 min
+duration: 50 min
 prerequisites:
-  - real-time-analytics/materialized-views
+  - real-time-analytics/funzioni-e-aggregazioni
+  - real-time-analytics/dashboards
 learningObjectives:
   - Costruire una baseline per giorno della settimana e minuto del giorno con mediana e MAD invece di una soglia statica
+  - Scrivere una rilevazione che tratta come zero ordini i minuti senza righe nel rollup
   - Calcolare con la distribuzione di Poisson quanti falsi positivi produce una finestra singola e quanti una persistenza su tre minuti
   - Definire severità, owner, rate limit e deduplicazione di un allarme e scegliere tra regole SQL e modelli multivariati
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2026-11-29
 ---
 
 Un team di piattaforma configura un allarme che manda un messaggio su Slack e telefona al reperibile ogni volta che gli ordini scendono sotto i 50 al minuto. L'allarme suona tutte le notti alle due, quando la gente dorme. Poi una domenica pomeriggio il checkout su iOS si rompe per quattro ore e l'allarme resta zitto, perché il traffico totale non scende mai sotto i 55 ordini al minuto.
+
+> **Idea chiave:** un allarme su una serie con ciclo giornaliero deve confrontare il valore osservato con la stessa ora dello stesso giorno della settimana, per ogni segmento, e scattare solo se lo scostamento persiste per più minuti.
+
+> **Obiettivi d'esame coperti:** nessuno, lezione di contesto
 
 ## Chiamate notturne e un guasto iOS di quattro ore
 
@@ -31,8 +37,6 @@ Il caso è uno scenario costruito, con numeri di esempio generati dal codice che
 Dopo un disservizio precedente un ingegnere aggiunge la regola `ordini_totali < 50`. Le conseguenze sono due, speculari.
 
 Di notte il traffico fisiologico è 12 ordini al minuto, sotto la soglia, quindi la regola scatta ogni minuto dalle 01:00 alle 04:59: 240 notifiche a notte. Dopo quattro notti il team silenzia il canale. Due settimane dopo, domenica alle 15:00, un aggiornamento dell'app rompe il pulsante di conferma su iOS. Il volume atteso in quella fascia è 100 ordini al minuto, 40 da iOS e 60 dagli altri canali. Con iOS a zero restano 60 ordini al minuto, e 60 non è inferiore a 50: la regola non scatta mai.
-
-> **Idea chiave:** un allarme su una serie con ciclo giornaliero deve confrontare il valore osservato con la stessa ora dello stesso giorno della settimana, per ogni segmento, e scattare solo se lo scostamento persiste per più minuti.
 
 La perdita del caso costruito si calcola in fretta. iOS vale 40 ordini al minuto, il guasto dura 240 minuti: 40 × 240 = 9.600 ordini mancati. A un valore medio di 42 euro per ordine sono 9.600 × 42 = 403.200 euro, che nessun allarme ha segnalato. Il guasto lo scopre il servizio clienti il lunedì mattina.
 
@@ -45,7 +49,7 @@ Il secondo errore nasce dall'aggregazione. Il totale mescola segmenti con compor
 | Aspetto | Soglia statica | Baseline stagionale per segmento |
 |---|---|---|
 | Riferimento | un numero fisso | mediana della stessa ora e stesso giorno |
-| Di notte | allarme continuo | si adatta ai 12 ordini attesi |
+| Di notte | allarme continuo | conosce i volumi bassi e non scatta |
 | Guasto su un segmento | invisibile nel totale | visibile nel segmento |
 | Outlier storici | non pertinente | neutralizzati da mediana e MAD |
 | Rumore da piccoli numeri | alto | filtrato da volume minimo e persistenza |
@@ -54,17 +58,19 @@ Le soglie statiche hanno senso per invarianti dell'infrastruttura, come disco pi
 
 ## Baseline stagionale, MAD e persistenza
 
-Un rilevatore che cattura i guasti veri senza svegliare nessuno a vuoto si regge su tre meccanismi ([sintesi di Chandola, Banerjee e Kumar sul rilevamento di anomalie](https://doi.org/10.1145/1541880.1541882)).
+Un rilevatore che cattura i guasti veri senza svegliare nessuno a vuoto si regge su tre meccanismi.
 
 Il primo è la baseline condizionata. Il traffico delle 03:00 del martedì non è confrontabile con quello delle 11:00 dello stesso giorno, ma lo è con le 03:00 degli ultimi martedì. Per ogni combinazione di giorno della settimana, minuto del giorno e segmento si calcola la distribuzione storica sulle ultime settimane. Il ciclo diventa un riferimento, e la serie un residuo.
 
-Il secondo è la misura robusta dello scostamento. Media e deviazione standard si lasciano gonfiare da un Black Friday o da un incidente di venti minuti, e dopo l'evento la banda di tolleranza è così larga da non scattare più. La mediana $M$ e lo scarto assoluto mediano (MAD, median absolute deviation) restano stabili. Lo Z-score robusto è:
+Il secondo è la misura robusta dello scostamento. Media e deviazione standard si lasciano gonfiare da un Black Friday o da un incidente nella storia, e dopo l'evento la banda di tolleranza è così larga da non scattare più. La mediana $M$ e lo scarto assoluto mediano (MAD, median absolute deviation) resistono. Lo Z-score robusto è:
 
 $$Z_{\text{rob}} = \frac{x_t - M}{1.4826 \cdot \operatorname{MAD}}, \qquad \operatorname{MAD} = \operatorname{median}\left(|x_i - M|\right)$$
 
-Il fattore 1.4826 rende il MAD confrontabile con una deviazione standard per dati normali. A questo si aggiunge una guardia di volume: se la mediana storica è sotto una soglia, per esempio 20 eventi nella finestra, non si valuta il calo.
+Il fattore 1.4826 rende il MAD confrontabile con una deviazione standard per dati normali. È la forma dello Z modificato di Iglewicz e Hoaglin, che scrivono 0,6745 al numeratore e propongono di considerare sospetti i valori oltre 3,5 in modulo ([NIST, rilevamento degli outlier](https://www.itl.nist.gov/div898/handbook/eda/section3/eda35h.htm)). A questo si aggiunge una guardia di volume: se la mediana storica è sotto una soglia, per esempio 20 ordini al minuto, non si valuta il calo.
 
-Il terzo è la persistenza. Un singolo minuto anomalo può dipendere da un ritardo di rete. Chiedere che la violazione si ripeta per tre minuti chiusi consecutivi abbatte i falsi positivi di ordini di grandezza, e il costo è un ritardo di rilevazione di tre minuti.
+In ClickHouse la mediana è `median(x)`, cioè `quantile(0.5)(x)`. È una stima basata su un campione fino a 8.192 valori: con poche settimane di storia per bucket il campione li contiene tutti, mentre su insiemi più grandi conviene la variante esatta, come spiega la sezione su [quantili, mediana e percentili](/course/real-time-analytics/funzioni-e-aggregazioni#quantili-mediana-p95-e-p99). Il MAD si ottiene in due passaggi: prima la mediana, poi la mediana degli scarti assoluti da quella mediana.
+
+Il terzo è la persistenza. Un singolo minuto anomalo può dipendere da un ritardo di rete. Chiedere che la violazione si ripeta per tre minuti chiusi consecutivi riduce i falsi positivi di decine di volte, e il costo è un ritardo di rilevazione di tre minuti.
 
 ```mermaid
 flowchart LR
@@ -82,18 +88,33 @@ flowchart LR
 
 La persistenza non è un'abitudine, si calcola. Prendi un segmento piccolo che fa in media 2 ordini al minuto e modella gli arrivi con una distribuzione di Poisson. La probabilità di vedere zero ordini in un minuto è $e^{-2}$.
 
-Passo uno: $e^{-2} = 0{,}1353$, cioè 13,5% per minuto. Passo due: in un'ora ci sono 60 minuti, quindi 60 × 0,1353 = 8,1 minuti con zero ordini, senza alcun guasto. Una regola «zero ordini in un minuto» suona otto volte all'ora.
+Passo uno: $e^{-2} = 0{,}1353$, cioè 13,5% per minuto. Passo due: in un'ora ci sono 60 minuti, quindi 60 × 0,1353 = 8,1 minuti attesi con zero ordini, senza alcun guasto. Una regola «zero ordini in un minuto» suona circa otto volte all'ora.
 
-Con persistenza su tre minuti consecutivi la probabilità diventa 0,1353³ = 0,00248, cioè 0,25% per finestra. Su 60 finestre l'ora fanno 60 × 0,00248 = 0,15 allarmi falsi all'ora, uno ogni 6,7 ore. La riduzione è 8,1 ÷ 0,15 = 54 volte. E se applichi anche la guardia di volume (mediana storica almeno 20), il segmento da 2 ordini al minuto non viene valutato affatto.
+Con persistenza su tre minuti consecutivi la probabilità diventa 0,1353³ = 0,00248, cioè 0,25% per finestra. Su 60 finestre scorrevoli in un'ora fanno 60 × 0,00248 = 0,15 finestre false attese, una ogni 6,7 ore. La riduzione è di circa 55 volte. Il blocco rifà il conto senza arrotondamenti intermedi.
+
+```sql
+-- Zero ordini con media 2 al minuto: finestra singola e tre minuti consecutivi.
+SELECT
+    round(exp(-2), 4) AS p_minuto,
+    round(60 * exp(-2), 2) AS falsi_ora_singola,
+    round(pow(exp(-2), 3), 5) AS p_tre_minuti,
+    round(60 * pow(exp(-2), 3), 3) AS falsi_ora_persistenza,
+    round(1 / (60 * pow(exp(-2), 3)), 1) AS ore_tra_due_falsi,
+    round(1 / pow(exp(-2), 2), 1) AS riduzione;
+```
+
+Il conto presume minuti indipendenti e arrivi di Poisson. Il traffico reale spesso si muove a gruppi, con campagne, notifiche push e retry, quindi i falsi positivi veri possono essere di più: il numero serve a scegliere un punto di partenza, da controllare poi sulla storia. E se applichi anche la guardia di volume (mediana storica almeno 20), il segmento da 2 ordini al minuto non viene valutato affatto.
 
 Il prezzo è il ritardo. Con il guasto iOS di 40 ordini al minuto, tre minuti di attesa significano 3 × 40 = 120 ordini e 120 × 42 = 5.040 euro persi prima dell'allarme. Sono l'1,25% dei 403.200 euro che si perderebbero in quattro ore. Quel costo si accetta, e va scritto nel documento di progetto come tempo di rilevazione di tre minuti.
 
-## Tre errori nella configurazione degli allarmi
+## I dati del caso e la regola fragile
 
-Il blocco seguente costruisce i dati sintetici del caso e applica la regola fragile. Le quattro settimane di storia sono al minuto, per due piattaforme, con un guasto di iOS che parte alle 15:00 del 15 novembre 2026, una domenica.
+Il blocco seguente costruisce in chDB i dati sintetici del caso: quattro settimane di storia al minuto per due piattaforme, più la domenica del guasto, il 15 novembre 2026, con iOS fermo dalle 15:00. La tabella si comporta come un rollup alimentato dagli eventi: se in un minuto una piattaforma non ha ordini, la riga non esiste. Qui la tabella è il risultato già consolidato, con una sola riga per piattaforma e minuto.
+
+Un rollup vero, alimentato da una [materialized view](/course/real-time-analytics/materialized-views), non ha questa garanzia: la vista scrive una riga per piattaforma e minuto per ogni blocco inserito, e le righe si fondono solo quando passa un merge, con un motore come `SummingMergeTree` o `AggregatingMergeTree`. Prima di calcolare la baseline o confrontare il valore osservato bisogna quindi aggregare per `piattaforma` e `minuto`, con `sum` sui conteggi o con `uniqExactMerge` sugli stati. La query di rilevazione lo fa in un passaggio iniziale. Resta il tema dei retry: una somma di contatori `UInt32` conta due volte un evento rimandato, come il `countState` della lezione sulle [dashboard](/course/real-time-analytics/dashboards), e i doppioni possono coprire un calo. Se la deduplicazione a monte non è garantita, nel rollup serve uno stato come `uniqExactState` sull'identificativo dell'ordine.
 
 ```sql
--- Tabella dei rollup per minuto e piattaforma.
+-- Rollup per minuto e piattaforma.
 CREATE TABLE ordini_minuto
 (
     piattaforma LowCardinality(String),
@@ -103,36 +124,43 @@ CREATE TABLE ordini_minuto
 ENGINE = MergeTree
 ORDER BY (piattaforma, minuto);
 
--- 4 settimane di storia al minuto + la domenica del guasto fino alle 15:02, due piattaforme.
--- Notte (01-04): 12 ordini attesi; resto: 100. Quota iOS 40%, web 60%. Da 15:00 iOS crolla.
+-- 4 settimane al minuto + la domenica del guasto fino alle 15:02.
+-- Notte (01-04): 12 ordini attesi; resto: 100. Quota iOS 40%, web 60%. Dalle 15:00 iOS va a zero.
+-- I minuti senza ordini non producono righe.
 INSERT INTO ordini_minuto
-SELECT
-    p.1 AS piattaforma,
-    m AS minuto,
-    toUInt32(greatest(0,
-        round((if(toHour(m) BETWEEN 1 AND 4, 12, 100)) * p.2)
-        + (cityHash64(p.1, m) % 7) - 3
-        - if(p.1 = 'ios' AND m >= toDateTime('2026-11-15 15:00:00', 'UTC'), 100, 0)
-    )) AS ordini
+SELECT piattaforma, minuto, ordini
 FROM
 (
-    SELECT toDateTime('2026-10-18 00:00:00', 'UTC') + number * 60 AS m
-    FROM numbers(28 * 1440 + 15 * 60 + 3)
+    SELECT
+        p.1 AS piattaforma,
+        m AS minuto,
+        toUInt32(greatest(0,
+            round((if(toHour(m) BETWEEN 1 AND 4, 12, 100)) * p.2)
+            + (cityHash64(p.1, m) % 7) - 3
+            - if(p.1 = 'ios' AND m >= toDateTime('2026-11-15 15:00:00', 'UTC'), 100, 0)
+        )) AS ordini
+    FROM
+    (
+        SELECT toDateTime('2026-10-18 00:00:00', 'UTC') + number * 60 AS m
+        FROM numbers(28 * 1440 + 15 * 60 + 3)
+    )
+    ARRAY JOIN [('ios', 0.4), ('web', 0.6)] AS p
 )
-ARRAY JOIN [('ios', 0.4), ('web', 0.6)] AS p;
+WHERE ordini > 0;
 
--- 82.446 righe: 2 piattaforme x 41.223 minuti.
-SELECT count() AS righe FROM ordini_minuto;
+SELECT count() AS righe, countIf(piattaforma = 'ios') AS righe_ios FROM ordini_minuto;
 
--- Regola fragile: totale sotto 50 per minuto. Risultato: 6.720 minuti in allarme, tutti di notte.
+-- Regola fragile: totale sotto 50 in un minuto, sulle quattro settimane di storia.
 SELECT countIf(tot < 50) AS minuti_in_allarme, countIf(tot < 50 AND toHour(minuto) BETWEEN 1 AND 4) AS di_notte
 FROM (SELECT minuto, sum(ordini) AS tot FROM ordini_minuto WHERE minuto < toDateTime('2026-11-15 00:00:00', 'UTC') GROUP BY minuto);
 
--- Il totale durante il guasto: 59, 57, 63 ordini, tutti sopra 50, nessun allarme.
+-- Il totale durante il guasto.
 SELECT minuto, sum(ordini) AS tot FROM ordini_minuto WHERE minuto >= toDateTime('2026-11-15 15:00:00', 'UTC') GROUP BY minuto ORDER BY minuto;
 ```
 
-I minuti in allarme sono 6.720, cioè 28 notti × 240 minuti, e coincidono con tutti i minuti notturni. Durante il guasto il totale vale 59, 57 e 63 ordini al minuto: sempre sopra 50.
+Le righe sono 82.443: due piattaforme per 41.223 minuti, meno i tre minuti in cui iOS non ha ordini. I minuti in allarme sono 6.720, cioè 28 notti × 240 minuti, e coincidono con quelli notturni. Durante il guasto il totale vale 59, 57 e 63 ordini al minuto: sempre sopra 50, quindi la regola tace.
+
+## Tre errori nella configurazione degli allarmi
 
 ### Usare soglie fisse su metriche con ciclo giorno-notte
 
@@ -140,7 +168,24 @@ Sintomo: allarmi continui di notte e silenzio nel guasto reale. Sembra ragionevo
 
 ### Calcolare media e deviazione standard senza proteggersi dagli outlier
 
-Sintomo: dopo una campagna promozionale l'allarme smette di scattare per settimane. Sembra la soluzione statistica corretta, `avg(ordini) - 3 * stddevPop(ordini)`, ma un solo giorno estremo nelle quattro settimane di storia moltiplica la deviazione standard e fa scendere il limite inferiore sotto zero. L'allarme non può più scattare. La correzione è usare mediana e MAD, che un evento isolato non sposta.
+Sintomo: dopo una campagna promozionale l'allarme smette di scattare per settimane. Sembra la soluzione statistica corretta, `avg(ordini) - 3 * stddevPop(ordini)`, ma un solo giorno estremo nelle quattro settimane di storia gonfia la deviazione standard e può portare il limite inferiore sotto zero, dove nessun conteggio arriva. La correzione è usare mediana e MAD. Il blocco confronta i due limiti per un bucket con quattro domeniche, una delle quali di campagna.
+
+```sql
+-- Quattro domeniche alle 15:00 su iOS (esempio); una è di campagna.
+WITH
+    storia AS (SELECT arrayJoin([39, 41, 40, 400]) AS x),
+    centro AS (SELECT median(x) AS m FROM storia)
+SELECT
+    round(avg(x), 2) AS media,
+    round(stddevPop(x), 2) AS dev_std,
+    round(avg(x) - 3 * stddevPop(x), 2) AS limite_media,
+    any(m) AS mediana,
+    median(abs(x - m)) AS mad,
+    round(any(m) - 3.5 * 1.4826 * median(abs(x - m)), 2) AS limite_robusto
+FROM storia CROSS JOIN centro;
+```
+
+La media è 130 e la deviazione standard 155,89, quindi il limite classico vale la media meno tre volte la deviazione, circa −337,7: anche zero ordini risulta normale. La mediana è 40,5 e il MAD 1, il limite robusto è 40,5 − 3,5 × 1,4826 × 1 = 35,31. La mediana regge finché i valori anomali restano meno della metà del campione, e con quattro punti si arriva presto al limite: se la campagna occupa due domeniche su quattro, anche la mediana si sposta. Con più settimane di storia il margine cresce, al prezzo di una baseline che segue più lentamente la crescita del business.
 
 ### Sparare al primo minuto anomalo senza persistenza né volume minimo
 
@@ -150,20 +195,41 @@ Sintomo: decine di notifiche su segmenti piccoli, ignorate dal team. Succede per
 
 Il criterio di costruzione, in ordine:
 
-1. Calcola la baseline per piattaforma, giorno della settimana e minuto del giorno, con `median` e MAD, escludendo il giorno corrente.
-2. Imponi il volume minimo: mediana storica almeno 20 ordini.
-3. Marca un minuto come anomalo se Z robusto è sotto -3,5 e il valore osservato è sotto il 65% della mediana.
-4. Emetti l'allarme solo se i tre minuti chiusi più recenti sono tutti anomali.
+1. Calcola la baseline per piattaforma, giorno della settimana e minuto del giorno, con mediana e MAD, escludendo il giorno corrente.
+2. Genera i minuti da valutare per ogni piattaforma della baseline, e solo dopo cerca le righe osservate: un minuto senza riga vale zero.
+3. Imponi il volume minimo: mediana storica almeno 20 ordini.
+4. Marca un minuto come anomalo se lo Z robusto è sotto -3,5 e il valore osservato è sotto il 65% della mediana.
+5. Emetti l'allarme solo se i tre minuti chiusi più recenti sono tutti anomali.
+
+Il secondo punto è quello che si dimentica. Partire dalla tabella osservata sembra naturale, ma durante un guasto totale la tabella non contiene righe per quel segmento, e una query che non trova righe non segnala niente.
+
+```sql
+-- La versione ingenua: parte dalle righe osservate nei tre minuti del guasto.
+SELECT piattaforma, count() AS righe, sum(ordini) AS ordini
+FROM ordini_minuto
+WHERE minuto >= toDateTime('2026-11-15 15:00:00', 'UTC') AND minuto < toDateTime('2026-11-15 15:03:00', 'UTC')
+GROUP BY piattaforma;
+```
+
+Torna una sola riga, quella di `web`, con 3 minuti e 179 ordini. `ios` non c'è, e nessun `HAVING` può scegliere un gruppo che non esiste. È lo stesso buco che `WITH FILL` riempie nelle serie temporali ([GROUP BY a intervalli di tempo](/course/real-time-analytics/funzioni-e-aggregazioni#group-by-a-intervalli-di-tempo-con-with-fill)); qui la griglia si costruisce dalla baseline, perché serve una riga per ogni piattaforma attesa.
 
 ```sql
 -- Rilevazione: tre minuti chiusi consecutivi anomali rispetto alla stessa ora dei giorni passati.
 -- "adesso" è fissato per rendere il risultato riproducibile; in produzione è toStartOfMinute(now()).
 WITH
     toDateTime('2026-11-15 15:03:00', 'UTC') AS adesso,
+    per_minuto AS
+    (
+        -- Una riga per piattaforma e minuto, anche se il rollup ne ha diverse non ancora fuse.
+        -- Con stati esatti al posto di sum: uniqExactMerge(ordini_state).
+        SELECT piattaforma, minuto, sum(ordini) AS totale
+        FROM ordini_minuto
+        GROUP BY piattaforma, minuto
+    ),
     storico AS
     (
-        SELECT piattaforma, toDayOfWeek(minuto) AS dow, toHour(minuto) * 60 + toMinute(minuto) AS mdg, ordini
-        FROM ordini_minuto
+        SELECT piattaforma, toDayOfWeek(minuto) AS dow, toHour(minuto) * 60 + toMinute(minuto) AS mdg, totale AS ordini
+        FROM per_minuto
         WHERE minuto < toStartOfDay(adesso)
     ),
     mediane AS
@@ -171,7 +237,7 @@ WITH
         SELECT piattaforma, dow, mdg, median(ordini) AS mediana
         FROM storico GROUP BY piattaforma, dow, mdg
     ),
-    mad AS
+    baseline AS
     (
         -- MAD = mediana degli scarti assoluti dalla mediana.
         SELECT s.piattaforma AS piattaforma, s.dow AS dow, s.mdg AS mdg, any(m.mediana) AS mediana, median(abs(s.ordini - m.mediana)) AS mad
@@ -179,32 +245,44 @@ WITH
         INNER JOIN mediane AS m ON s.piattaforma = m.piattaforma AND s.dow = m.dow AND s.mdg = m.mdg
         GROUP BY piattaforma, dow, mdg
     ),
+    griglia AS
+    (
+        -- Tre minuti chiusi per ogni piattaforma presente nella storia, anche se oggi non ha righe.
+        SELECT piattaforma, adesso - toIntervalMinute(arrayJoin([1, 2, 3])) AS minuto
+        FROM (SELECT DISTINCT piattaforma FROM storico)
+    ),
     ultimi AS
     (
         SELECT
-            o.piattaforma AS piattaforma,
-            o.minuto AS minuto,
-            o.ordini AS osservati,
+            g.piattaforma AS piattaforma,
+            o.totale AS osservati,
             b.mediana AS attesi,
-            (o.ordini - b.mediana) / greatest(1.4826 * b.mad, 1) AS z_robusto
-        FROM ordini_minuto AS o
-        INNER JOIN mad AS b ON o.piattaforma = b.piattaforma AND toDayOfWeek(o.minuto) = b.dow AND toHour(o.minuto) * 60 + toMinute(o.minuto) = b.mdg
-        WHERE o.minuto >= adesso - INTERVAL 3 MINUTE AND o.minuto < adesso
+            (o.totale - b.mediana) / greatest(1.4826 * b.mad, 1) AS z_robusto
+        FROM griglia AS g
+        INNER JOIN baseline AS b
+            ON g.piattaforma = b.piattaforma AND toDayOfWeek(g.minuto) = b.dow AND toHour(g.minuto) * 60 + toMinute(g.minuto) = b.mdg
+        LEFT JOIN per_minuto AS o
+            ON g.piattaforma = o.piattaforma AND g.minuto = o.minuto
     )
 SELECT
     piattaforma,
-    countIf(attesi >= 20 AND z_robusto < -3.5 AND osservati < attesi * 0.65) AS minuti_anomali_su_3,
+    countIf(attesi >= 20 AND z_robusto < -3.5 AND osservati < attesi * 0.65) AS minuti_anomali,
+    minuti_anomali = 3 AS allarme,
     round(avg(osservati), 1) AS media_osservata,
     round(avg(attesi), 1) AS media_attesa,
-    round(min(z_robusto), 1) AS peggior_z
+    round(min(z_robusto), 1) AS z_minimo,
+    round(max(z_robusto), 1) AS z_massimo
 FROM ultimi
 GROUP BY piattaforma
-HAVING minuti_anomali_su_3 = 3;
+ORDER BY piattaforma
+SETTINGS join_use_nulls = 0;
 ```
 
-La query restituisce una sola riga, `ios`, con tre minuti anomali su tre, media osservata 0 contro una media attesa di circa 40 ordini e uno Z robusto peggiore di -43. La piattaforma `web`, che in quei tre minuti segue la propria baseline con Z tra -2 e 2,7, non compare. Alle due di notte `attesi` vale 12, il calo richiesto è sotto 7,8 ordini e un traffico normale non lo raggiunge: le telefonate notturne spariscono.
+La riga `ios` ha 3 minuti anomali su 3 e `allarme` uguale a 1: zero ordini osservati contro 40,5 attesi in media, con uno Z robusto tra -43 e -18. La riga `web` non ha minuti anomali: osserva in media 59,7 ordini contro 59,5 attesi, con Z tra -2 e 2,7, quindi `allarme` vale 0. Alle due di notte il traffico atteso è di circa 5 ordini al minuto per `ios` e 7 per `web`, sotto la guardia di 20: la regola non valuta il calo e le telefonate notturne spariscono. Il rovescio è che un guasto notturno su questi volumi va coperto con una finestra più larga, per esempio di quindici minuti.
 
-Il pavimento `greatest(1.4826 * mad, 1)` evita divisioni per zero quando la serie storica è molto stabile, e fissa a 1 ordine la dispersione minima. Senza di esso un MAD nullo produrrebbe Z infiniti.
+Il pavimento `greatest(1.4826 * b.mad, 1)` evita divisioni per zero quando la serie storica è molto stabile, e fissa a 1 ordine la dispersione minima. Con `join_use_nulls = 0`, il default, la riga mancante nel `LEFT JOIN` prende il valore di default del tipo, cioè 0 ordini; con l'impostazione a 1 arriverebbe `NULL`, da convertire con `ifNull`.
+
+La griglia protegge dal buco di oggi, non da quelli della storia: un minuto passato senza ordini non entra nella mediana. Sui segmenti piccoli, dove succede spesso, la guardia di volume li esclude. Restano tre cautele per la produzione. Se non arrivano più dati, tutte le piattaforme risultano a zero. La freschezza ferma da sola non dice chi chiamare: serve un segnale indipendente dagli eventi di ordine, con l'instradamento spiegato nella lezione sulle [dashboard](/course/real-time-analytics/dashboards). Se gli eventi arrivano in ritardo, l'ultimo minuto chiuso è ancora incompleto, quindi la finestra va spostata indietro del margine scelto. E il ciclo umano segue l'ora locale: per un pubblico italiano giorno e minuto del giorno si calcolano con il fuso `Europe/Rome`, altrimenti dopo il cambio dell'ora la baseline mescola settimane sfasate di un'ora.
 
 ## Severità, owner e rate limit
 
@@ -213,12 +291,13 @@ Una query che trova l'anomalia è metà del lavoro. L'altra metà decide chi vie
 ```yaml
 # Regola di alerting per il calo di ordini per piattaforma.
 alert: calo_ordini_piattaforma
-expr_sql: query/anomalia_ordini_3m.sql        # la query della sezione precedente
+expr_sql: query/anomalia_ordini_3m.sql        # la query della sezione precedente, righe con allarme = 1
 every: 1m
 severity:
   P1: "calo > 80% su una piattaforma per 3 minuti"   # chiamata al reperibile
   P2: "calo tra 35% e 80% per 3 minuti"              # messaggio sul canale, nessuna chiamata
 owner: team-checkout-mobile
+# se tacciono tutte le piattaforme decide la regola di freschezza
 runbook: https://wiki.esempio.interno/runbook/calo-ordini-piattaforma
 group_by: [piattaforma]                       # un solo incidente per piattaforma
 repeat_interval: 30m                          # rate limit: un promemoria ogni 30 minuti
@@ -227,9 +306,9 @@ suppress_when:
 payload: "{{piattaforma}}: {{media_osservata}} ordini/min contro {{media_attesa}} attesi"
 ```
 
-Il raggruppamento per piattaforma ha un effetto che si calcola: un guasto che dura 240 minuti con una notifica ogni minuto produce 240 messaggi. Con `repeat_interval` di 30 minuti ne produce 240 ÷ 30 = 8, più il primo, cioè 9. Ogni messaggio dice quanto manca e rispetto a quale riferimento, per esempio «ios: 0 ordini al minuto contro 40 attesi per 3 minuti consecutivi». Questa frase è il vantaggio operativo di una regola trasparente.
+Il raggruppamento per piattaforma ha un effetto che si calcola: un guasto che dura 240 minuti con una notifica ogni minuto produce 240 messaggi. Con `repeat_interval` di 30 minuti, e la prima notifica al terzo minuto, i messaggi partono ai minuti 3, 33, 63 e così via fino al 213: sono 8. Ogni messaggio dice quanto manca e rispetto a quale riferimento, per esempio «ios: 0 ordini al minuto contro 40 attesi per 3 minuti consecutivi». Questa frase è il vantaggio operativo di una regola trasparente.
 
-La metrica per giudicare il sistema è la quota di avvisi azionabili: notifiche seguite da un incidente reale o da un'azione correttiva, diviso notifiche totali. Un sistema sano resta sopra l'80%. Un allarme a cui non corrisponde un'azione umana immediata è rumore che coprirà il prossimo incidente vero.
+La metrica per giudicare il sistema è la quota di avvisi azionabili: notifiche seguite da un incidente reale o da un'azione correttiva, diviso notifiche totali. L'obiettivo lo sceglie il team; un punto di partenza di esempio è l'80%. Un allarme a cui non corrisponde un'azione umana immediata è rumore che coprirà il prossimo incidente vero.
 
 ## Regole in SQL o modelli multivariati
 
@@ -257,7 +336,7 @@ Con Poisson, $e^{-4} = 0{,}0183$, cioè 1,8% per minuto. In un'ora sono 60 × 0,
 <details>
 <summary>Mostra risposta</summary>
 
-Il giorno corrente contiene il guasto: includerlo sposta la mediana e il MAD verso i valori anomali e attenua l'allarme. Il minuto aperto è incompleto, perché a metà minuto ha contato solo una parte degli ordini e sembrerebbe un calo. Per questo la finestra valuta solo minuti chiusi, con `minuto < adesso`.
+Il giorno corrente contiene il guasto: includerlo sposta la mediana e il MAD verso i valori anomali e attenua l'allarme. Il minuto aperto è incompleto, perché a metà minuto ha contato solo una parte degli ordini e sembrerebbe un calo. Per questo la griglia contiene solo i tre minuti che precedono `adesso`, tutti chiusi.
 
 </details>
 
@@ -270,7 +349,40 @@ Dopo 3 minuti: 3 × 40 × 42 = 5.040 euro. Dopo 10 minuti: 10 × 40 × 42 = 16.8
 
 </details>
 
-4. Quando passeresti da una regola SQL a un modello multivariato?
+4. Su `ordini_minuto`, quale query restituisce per piattaforma mediana e MAD degli ordini delle 15:00 UTC nelle domeniche precedenti al 15 novembre?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Prima si ottiene una riga per piattaforma e minuto sommando le righe del rollup, filtrando su giorno della settimana, ora, minuto e date precedenti al guasto. Poi si calcola la mediana per piattaforma e infine la mediana degli scarti assoluti.
+
+Le domeniche sono quattro. La mediana è 43 per `ios` e 61 per `web`, con MAD pari a 0 e a 0,5: con una storia così corta il MAD può annullarsi, ed è il motivo del pavimento sulla dispersione.
+
+```sql
+WITH
+    storia AS
+    (
+        SELECT piattaforma, minuto, sum(ordini) AS ordini
+        FROM ordini_minuto
+        WHERE toDayOfWeek(minuto) = 7 AND toHour(minuto) = 15 AND toMinute(minuto) = 0
+          AND minuto < toDateTime('2026-11-15 00:00:00', 'UTC')
+        GROUP BY piattaforma, minuto
+    ),
+    centro AS (SELECT piattaforma, median(ordini) AS mediana FROM storia GROUP BY piattaforma)
+SELECT
+    s.piattaforma AS piattaforma,
+    count() AS domeniche,
+    any(c.mediana) AS mediana,
+    median(abs(s.ordini - c.mediana)) AS mad
+FROM storia AS s
+INNER JOIN centro AS c ON s.piattaforma = c.piattaforma
+GROUP BY piattaforma
+ORDER BY piattaforma;
+```
+
+</details>
+
+5. Quando passeresti da una regola SQL a un modello multivariato?
 
 <details>
 <summary>Mostra risposta</summary>

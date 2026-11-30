@@ -191,15 +191,19 @@
 
 ## real-time-analytics
 
-✅ `caso-studio.mdx` — 3285w
-⚠️ `cdc-pattern.mdx` — 3042w
-📋 `cheat-sheet.mdx` — 1429w
-✅ `clickhouse-fondamenti.mdx` — 4282w
-✅ `clickhouse-ottimizzazione.mdx` — 4178w
-✅ `clickhouse-rt.mdx` — 3027w
-✅ `dashboards.mdx` — 3014w
-✅ `mv-incrementali-dictionaries.mdx` — 3285w
-✅ `streaming.mdx` — 3023w
+✅ `streaming.mdx` — 3745w, didattica-v2
+✅ `clickhouse-fondamenti.mdx` — 4983w, didattica-v2
+✅ `caricare-dati-file-s3.mdx` — 4684w, didattica-v2
+✅ `clickhouse-ottimizzazione.mdx` — 4413w, didattica-v2
+✅ `funzioni-e-aggregazioni.mdx` — 4973w, didattica-v2
+✅ `dizionari.mdx` — 4344w, didattica-v2
+✅ `materialized-views.mdx` — 4955w, didattica-v2
+✅ `cdc-pattern.mdx` — 4525w, didattica-v2
+✅ `delete-e-update.mdx` — 5287w, didattica-v2
+✅ `dashboards.mdx` — 4110w, didattica-v2
+✅ `anomaly-detection.mdx` — 4080w, didattica-v2
+📋 `cheat-sheet.mdx` — 3896w, didattica-v2
+✅ `caso-studio.mdx` — 5303w, didattica-v2
 
 ---
 
@@ -347,7 +351,7 @@
 | data-warehousing | 5 | 1 | 0 | 1 | 7 |
 | s3-data-lake | 6 | 5 | 0 | 1 | 12 |
 | kafka-streaming | 7 | 1 | 0 | 1 | 9 |
-| real-time-analytics | 7 | 1 | 0 | 1 | 9 |
+| real-time-analytics | 12 | 0 | 0 | 1 | 13 |
 | infrastructure-ops | 5 | 1 | 0 | 1 | 7 |
 | advanced-sql | 4 | 1 | 5 | 1 | 11 (+ cheat) |
 | matematica-analisi-dati | 8 | 1 | 0 | 1 | 10 |
@@ -355,7 +359,7 @@
 | significativita-statistica | 0 | 9 | 0 | 1 | 10 |
 | direzioni-analitica | 0 | 0 | 13 | 1 | 14 |
 | filosofia-analisi-dati | 13 | 5 | 1 | 0 | 19 |
-| **TOTALE** | **113** | **43** | **41** | **15** | **212** |
+| **TOTALE** | **118** | **42** | **41** | **15** | **216** |
 
 > Nota: il totale include cheat-sheet e learning-path.mdx (file radice).
 > Esclusi cheat-sheet e indici/root: 185 file lesson/content totali.

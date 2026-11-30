@@ -1,0 +1,573 @@
+---
+title: "Caricare dati da file, S3 e altre tabelle"
+description: >-
+  Inserire in una tabella ClickHouse file CSV, TSV e Parquet locali, da S3 e da URL, correggendo date in formato locale, decimali con la virgola e stringhe sporche dentro INSERT INTO … SELECT, e copiare dati tra tabelle senza scambiare colonne.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 3
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Caricare dati da file, S3 e altre tabelle - immagine del modulo Real-time analytics su GinnyTech
+difficulty: intermedio
+duration: 50 min
+prerequisites:
+  - real-time-analytics/clickhouse-fondamenti
+learningObjectives:
+  - Caricare in una tabella MergeTree un file CSV, TSV o Parquet con file(), dal client con FROM INFILE e da un bucket con s3(), scegliendo formato e impostazioni di lettura
+  - Leggere con DESCRIBE lo schema che ClickHouse deduce da un file e decidere quando usarlo e quando dichiarare la tabella a mano
+  - Correggere durante l'inserimento date in formato locale, decimali con la virgola e stringhe con spazi o maiuscole, e verificare il caricamento confrontando conteggi e totali
+  - Copiare righe da una tabella all'altra con INSERT INTO … SELECT nominando le colonne, senza affidarsi alla posizione
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-29
+---
+
+A inizio aprile il gestionale del negozio esporta gli ordini del trimestre in un file CSV, e un job lo carica in ClickHouse. Il job finisce senza errori. Poi qualcuno confronta il fatturato di gennaio con la contabilità e trova ordini datati a ottobre e a dicembre, mesi che non sono ancora arrivati. Su mille ordini, 371 hanno giorno e mese scambiati, e nessun log l'ha mai detto.
+
+> **Idea chiave:** un file non entra in una tabella da solo, passa sempre attraverso un `SELECT`. Il formato e le impostazioni decidono come leggere il testo, le funzioni nel `SELECT` decidono come convertirlo, e il controllo dei conti dopo il caricamento ti dice se la conversione è giusta.
+
+> **Obiettivi d'esame coperti:**
+> - Insert a local file into a table
+> - Insert a file from cloud storage into a table
+> - Insert a Parquet, CSV, or TSV file into a table
+> - Provide minor transformations to columns as they are being inserted
+> - Insert data from one table into another
+
+## Mille ordini, 371 date sbagliate e nessun errore
+
+Il caso è ricostruito con numeri di esempio: mille ordini sintetici, generati dal codice della lezione, tra il primo gennaio e il primo aprile 2026. I numeri sono l'output di chDB 4.5.1, il motore ClickHouse 26.11 in-process per Python, e li ritrovi rieseguendo i blocchi `sql` nell'ordine in cui compaiono.
+
+Il file del gestionale ha l'aspetto tipico di un export italiano: due righe di intestazione descrittiva prima dei nomi delle colonne, il punto e virgola come separatore, la data scritta `10/01/2026 05:52`, cioè giorno, mese, anno, l'importo con la virgola decimale, qualche email in maiuscolo con spazi intorno. Niente di strano per chi lo apre in un foglio di calcolo. Per ClickHouse ognuna di queste scelte è un'ambiguità da risolvere.
+
+Le soluzioni sbrigative falliscono in due modi opposti. Se il job tollera gli errori di lettura per «far passare il file», ClickHouse scarta in silenzio le righe che non sa leggere: su mille ne entrano 8. Se la data viene convertita con il parser sbagliato, entrano tutte, ma 371 cambiano mese. Il primo errore almeno si vede contando le righe. Il secondo passa ogni controllo di conteggio, ed è per questo che il caricamento va verificato sui valori, non solo sul numero di righe.
+
+L'esame ClickHouse Certified Developer dedica a questo cinque obiettivi su ventuno: file locali, file da cloud storage, i formati Parquet, CSV e TSV, piccole trasformazioni durante l'inserimento, copie tra tabelle. Sono tutti la stessa istruzione vista da lati diversi.
+
+## Quattro strade per un file, una sola istruzione
+
+Che il file stia sul tuo portatile, sul server o in un bucket, il caricamento ha la stessa forma: `INSERT INTO tabella SELECT … FROM sorgente`. Cambia la funzione di tabella che legge la sorgente, e cambia chi legge il file.
+
+```mermaid
+flowchart LR
+    C["File sul tuo computer"] -->|"clickhouse-client: stdin o FROM INFILE"| S["Server ClickHouse"]
+    F["File nella cartella user_files del server"] -->|"file()"| S
+    B["Oggetto in un bucket S3"] -->|"s3()"| S
+    U["File su un server HTTP"] -->|"url()"| S
+    S --> T["INSERT INTO tabella SELECT ..."]
+```
+
+| Sorgente | Chi legge il file | Sintassi |
+|---|---|---|
+| File locale, lato client | `clickhouse-client` sul tuo computer, che lo invia al server | `INSERT INTO t FROM INFILE 'f.csv' FORMAT CSVWithNames` |
+| File locale, lato server | il server, solo nella cartella `user_files_path` | `INSERT INTO t SELECT * FROM file('f.csv', 'CSVWithNames')` |
+| Bucket S3 o compatibile | il server, via rete | `INSERT INTO t SELECT * FROM s3('https://…', 'Parquet')` |
+| URL HTTP | il server, via rete | `INSERT INTO t SELECT * FROM url('https://…', 'CSV')` |
+
+La distinzione tra le prime due righe è quella che confonde di più. `file()` è una funzione di tabella che gira sul server e legge un percorso relativo a `user_files_path`, la cartella configurata nel server, per esempio `/var/lib/clickhouse/user_files/` ([funzione file](https://clickhouse.com/docs/reference/functions/table-functions/file)). `FROM INFILE` invece è una clausola che interpreta il client: il file sta sul computer da cui lanci `clickhouse-client`, che lo legge e lo spedisce ([INSERT INTO](https://clickhouse.com/docs/reference/statements/insert-into)). Se il server è remoto, come ClickHouse Cloud, `file('ordini.csv')` cerca il file sul server, non sul tuo disco. In chDB e in `clickhouse-local` motore e client coincidono, quindi `file()` legge la cartella corrente.
+
+## Tre formati dallo stesso dato: CSV, TSV, Parquet
+
+Per lavorare servono file, e il modo più rapido per averli è farli scrivere a ClickHouse. La tabella `negozio.ordini_gestionale` fa la parte del gestionale: contiene i mille ordini giusti, ed è il riferimento con cui confronteremo ogni caricamento. `INSERT INTO FUNCTION file(...)` scrive il risultato di una query in un file, nel formato indicato.
+
+```sql
+CREATE DATABASE IF NOT EXISTS negozio;
+
+-- Il gestionale: mille ordini giusti, il riferimento per ogni controllo.
+CREATE TABLE negozio.ordini_gestionale
+(
+    id_ordine UInt64,
+    ts DateTime,
+    id_cliente UInt32,
+    canale LowCardinality(String),
+    importo Decimal(10, 2),
+    email String
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+
+-- Un ordine ogni 7.777 secondi dal primo gennaio: l'ultimo cade il primo aprile.
+INSERT INTO negozio.ordini_gestionale
+SELECT
+    number + 1,
+    toDateTime('2026-01-01 08:00:00') + number * 7777,
+    cityHash64(number) % 200 + 1,
+    ['negozio', 'web', 'app'][1 + cityHash64(number, 1) % 3],
+    toDecimal64(cityHash64(number, 2) % 20000, 2) / 100,
+    concat('cliente', toString(cityHash64(number) % 200 + 1), '@esempio.it')
+FROM numbers(1000);
+
+-- Tre file dallo stesso dato. engine_file_truncate_on_insert = 1 sovrascrive il file se esiste già.
+INSERT INTO FUNCTION file('ordini.csv', 'CSVWithNames')
+SELECT * FROM negozio.ordini_gestionale ORDER BY id_ordine
+SETTINGS engine_file_truncate_on_insert = 1;
+
+INSERT INTO FUNCTION file('ordini.tsv', 'TSV')
+SELECT * FROM negozio.ordini_gestionale ORDER BY id_ordine
+SETTINGS engine_file_truncate_on_insert = 1;
+
+INSERT INTO FUNCTION file('ordini.parquet', 'Parquet')
+SELECT * FROM negozio.ordini_gestionale ORDER BY id_ordine
+SETTINGS engine_file_truncate_on_insert = 1;
+
+-- Dimensione di ogni file: la colonna virtuale _size.
+SELECT _file, _size FROM file('ordini.csv', 'CSVWithNames') LIMIT 1;
+SELECT _file, _size FROM file('ordini.tsv', 'TSV') LIMIT 1;
+SELECT _file, _size FROM file('ordini.parquet', 'Parquet') LIMIT 1;
+
+-- Lo schema che ClickHouse deduce da ciascun file.
+DESCRIBE file('ordini.csv', 'CSVWithNames');
+DESCRIBE file('ordini.tsv', 'TSV');
+DESCRIBE file('ordini.parquet', 'Parquet');
+```
+
+Senza `engine_file_truncate_on_insert = 1` un secondo `INSERT INTO FUNCTION file` sullo stesso file aggiunge le righe in coda, il default `0`, oppure fallisce con `CANNOT_APPEND_TO_FILE` per i formati che non si possono accodare, come Parquet. Con l'impostazione il blocco si può rieseguire.
+
+| Formato | Dimensione | Nomi delle colonne | Tipi dedotti da `DESCRIBE` |
+|---|---:|---|---|
+| `CSVWithNames` | 66.402 byte | dalla prima riga | `Nullable(Int64)`, `Nullable(DateTime)`, `Nullable(Float64)`, `Nullable(String)` |
+| `TSV` | 60.345 byte | assenti: `c1` … `c6` | gli stessi del CSV, tutti `Nullable` |
+| `Parquet` | 24.254 byte | dai metadati del file | `UInt64`, `DateTime64(3, 'UTC')`, `UInt32`, `String`, `Decimal(10, 2)` |
+
+Le tre righe dicono tre cose diverse. Il TSV pesa meno del CSV perché non ha la riga dei nomi e non mette tra virgolette stringhe e date. Senza nomi, però, `DESCRIBE` chiama le colonne `c1`, `c2` e così via, e conta solo la posizione. Il formato `TabSeparatedWithNames`, o `TSVWithNames`, si comporta come `CSVWithNames`.
+
+Il CSV e il TSV sono testo, quindi ClickHouse indovina i tipi da un campione di righe: l'importo diventa `Float64`, gli identificativi `Int64`, tutto `Nullable`. È il comportamento documentato di `schema_inference_make_columns_nullable`, che vale `3` di default: la nullabilità segue i metadati del file quando il formato li ha, come Parquet, e altrimenti ogni colonna è `Nullable` ([impostazioni di inferenza](https://clickhouse.com/docs/reference/settings/formats/schema-inference)). Parquet porta i tipi con sé, ed è anche il file più piccolo, 24.254 byte contro 66.402, cioè il 37% del CSV, perché è colonnare e compresso. L'istante però torna come `DateTime64(3, 'UTC')`, non come il `DateTime` della tabella d'origine: Parquet salva i timestamp come istanti in UTC, e così li rilegge ClickHouse.
+
+## Una tabella che combacia con il file
+
+Nella [lezione precedente](/course/real-time-analytics/clickhouse-fondamenti/) l'obiettivo sulla creazione delle tabelle aveva una seconda metà rimasta in sospeso: la tabella che «matches a given file format». Con un file in mano la scorciatoia è `CREATE TABLE … AS SELECT`: la tabella prende lo schema dedotto e si riempie nello stesso passo ([Parquet nella documentazione](https://clickhouse.com/docs/guides/clickhouse/data-formats/parquet)).
+
+```sql
+-- Schema dedotto dal CSV: tutte le colonne Nullable, quindi niente chiave.
+CREATE TABLE negozio.ordini_da_csv
+ENGINE = MergeTree
+ORDER BY tuple()
+AS SELECT * FROM file('ordini.csv', 'CSVWithNames');
+
+SHOW CREATE TABLE negozio.ordini_da_csv;
+
+-- La stessa tabella con una chiave di ordinamento: le colonne Nullable la bloccano.
+-- errore atteso: ILLEGAL_COLUMN
+CREATE TABLE negozio.ordini_da_csv_chiave
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts)
+AS SELECT * FROM file('ordini.csv', 'CSVWithNames');
+
+-- Dal Parquet lo schema dedotto è già stretto e la chiave funziona.
+CREATE TABLE negozio.ordini_da_parquet
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts)
+AS SELECT * FROM file('ordini.parquet', 'Parquet');
+
+-- La strada da esame: tabella dichiarata a mano, poi INSERT … SELECT dal file.
+CREATE TABLE negozio.ordini
+(
+    id_ordine UInt64,
+    ts DateTime,
+    id_cliente UInt32,
+    canale LowCardinality(String),
+    importo Decimal(10, 2),
+    email String
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+
+-- Il TSV non ha nomi: le colonne entrano per posizione, con i tipi della tabella.
+INSERT INTO negozio.ordini SELECT * FROM file('ordini.tsv', 'TSV');
+
+SELECT count(), sum(importo), min(ts), max(ts) FROM negozio.ordini;
+```
+
+Dal CSV esce una tabella con `id_ordine Nullable(Int64)`, `importo Nullable(Float64)` e così via, utilizzabile solo con `ORDER BY tuple()`, cioè senza chiave. Appena chiedi `ORDER BY (id_cliente, ts)` ClickHouse rifiuta le colonne `Nullable` nella chiave con `ILLEGAL_COLUMN`, lo stesso errore incontrato nella lezione precedente. Dal Parquet invece la tabella nasce con tipi stretti e la chiave passa. Lo schema dedotto è una bozza: buona da Parquet, da correggere da CSV e TSV.
+
+L'ultimo inserimento mostra un meccanismo che lavora per te. Quando la destinazione di un `INSERT` è una tabella, `file()` non deduce i tipi dal file ma usa quelli della tabella, per l'impostazione `use_structure_from_insertion_table_in_table_functions`, che vale `2`, automatico, come mostra `system.settings`. Il TSV entra per posizione nelle sei colonne di `negozio.ordini`: 1.000 righe, importo totale 99.882,73 euro, dal primo gennaio alle 08:00 al primo aprile alle 07:07, gli stessi valori del gestionale. Il prezzo della posizione è che una colonna spostata nel file finisce nella colonna sbagliata della tabella, ed è il tema della sezione sulle copie tra tabelle.
+
+## Tre errori con l'export del gestionale
+
+Ora il file vero, quello del caso d'apertura. Il blocco lo costruisce riga per riga con il formato `LineAsString`, che scrive ogni valore come una riga di testo, e poi lo rilegge allo stesso modo per mostrarne l'inizio. Crea anche `negozio.ordini_import`, una tabella vuota con la struttura di `negozio.ordini`, su cui provare i caricamenti.
+
+```sql
+-- L'export così come arriva: due righe descrittive, punto e virgola, date gg/mm/aaaa, virgola decimale.
+INSERT INTO FUNCTION file('ordini_gestionale.csv', 'LineAsString')
+SELECT riga FROM
+(
+    SELECT 0 AS n, 'Esportazione gestionale vendite' AS riga
+    UNION ALL SELECT 1, 'Generato il 01/04/2026 alle 07:00'
+    UNION ALL SELECT 2, 'id_ordine;data_ordine;id_cliente;canale;importo;email'
+    UNION ALL
+    SELECT
+        2 + id_ordine,
+        concat(
+            toString(id_ordine), ';',
+            formatDateTime(ts, '%d/%m/%Y %H:%i'), ';',
+            toString(id_cliente), ';',
+            upper(canale), ';',
+            replaceOne(toString(importo), '.', ','), ';',
+            if(id_ordine % 4 = 0, concat('  ', upper(email), ' '), email))
+    FROM negozio.ordini_gestionale
+)
+ORDER BY n
+SETTINGS engine_file_truncate_on_insert = 1;
+
+SELECT * FROM file('ordini_gestionale.csv', 'LineAsString') LIMIT 6;
+
+-- Stessa struttura di negozio.ordini, nessuna riga.
+CREATE TABLE negozio.ordini_import AS negozio.ordini;
+```
+
+Le prime righe del file, copiate dall'output:
+
+```text
+Esportazione gestionale vendite
+Generato il 01/04/2026 alle 07:00
+id_ordine;data_ordine;id_cliente;canale;importo;email
+1;01/01/2026 08:00;11;APP;193,94;cliente11@esempio.it
+2;01/01/2026 10:09;73;APP;48,48;cliente73@esempio.it
+3;01/01/2026 12:19;150;NEGOZIO;125,22;cliente150@esempio.it
+```
+
+### Il separatore e le righe in testa
+
+Sintomo: `INSERT INTO negozio.ordini_import SELECT * FROM file('ordini_gestionale.csv', 'CSVWithNames')` fallisce con `Expected end of line` alla terza riga. Succede perché `CSVWithNames` si aspetta i nomi delle colonne alla prima riga e la virgola come separatore, mentre il file ha due righe descrittive e il punto e virgola, scelto proprio perché la virgola serve ai decimali.
+
+Si corregge con due impostazioni di formato: `format_csv_delimiter`, default `,`, e `input_format_csv_skip_first_lines`, default `0`, che salta N righe prima di leggere i nomi ([impostazioni dei formati di input](https://clickhouse.com/docs/reference/settings/formats/input-format), [CSV e TSV](https://clickhouse.com/docs/guides/clickhouse/data-formats/csv-tsv)). Per i TSV esiste la gemella `input_format_tsv_skip_first_lines`. Con le due impostazioni l'errore cambia: `Cannot parse input: expected ';' before: ',94;…'`. ClickHouse ora divide bene le colonne, ma non sa leggere `193,94` come `Decimal`.
+
+### Tollerare gli errori per far passare il file
+
+Sintomo: il job non fallisce più, ma nella tabella ci sono 8 ordini invece di 1.000. Succede perché, per sbloccare il caricamento, qualcuno aggiunge `input_format_allow_errors_ratio = 1`, cioè «accetta fino al 100% di righe illeggibili». ClickHouse scarta ogni riga con la virgola nell'importo e tiene le sole 8 con un importo intero, come `175`.
+
+```sql
+-- Separatore e righe in testa corretti, errori tollerati: le righe con la virgola decimale spariscono.
+INSERT INTO negozio.ordini_import
+SELECT * FROM file('ordini_gestionale.csv', 'CSVWithNames')
+SETTINGS format_csv_delimiter = ';', input_format_csv_skip_first_lines = 2, input_format_allow_errors_ratio = 1;
+
+-- 8 righe su 1.000, tutte con un importo senza decimali.
+SELECT count() FROM negozio.ordini_import;
+SELECT id_ordine, importo FROM negozio.ordini_import ORDER BY id_ordine;
+
+TRUNCATE TABLE negozio.ordini_import;
+```
+
+Le impostazioni `input_format_allow_errors_num` e `input_format_allow_errors_ratio`, entrambe `0` di default, servono a tollerare poche righe davvero rotte in un file grande, con una soglia stretta e un conteggio dopo il caricamento. Usate per far tacere un errore sistematico trasformano un fallimento visibile in una perdita di dati invisibile.
+
+### La data letta all'americana
+
+Sintomo: entrano tutte le 1.000 righe, ma l'ultimo ordine risulta del 3 dicembre 2026. Succede perché la data è stata convertita con `parseDateTimeBestEffortUS`, che legge `10/01/2026` come mese/giorno, cioè 1° ottobre. Il parser non fallisce: quando il primo numero supera 12 capisce che è un giorno e lo legge giusto, quindi il 13 gennaio resta il 13 gennaio. Sbaglia solo dove l'ambiguità esiste, nei primi dodici giorni di ogni mese.
+
+```sql
+-- Importo corretto, data letta come mese/giorno: nessun errore, 1.000 righe.
+INSERT INTO negozio.ordini_import
+SELECT id_ordine, parseDateTimeBestEffortUS(data_ordine), id_cliente, canale, toDecimal64(replaceOne(importo, ',', '.'), 2), email
+FROM file('ordini_gestionale.csv', 'CSVWithNames',
+    'id_ordine UInt64, data_ordine String, id_cliente UInt32, canale String, importo String, email String')
+SETTINGS format_csv_delimiter = ';', input_format_csv_skip_first_lines = 2;
+
+-- Il conteggio torna, l'intervallo di date no.
+SELECT count(), sum(importo), min(ts), max(ts) FROM negozio.ordini_import;
+
+TRUNCATE TABLE negozio.ordini_import;
+
+-- Con il parser basic, il default prima della 26.5, la data non fallisce: diventa lo zero di DateTime.
+SELECT id_ordine, ts
+FROM file('ordini_gestionale.csv', 'CSVWithNames',
+    'id_ordine UInt64, ts DateTime, id_cliente UInt32, canale String, importo String, email String')
+WHERE id_ordine IN (100, 400)
+SETTINGS format_csv_delimiter = ';', input_format_csv_skip_first_lines = 2, date_time_input_format = 'basic';
+```
+
+La funzione giusta per una data italiana è `parseDateTimeBestEffort`, che con le barre legge giorno/mese/anno ([funzioni di conversione](https://clickhouse.com/docs/reference/functions/regular-functions/type-conversion-functions)). Per le date scritte direttamente in una colonna `DateTime` decide invece l'impostazione `date_time_input_format`: dalla versione 26.5 il default è `best_effort`, prima era `basic`, che accetta solo `YYYY-MM-DD hh:mm:ss` ([impostazioni di data e ora](https://clickhouse.com/docs/reference/settings/formats/date-time)). Con `basic` la lettura via `file()` di `10/01/2026 05:52` non dà errore: l'ultima query del blocco restituisce `1970-01-01 01:00:00` per gli ordini 100 e 400, cioè lo zero di `DateTime` nel fuso della sessione di chDB. È un terzo modo silenzioso di sbagliare, e il motivo per cui una data in formato locale va sempre convertita con una funzione esplicita, non affidata al default del server.
+
+## Trasformare le colonne mentre entrano
+
+La correzione mette tutte le conversioni nel `SELECT`. Il file si legge con una struttura esplicita, il terzo argomento di `file()`, in cui le colonne da sistemare sono `String`: la lettura non può fallire, e ogni conversione diventa una funzione che puoi provare da sola.
+
+```sql
+-- Il caricamento corretto: ogni colonna problematica letta come testo e convertita nel SELECT.
+INSERT INTO negozio.ordini_import
+SELECT
+    id_ordine,
+    parseDateTimeBestEffort(data_ordine),
+    id_cliente,
+    lower(canale),
+    toDecimal64(replaceOne(importo, ',', '.'), 2),
+    lower(trim(email))
+FROM file('ordini_gestionale.csv', 'CSVWithNames',
+    'id_ordine UInt64, data_ordine String, id_cliente UInt32, canale String, importo String, email String')
+SETTINGS format_csv_delimiter = ';', input_format_csv_skip_first_lines = 2;
+
+-- Primo controllo: righe, totale, intervallo di date.
+SELECT count(), sum(importo), min(ts), max(ts) FROM negozio.ordini_import;
+
+-- Secondo controllo, riga per riga contro il gestionale: quante differenze per colonna.
+SELECT
+    countIf(i.ts != toStartOfMinute(g.ts)) AS date_diverse,
+    countIf(i.importo != g.importo) AS importi_diversi,
+    countIf(i.canale != g.canale) AS canali_diversi,
+    countIf(i.email != g.email) AS email_diverse
+FROM negozio.ordini_import AS i
+INNER JOIN negozio.ordini_gestionale AS g USING (id_ordine);
+
+-- Il conto previsto delle date ambigue: giorno da 1 a 12, e giorno uguale al mese.
+SELECT
+    countIf(toDayOfMonth(ts) <= 12) AS giorni_ambigui,
+    countIf(toDayOfMonth(ts) <= 12 AND toDayOfMonth(ts) = toMonth(ts)) AS giorno_uguale_al_mese
+FROM negozio.ordini_gestionale;
+
+-- Il conto misurato: righe in cui i due parser danno date diverse.
+SELECT
+    countIf(parseDateTimeBestEffortUSOrNull(data_ordine) != parseDateTimeBestEffort(data_ordine)) AS diverse,
+    countIf(parseDateTimeBestEffortUSOrNull(data_ordine) = parseDateTimeBestEffort(data_ordine)) AS uguali,
+    countIf(parseDateTimeBestEffortUSOrNull(data_ordine) IS NULL) AS nulle
+FROM file('ordini_gestionale.csv', 'CSVWithNames',
+    'id_ordine UInt64, data_ordine String, id_cliente UInt32, canale String, importo String, email String')
+SETTINGS format_csv_delimiter = ';', input_format_csv_skip_first_lines = 2;
+```
+
+Il primo controllo restituisce 1.000 righe, 99.882,73 euro, dal 1° gennaio alle 08:00 al 1° aprile alle 07:07: gli stessi valori del gestionale. Il secondo conta zero differenze su tutte e quattro le colonne. Il confronto delle date usa `toStartOfMinute(g.ts)` perché l'export scrive `%H:%i`, ore e minuti: i secondi si perdono nel file, non nel caricamento, ed è il genere di cosa che un controllo riga per riga ti costringe a notare.
+
+Il conto delle date sbagliate si può prevedere prima di eseguire. Un giorno è ambiguo se è compreso tra 1 e 12: nei mille ordini sono 402 righe, il 40,2%. Tra queste, quelle con il giorno uguale al mese, come il 2 febbraio o il 3 marzo, si leggono uguali in entrambi i versi: sono 31. Le righe convertite male sono quindi 402 − 31 = 371, il 37,1% del file, e il confronto tra i due parser misura proprio 371 righe diverse, 629 uguali e zero nulle. In entrambi i casi il conteggio delle righe è 1.000: solo un controllo sui valori, `max(ts)` o il totale per mese, rivela l'errore.
+
+Le quattro trasformazioni sono le più frequenti in un task d'esame. `parseDateTimeBestEffort` legge le date in quasi ogni formato ragionevole, e ha le varianti `OrNull` e `OrZero` per non fallire. `toDecimal64(stringa, 2)` converte un testo con il punto, quindi la virgola si sostituisce prima con `replaceOne`. `lower` e `trim` normalizzano maiuscole e spazi; qui `trim` è una cintura di sicurezza, perché `input_format_csv_trim_whitespaces`, attivo di default, toglie già gli spazi ai bordi dei campi CSV. Se la tabella ha colonne che il file non contiene, le elenchi nell'`INSERT`, `INSERT INTO t (a, b, c) SELECT …`, e le altre prendono il loro `DEFAULT`.
+
+## Da una tabella all'altra
+
+`INSERT INTO destinazione SELECT … FROM origine` è la stessa istruzione con una tabella al posto del file. Serve per tre lavori: copiare un sottoinsieme, per esempio gli ordini di un canale, riempire una tabella riassuntiva, ricostruire una tabella con un'altra chiave, come nella lezione precedente. La regola da ricordare è una frase della documentazione: le colonne si associano per posizione nel `SELECT`, non per nome, e se serve ClickHouse converte il tipo ([INSERT INTO](https://clickhouse.com/docs/reference/statements/insert-into)).
+
+```sql
+-- Una tabella per il canale web, con le colonne in un altro ordine.
+CREATE TABLE negozio.ordini_web
+(
+    ts DateTime,
+    id_ordine UInt64,
+    importo Decimal(10, 2),
+    id_cliente UInt32
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+
+-- Sbagliato: la posizione decide, e ogni conversione di tipo riesce in silenzio.
+INSERT INTO negozio.ordini_web
+SELECT id_ordine, ts, id_cliente, importo FROM negozio.ordini_import WHERE canale = 'web';
+
+SELECT count(), min(ts), max(ts), sum(importo) FROM negozio.ordini_web;
+
+TRUNCATE TABLE negozio.ordini_web;
+
+-- Giusto: le colonne della destinazione nominate nell'ordine del SELECT.
+INSERT INTO negozio.ordini_web (id_ordine, ts, id_cliente, importo)
+SELECT id_ordine, ts, id_cliente, importo FROM negozio.ordini_import WHERE canale = 'web';
+
+SELECT count(), min(ts), max(ts), sum(importo) FROM negozio.ordini_web;
+
+-- Una tabella riassuntiva riempita da una query di aggregazione.
+CREATE TABLE negozio.incassi_giornalieri
+(
+    giorno Date,
+    canale LowCardinality(String),
+    ordini UInt32,
+    incasso Decimal(18, 2)
+)
+ENGINE = MergeTree
+ORDER BY (giorno, canale);
+
+INSERT INTO negozio.incassi_giornalieri (giorno, canale, ordini, incasso)
+SELECT toDate(ts), canale, count(), sum(importo)
+FROM negozio.ordini_import
+GROUP BY toDate(ts), canale;
+
+-- Il controllo: le righe riassunte devono ridare il totale di partenza.
+SELECT count(), sum(ordini), sum(incasso) FROM negozio.incassi_giornalieri;
+```
+
+Il primo inserimento non dà errori, e il risultato è assurdo: le date partono dal 1970, perché `id_ordine` finisce in `ts` e un intero viene letto come secondi dal 1° gennaio 1970, mentre la somma degli importi è in realtà la somma degli `id_cliente`. Il secondo nomina le colonne e mette ogni valore al suo posto. È lo stesso rischio del TSV senza intestazione: quando le colonne combaciano per posizione, ClickHouse non ha modo di accorgersi che sono scambiate. In un task d'esame scrivere la lista delle colonne costa una riga e toglie il dubbio.
+
+La tabella riassuntiva ha una riga per giorno e canale, e la somma di `incasso` ridà i 99.882,73 euro di partenza: è il controllo minimo dopo ogni copia aggregata. Una copia di questo tipo si fa una volta. Se vuoi che la tabella riassuntiva si aggiorni da sola a ogni nuovo ordine, lo strumento è la [materialized view](/course/real-time-analytics/materialized-views/). Quando la copia riguarda miliardi di righe, ogni blocco inserito diventa una parte: il conto delle parti e la dimensione dei lotti sono il tema della [lezione sui pattern di ingestion](/course/real-time-analytics/clickhouse-ottimizzazione/).
+
+## Dal bucket e dal web: s3() e url()
+
+Il file in cloud storage segue la stessa forma, con `s3()` al posto di `file()`. La firma è `s3(url, [NOSIGN | access_key_id, secret_access_key], [formato], [struttura], [compressione])`: per un bucket pubblico la parola chiave `NOSIGN` dice di non firmare le richieste, per un bucket privato al suo posto vanno le credenziali ([funzione s3](https://clickhouse.com/docs/reference/functions/table-functions/s3)). La compressione si deduce dall'estensione, e il percorso accetta caratteri jolly: `trips_{0..2}.gz` legge tre file, e i caratteri jolly permettono di leggerli in parallelo.
+
+Il bucket `datasets-documentation` è quello che la documentazione di ClickHouse usa per i suoi esempi, ed è pubblico. Il file `nyc-taxi/trips_0.gz` contiene corse dei taxi di New York in formato `TabSeparatedWithNames` compresso.
+
+```sql
+-- Lo schema dedotto da un campione del file remoto: 45 colonne, tutte Nullable.
+DESCRIBE s3('https://datasets-documentation.s3.eu-west-3.amazonaws.com/nyc-taxi/trips_0.gz', NOSIGN, 'TabSeparatedWithNames');
+
+-- Solo le colonne che servono, con tipi stretti.
+CREATE TABLE negozio.viaggi_taxi
+(
+    pickup_datetime DateTime,
+    trip_distance Float32,
+    total_amount Decimal(10, 2),
+    payment_type LowCardinality(String)
+)
+ENGINE = MergeTree
+ORDER BY (payment_type, pickup_datetime);
+
+-- Dal bucket alla tabella, con un filtro e due trasformazioni.
+INSERT INTO negozio.viaggi_taxi
+SELECT
+    pickup_datetime,
+    trip_distance,
+    toDecimal64(total_amount, 2),
+    lower(payment_type)
+FROM s3('https://datasets-documentation.s3.eu-west-3.amazonaws.com/nyc-taxi/trips_0.gz', NOSIGN, 'TabSeparatedWithNames')
+WHERE trip_distance > 0;
+
+SELECT count(), min(pickup_datetime), max(pickup_datetime) FROM negozio.viaggi_taxi;
+SELECT payment_type, count() AS viaggi FROM negozio.viaggi_taxi GROUP BY payment_type ORDER BY viaggi DESC;
+
+-- url(): lo stesso oggetto letto come una qualsiasi risorsa HTTP.
+SELECT pickup_datetime, trip_distance, total_amount
+FROM url('https://datasets-documentation.s3.eu-west-3.amazonaws.com/nyc-taxi/trips_0.gz', 'TabSeparatedWithNames')
+LIMIT 3;
+```
+
+Il filtro `trip_distance > 0` tiene 994.164 corse, tra il 1° luglio e il 30 settembre 2015, e il pagamento più frequente è `csh`, contanti, davanti a `cre`, carta. Il passaggio `lower(payment_type)` è una trasformazione minima come quelle del file del gestionale, e `toDecimal64(total_amount, 2)` porta un `Float64` dedotto in un tipo adatto ai soldi.
+
+`url()` legge lo stesso oggetto con una semplice richiesta HTTP ([funzione url](https://clickhouse.com/docs/reference/functions/table-functions/url)). Va bene per un file pubblico singolo. `s3()` in più conosce i bucket: caratteri jolly sui nomi degli oggetti e credenziali. In ClickHouse Cloud, dove `file()` non vede il tuo disco, un file grande passa di solito da un bucket.
+
+## Dal client: stdin e FROM INFILE
+
+Resta il caso del file sul tuo computer con un server remoto. Lì il file lo legge `clickhouse-client` e lo invia al server, in due modi equivalenti ([clickhouse-client](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/native-tools/clickhouse-client), [CSV e TSV](https://clickhouse.com/docs/guides/clickhouse/data-formats/csv-tsv)).
+
+```bash
+# Il client legge ordini.csv dallo stdin e lo invia al server nel formato dichiarato.
+clickhouse-client --query "INSERT INTO negozio.ordini FORMAT CSVWithNames" < ordini.csv
+
+# La stessa cosa con FROM INFILE: il percorso è sul computer del client.
+clickhouse-client --query "INSERT INTO negozio.ordini FROM INFILE 'ordini.csv' FORMAT CSVWithNames"
+
+# Le impostazioni di formato passano come opzioni; input() permette le trasformazioni.
+clickhouse-client --format_csv_delimiter=';' --input_format_csv_skip_first_lines=2 \
+  --query "INSERT INTO negozio.ordini_import
+           SELECT id_ordine, parseDateTimeBestEffort(data_ordine), id_cliente, lower(canale),
+                  toDecimal64(replaceOne(importo, ',', '.'), 2), lower(trim(email))
+           FROM input('id_ordine UInt64, data_ordine String, id_cliente UInt32, canale String, importo String, email String')
+           FORMAT CSVWithNames" < ordini_gestionale.csv
+```
+
+`FROM INFILE` è una clausola del client: la documentazione la dà disponibile in `clickhouse-client` e in `clickhouse-local`, non come istruzione del server. Non accetta un `SELECT` di trasformazione; per convertire le colonne di un file inviato dal client c'è la funzione `input(struttura)`, che dichiara la forma dei dati in arrivo e li converte mentre entrano, senza tabella temporanea ([funzione input](https://clickhouse.com/docs/reference/functions/table-functions/input)). L'equivalente SQL eseguibile di tutti e tre i comandi è il `file()` delle sezioni precedenti: stesso formato, stesse impostazioni, stesso `SELECT`.
+
+## Verifica: caricamenti come in un task d'esame
+
+1. Task in stile esame: carica il file `ordini.parquet` in una nuova tabella `negozio.ordini_pq` ordinata per `(id_cliente, ts)`, con `ts` di tipo `DateTime` e `canale` di tipo `LowCardinality(String)`. Quali istruzioni scrivi, e come controlli il risultato?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Lo schema dedotto da Parquet ha `ts DateTime64(3, 'UTC')` e `canale String`, quindi la tabella si dichiara a mano con i tipi richiesti e si riempie con `INSERT … SELECT`: la conversione da `DateTime64` a `DateTime` la fa ClickHouse, perché il tipo di destinazione è quello della tabella. Il controllo confronta righe e totale con quelli del gestionale, 1.000 e 99.882,73.
+
+```sql
+CREATE TABLE negozio.ordini_pq
+(
+    id_ordine UInt64,
+    ts DateTime,
+    id_cliente UInt32,
+    canale LowCardinality(String),
+    importo Decimal(10, 2),
+    email String
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+
+INSERT INTO negozio.ordini_pq SELECT * FROM file('ordini.parquet', 'Parquet');
+
+SELECT count(), sum(importo), min(ts), max(ts) FROM negozio.ordini_pq;
+```
+
+</details>
+
+2. Task in stile esame: dal file pubblico `nyc-taxi/trips_0.gz` del bucket `datasets-documentation` carica in `negozio.viaggi_carta` i soli viaggi pagati con carta (`payment_type = 'CRE'`), con la data di partenza come `Date`, la distanza convertita da miglia in chilometri e arrotondata a due decimali, e l'importo totale. Quale `INSERT` scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Il filtro e le conversioni stanno nel `SELECT` che legge da `s3()`, con `NOSIGN` perché il bucket è pubblico: `toDate` tronca l'istante al giorno, la moltiplicazione per 1,609344 porta le miglia in chilometri, `round` fissa i decimali. La trasformazione avviene mentre la riga entra, non in un secondo passaggio. Il conteggio atteso è 378.143 viaggi, quelli con `CRE` nel file.
+
+```sql
+CREATE TABLE negozio.viaggi_carta
+(
+    giorno Date,
+    distanza_km Float32,
+    total_amount Decimal(10, 2)
+)
+ENGINE = MergeTree
+ORDER BY giorno;
+
+INSERT INTO negozio.viaggi_carta
+SELECT
+    toDate(pickup_datetime),
+    round(trip_distance * 1.609344, 2),
+    toDecimal64(total_amount, 2)
+FROM s3('https://datasets-documentation.s3.eu-west-3.amazonaws.com/nyc-taxi/trips_0.gz', NOSIGN, 'TabSeparatedWithNames')
+WHERE payment_type = 'CRE';
+
+SELECT count(), min(giorno), max(giorno) FROM negozio.viaggi_carta;
+```
+
+</details>
+
+3. Task in stile esame: il file `ordini.tsv` non ha intestazione. Carica in `negozio.ordini_app` i soli ordini del canale `app`, con l'importo in centesimi come `UInt32` e l'email in maiuscolo. Quali istruzioni scrivi?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Senza intestazione le colonne del TSV si chiamano `c1` … `c6` e vanno riconosciute per posizione: il canale è `c4`, l'importo `c5`, l'email `c6`. Le conversioni stanno nel `SELECT`, e la lista delle colonne nell'`INSERT` rende esplicito dove va ogni valore. Il conteggio finale si confronta con `countIf(canale = 'app')` sul gestionale.
+
+```sql
+CREATE TABLE negozio.ordini_app
+(
+    id_ordine UInt64,
+    ts DateTime,
+    importo_centesimi UInt32,
+    email String
+)
+ENGINE = MergeTree
+ORDER BY ts;
+
+INSERT INTO negozio.ordini_app (id_ordine, ts, importo_centesimi, email)
+SELECT c1, c2, toUInt32(round(c5 * 100)), upper(c6)
+FROM file('ordini.tsv', 'TSV')
+WHERE c4 = 'app';
+
+SELECT count(), sum(importo_centesimi) FROM negozio.ordini_app;
+SELECT countIf(canale = 'app') FROM negozio.ordini_gestionale;
+```
+
+</details>
+
+4. Il server è in ClickHouse Cloud e il file `ordini.csv` sta sul tuo portatile. Perché `INSERT INTO negozio.ordini SELECT * FROM file('ordini.csv', 'CSVWithNames')` non trova il file, e che cosa scrivi al suo posto?
+
+<details>
+<summary>Mostra risposta</summary>
+
+`file()` gira sul server e legge solo nella sua cartella `user_files_path`, quindi cerca `ordini.csv` sulla macchina di ClickHouse Cloud, non sul portatile. Il file va inviato dal client, con lo stdin o con `FROM INFILE`, oppure caricato prima in un bucket e letto con `s3()`.
+
+```bash
+clickhouse-client --host <host> --secure --query "INSERT INTO negozio.ordini FROM INFILE 'ordini.csv' FORMAT CSVWithNames"
+```
+
+</details>
+
+5. Task in stile esame: copia in `negozio.ordini_web`, dopo averla svuotata, gli ordini web di marzo 2026 presenti in `negozio.ordini_import`. La tabella di destinazione ha le colonne nell'ordine `ts, id_ordine, importo, id_cliente`. Quale `INSERT` scrivi, e quale controllo fai dopo?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Le colonne si associano per posizione, quindi la lista delle colonne di destinazione va scritta nello stesso ordine del `SELECT`. Il controllo confronta il conteggio e il totale copiati con la stessa query eseguita sull'origine: se coincidono, nessuna riga è andata persa e nessuna colonna è scambiata.
+
+```sql
+TRUNCATE TABLE negozio.ordini_web;
+
+INSERT INTO negozio.ordini_web (id_ordine, ts, id_cliente, importo)
+SELECT id_ordine, ts, id_cliente, importo
+FROM negozio.ordini_import
+WHERE canale = 'web' AND toYYYYMM(ts) = 202603;
+
+SELECT count(), sum(importo) FROM negozio.ordini_web;
+SELECT count(), sum(importo) FROM negozio.ordini_import WHERE canale = 'web' AND toYYYYMM(ts) = 202603;
+```
+
+</details>

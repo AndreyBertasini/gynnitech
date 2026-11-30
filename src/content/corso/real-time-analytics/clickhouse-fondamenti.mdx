@@ -1,67 +1,75 @@
 ---
 title: "ClickHouse: database colonnare e MergeTree"
 description: >-
-  Calcolare quanti granuli legge una query su MergeTree, scegliere ORDER BY e PARTITION BY dalla query dominante e decidere tra indice di salto e projection leggendo EXPLAIN.
+  Creare database e tabelle MergeTree a partire dai criteri delle query: tipi di colonna stretti, ORDER BY e PRIMARY KEY scelti dalla query dominante, indici di salto minmax e set, projection, tutto misurato con EXPLAIN indexes = 1.
 module: "Modulo 12: Real-time analytics con ClickHouse"
 order: 2
 category: Tecnico
 headerImage: /course-headers/real-time-analytics-clickhouse-fondamenti-ginnytech-ad.webp
-headerImageAlt: >-
-  ClickHouse fondamenti - immagine ufficiale della lezione su GinnyTech, creata da AD
+headerImageAlt: "ClickHouse: database colonnare e MergeTree - immagine ufficiale della lezione su GinnyTech, creata da AD"
 difficulty: avanzato
-duration: 40 min
+duration: 55 min
 prerequisites:
   - real-time-analytics/streaming
 learningObjectives:
+  - Creare un database e una tabella MergeTree che soddisfi criteri dati, con ORDER BY e PRIMARY KEY giustificati dai filtri della query dominante
   - Calcolare con l'aritmetica dei granuli (8.192 righe ciascuno) quante righe legge una query e confrontarle con quelle restituite
-  - Scegliere ORDER BY, PARTITION BY e tipi di colonna a partire dai filtri della query dominante
-  - Verificare con EXPLAIN indexes = 1 e system.parts se un indice di salto o una projection riduce davvero le righe lette
+  - Scegliere tra LowCardinality, Enum8, Nullable, interi di larghezza diversa, Decimal e DateTime64 misurando lo spazio di ogni colonna
+  - Definire indici di salto minmax e set e una projection, e verificare con EXPLAIN indexes = 1 quanti granuli scartano davvero
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2026-11-29
 ---
 
 La scheda di un cliente impiega quasi un secondo a caricarsi. La tabella sta in ClickHouse, scelto proprio perché legge in fretta, e la query ha il filtro giusto: `WHERE id_cliente = 42`. Nessun errore, nessun avviso nei log. Eppure per restituire 4.967 righe il motore ne legge cinque milioni.
 
+> **Idea chiave:** l'indice primario di ClickHouse non cerca righe, scarta blocchi di 8.192 righe, e li scarta bene solo se l'ordine fisico dei dati segue i filtri delle tue query.
+
+> **Obiettivi d'esame coperti:**
+> - Create a new database
+> - Create a new table that satisfies a given criteria or matches a given file format
+> - Choose efficient data types for columns when appropriate
+> - Define an efficient primary key given a specific criteria of the types of queries that will be executed on a MergeTree table
+> - Define a projection on a table
+> - Define a set or minmax skipping index on a table
+
 ## Cinque milioni di righe per trovarne 4.967
 
-Il caso è ricostruito con numeri di esempio: cinque milioni di eventi web, mille clienti, centosedici giorni di storia, tutti generati dal codice che trovi più sotto. Non sono misure di produzione. Sono l'output di chDB, il motore ClickHouse in-process per Python, e li ottieni rieseguendo i blocchi `sql` nell'ordine in cui compaiono.
+Il caso è ricostruito con numeri di esempio: cinque milioni di eventi web, mille clienti, centosedici giorni di storia, tutti generati dal codice che trovi più sotto. Sono l'output di chDB 4.5.1, il motore ClickHouse 26.11 in-process per Python, e li ottieni rieseguendo i blocchi `sql` nell'ordine in cui compaiono.
 
 La tabella è quella che nasce il primo giorno di ogni progetto: `ORDER BY ts`, una partizione per giorno, stringhe dove capita. La scheda cliente seleziona 4.967 righe, cioè lo 0,1% del totale, ma ClickHouse ne legge 5.000.000 e scarica 45 MB di colonne. Il lavoro è mille volte più grande del risultato.
 
-La reazione tipica è aggiungere nodi, e funziona finché la tabella cresce meno della macchina. Con un altro ordine delle righe sul disco la stessa query, sullo stesso hardware, legge 49.152 righe e 372 KB.
+La reazione tipica è aggiungere nodi. Con un altro ordine delle righe sul disco la stessa query, sullo stesso hardware, legge 49.152 righe e 372 KB.
 
-> **Idea chiave:** l'indice primario di ClickHouse non cerca righe, scarta blocchi di 8.192 righe, e li scarta bene solo se l'ordine fisico dei dati segue i filtri delle tue query.
-
-Il motore non è lento. Esegue quello che gli è stato chiesto: righe ordinate per tempo, interrogate per cliente. Il problema non è la potenza del cluster ma l'ordine in cui le righe stanno su disco, e quell'ordine lo decidi tu nel `CREATE TABLE`, una volta sola.
+Quell'ordine lo decidi tu nel `CREATE TABLE`, e la creazione delle tabelle apre l'elenco degli obiettivi dell'esame ClickHouse Certified Developer.
 
 ## Come MergeTree salva e legge una colonna
 
 Per capire perché l'ordine pesa tanto serve il modello fisico, che si riduce a tre fatti.
 
-Il primo: ogni colonna vive in un file separato. Una query che usa due colonne su sei apre due file e ignora gli altri quattro. Per questo `SELECT *` costa in proporzione alle colonne della tabella e non a quelle che ti servono davvero.
+Il primo: ogni colonna vive in un file separato. Una query che usa due colonne su sette apre due file e ignora gli altri. Per questo `SELECT *` costa caro, e il tipo di ogni colonna conta da solo: una colonna più stretta è un file più piccolo da leggere.
 
-Il secondo: ogni `INSERT` crea una parte, cioè una cartella immutabile in cui le righe sono ordinate secondo la chiave `ORDER BY`. Dentro la parte ogni colonna è divisa in granuli da 8.192 righe, valore di default. L'indice primario ha una sola voce per granulo: il valore della chiave della prima riga. È un indice sparso, non punta alle righe ma ai blocchi ([indici primari nella documentazione](https://clickhouse.com/docs/primary-indexes)).
+Il secondo: ogni `INSERT` crea una parte, cioè una cartella immutabile in cui le righe sono ordinate secondo la chiave `ORDER BY`. Dentro la parte ogni colonna è divisa in granuli, che si chiudono a 8.192 righe (`index_granularity`) o a 10 MB di dati (`index_granularity_bytes`, la granularità adattiva), secondo quale soglia arriva prima. L'indice primario ha una sola voce per granulo: il valore della chiave della prima riga. È un indice sparso, non punta alle righe ma ai blocchi ([indici primari nella documentazione](https://clickhouse.com/docs/concepts/core-concepts/primary-indexes)).
 
 Il terzo: la query fa una ricerca binaria tra le voci dell'indice e scarta i granuli che non possono contenere il valore cercato. Quelli che restano vengono letti per intero. Quanti se ne scartano dipende da una sola cosa, cioè da quanto il filtro coincide con l'ordine fisico.
 
 ```mermaid
 flowchart LR
-    Q["Query: WHERE id_cliente = 42"] --> I["Indice primario (1 voce per granulo)"]
-    I -->|"ricerca binaria"| S["Granuli candidati"]
-    S --> L["Lettura delle sole colonne richieste"]
+    Q["Query: WHERE id_cliente = 42"] --> P["Partizione e min-max"]
+    P -->|"scarta parti intere"| I["Indice primario (1 voce per granulo)"]
+    I -->|"ricerca binaria"| S["Indici di salto"]
+    S -->|"scartano altri granuli"| L["Lettura delle sole colonne richieste"]
     L --> R["Righe filtrate e aggregate"]
-    P["Partizione e min-max"] -->|"scarta parti intere"| I
 ```
 
-Con `ORDER BY ts` i mille clienti sono mescolati: ognuno compare in ogni blocco, quindi nessun granulo può essere escluso. Con `ORDER BY (id_cliente, ts)` le righe di un cliente stanno una accanto all'altra e occupano pochi granuli consecutivi.
+Con `ORDER BY ts` i mille clienti sono mescolati: ognuno compare in ogni blocco, quindi nessun granulo può essere escluso. Con `ORDER BY (id_cliente, ts)` le righe di un cliente stanno una accanto all'altra e occupano pochi granuli consecutivi. Gli indici di salto e le projection, che arrivano più avanti, sono due modi per scartare granuli quando il filtro non coincide con la chiave.
 
 ## Il conto dei granuli, passo per passo
 
-Prima di toccare codice conviene saper prevedere il risultato con una calcolatrice. Il calcolo è corto e vale per qualunque tabella MergeTree.
+Prima di toccare codice conviene saper prevedere il risultato con una calcolatrice.
 
-Partiamo dalla tabella con `ORDER BY ts`. Contiamo i granuli: 5.000.000 righe ÷ 8.192 righe per granulo = 610,4, quindi 611 granuli. In pratica sono 612, perché la tabella è composta da 4 parti e ogni parte arrotonda per eccesso il proprio ultimo granulo. Il filtro su `id_cliente` non coincide con l'ordine, quindi tutti i 612 granuli sono candidati: 612 × 8.192 ≈ 5.000.000 righe lette.
+Partiamo dalla tabella con `ORDER BY ts`. Contiamo i granuli: 5.000.000 righe ÷ 8.192 righe per granulo = 610,4, circa 611 granuli. È una stima: il numero esatto dipende da come sono divise le parti, e `EXPLAIN` ne riporta 580 per la v1 (116 parti piccole, in formato compatto) e 612 per la v2 (4 parti). Per la v1 il dettaglio non conta: il filtro su `id_cliente` non coincide con l'ordine, quindi tutti i granuli sono candidati, 580 su 580, e si leggono tutte le 5.000.000 righe.
 
 Passiamo alla tabella con `ORDER BY (id_cliente, ts)`. Il cliente 42 ha 4.967 righe. Dentro ogni parte le sue righe sono contigue, quindi occupano al più 2 granuli per parte quando attraversano un confine. Su 4 parti il massimo teorico è 8 granuli, e il motore ne legge 6: 6 × 8.192 = 49.152 righe.
 
@@ -71,20 +79,24 @@ Ora i rapporti, che sono il vero risultato dell'esempio:
 - Stesso rapporto, tabella v2: 49.152 ÷ 4.967 = 9,9 righe lette per ogni riga utile.
 - Riduzione del lavoro: 5.000.000 ÷ 49.152 = 101,7 volte in meno sulle righe, e 45.000.000 ÷ 372.216 = 120,9 volte in meno sui byte.
 
-Il rapporto 9,9 non scende mai a 1, perché si legge sempre il granulo intero anche quando contiene poche righe utili. Le 49.152 righe sono l'ordine di grandezza giusto: la query è passata da centinaia di migliaia di blocchi a una manciata.
+Il rapporto 9,9 non scende mai a 1, perché si legge sempre il granulo intero anche quando contiene poche righe utili.
 
-Un controllo sui byte conferma il modello della prima sezione: nella v1 la query legge due colonne, `id_cliente` (4 byte più 1 byte di maschera per il `Nullable`) e `durata_ms` (4 byte), cioè 9 byte per riga. E infatti 5.000.000 × 9 byte = 45.000.000 byte, esattamente i 45 MB misurati.
+I byte confermano il modello: nella v1 la query legge due colonne, `id_cliente` (4 byte più 1 byte di maschera per il `Nullable`) e `durata_ms` (4 byte), cioè 9 byte per riga. E infatti 5.000.000 × 9 byte = 45.000.000 byte, esattamente i 45 MB misurati.
 
 ## Tre errori di schema che passano ogni test
 
-Questo è lo schema che esce da un tutorial e da una scadenza. Il blocco crea la tabella, la riempie con i dati sintetici e misura la scheda cliente.
+Questo è lo schema che esce da un tutorial e da una scadenza. Il blocco crea prima un database, perché in esame come in produzione le tabelle non si lasciano nel database `default`, poi crea la tabella, la riempie con i dati sintetici e misura la scheda cliente.
 
 ```sql
+-- Un database è un contenitore di tabelle; IF NOT EXISTS rende lo script rieseguibile.
+CREATE DATABASE IF NOT EXISTS analytics;
+
 -- Schema di partenza: ordinato per tempo, partizione giornaliera, tipi larghi.
-CREATE TABLE eventi_web_v1
+CREATE TABLE analytics.eventi_web_v1
 (
     ts DateTime,
     id_cliente Nullable(UInt32),
+    data_iscrizione Date,
     id_campagna UInt16,
     pagina String,
     stato String,
@@ -95,10 +107,12 @@ PARTITION BY toDate(ts)
 ORDER BY ts;
 
 -- Cinque milioni di eventi sintetici, uno ogni due secondi.
-INSERT INTO eventi_web_v1
+-- I clienti hanno id crescenti nell'ordine di iscrizione: uno al giorno dal 2023-06-01.
+INSERT INTO analytics.eventi_web_v1
 SELECT
     toDateTime('2026-01-01 00:00:00') + number * 2,
     cityHash64(number) % 1000,
+    toDate('2023-06-01') + cityHash64(number) % 1000,
     cityHash64(number, 1) % 50,
     concat('/prodotto/', toString(cityHash64(number, 2) % 40)),
     ['ok', 'errore', 'timeout', 'redirect', 'bloccato'][1 + cityHash64(number, 3) % 5],
@@ -106,173 +120,408 @@ SELECT
 FROM numbers(5000000);
 
 -- Solo per questa misura: fonde le parti, così i conteggi sono ripetibili.
-OPTIMIZE TABLE eventi_web_v1 FINAL;
+OPTIMIZE TABLE analytics.eventi_web_v1 FINAL;
 
 -- La scheda cliente: 4.967 righe restituite, 5.000.000 lette.
-SELECT count(), avg(durata_ms) FROM eventi_web_v1 WHERE id_cliente = 42;
+SELECT count(), avg(durata_ms) FROM analytics.eventi_web_v1 WHERE id_cliente = 42;
+
+-- Il piano: nessun indice scarta granuli.
+EXPLAIN indexes = 1 SELECT count() FROM analytics.eventi_web_v1 WHERE id_cliente = 42;
 ```
+
+`CREATE DATABASE` senza altro crea un database con il motore di default, `Atomic`, che è quello giusto quasi sempre ([CREATE DATABASE](https://clickhouse.com/docs/reference/statements/create/database)); in ClickHouse Cloud il motore assegnato è `Shared`, e non serve indicarlo ([Shared catalog](https://clickhouse.com/docs/products/cloud/features/infrastructure/shared-catalog)). Da lì in poi ogni nome di tabella va qualificato, `analytics.eventi_web_v1`, oppure si cambia il database corrente con `USE analytics`.
 
 ### L'ordine parte dal tempo
 
 Sintomo: la query per cliente, per campagna o per pagina legge l'intera tabella, e il tempo cresce in modo lineare con le righe. Succede perché gli eventi arrivano in ordine cronologico, i grafici sono sul tempo e `ORDER BY ts` è la prima chiave che viene in mente. Ogni filtro che non sia il tempo non guadagna nulla.
 
-È l'errore peggiore perché tace finché la tabella è piccola: su diecimila righe la differenza non si vede, e quando si vede la tabella ha già un anno di storia. La correzione è partire dall'elenco dei filtri della query dominante e metterli in testa alla chiave.
+È l'errore peggiore perché tace finché la tabella è piccola. La correzione è partire dall'elenco dei filtri della query dominante e metterli in testa alla chiave.
 
 ### Una partizione al giorno per andare più veloce
 
-Sintomo: centinaia di partizioni, tante cartelle da aprire, merge che non possono unire parti di partizioni diverse. Qui nascono 116 partizioni per cinque milioni di righe. Si partiziona sul tempo perché le query filtrano sul tempo, ma la documentazione è chiara: la partizione serve a gestire i dati, per cancellare un mese o spostarlo su storage più economico, non ad accelerare le query. La cardinalità ottimale della chiave di partizione sta sotto i 100–1.000 valori.
+Sintomo: centinaia di partizioni e merge che non possono unire parti di partizioni diverse; qui 116 partizioni per cinque milioni di righe. Si partiziona sul tempo perché le query filtrano sul tempo, ma la documentazione è chiara: la partizione serve a gestire i dati, per cancellare un mese o spostarlo su storage più economico, non ad accelerare le query, e la cardinalità ottimale della chiave di partizione sta sotto i 100–1.000 valori ([scelta della chiave di partizione](https://clickhouse.com/docs/concepts/best-practices/partitioning-keys)).
 
 La correzione è partizionare per mese e solo se hai davvero una scadenza da applicare con `TTL` o `DROP PARTITION`. Altrimenti anche una sola partizione va bene.
 
 ### Tipi larghi per abitudine
 
-Sintomo: la tabella occupa il doppio dello spazio necessario. `stato String` con cinque valori distinti, `id_cliente Nullable(UInt32)` perché «potrebbe mancare». La si scambia per prudenza, ma `LowCardinality` conviene sotto i 10.000 valori distinti e `Nullable` aggiunge una seconda colonna `UInt8` da leggere a ogni query.
+Sintomo: la tabella occupa il doppio dello spazio necessario. `stato String` con cinque valori distinti, `id_cliente Nullable(UInt32)` perché «potrebbe mancare», anche se nei dati non manca mai. La si scambia per prudenza, ma `Nullable` aggiunge a ogni colonna una seconda colonna `UInt8`, la maschera dei null, che va letta a ogni query ([evitare Nullable](https://clickhouse.com/docs/reference/data-types/nullable)). La correzione è controllare con `countIf(colonna IS NULL)` se il null compare davvero e, se non compare, usare il tipo semplice con un valore di default.
 
-Questo difetto non spiega il rallentamento della scheda, gonfia lo spazio: 95,21 MiB per la v1 contro 48,29 MiB della versione corretta. L'esperimento cambia tipi, chiave e partizione insieme, quindi non separa il peso di ciascuna scelta. Per isolarlo basta ricreare la tabella cambiando una sola cosa per volta.
+Lo stesso errore arriva da un file, nella seconda metà dell'obiettivo d'esame, la tabella che «matches a given file format»: `DESCRIBE file('eventi.parquet', Parquet)` mostra lo schema che ClickHouse deduce, e di default lo deduce con colonne `Nullable` ([inferenza dello schema](https://clickhouse.com/docs/concepts/features/operations/insert/schema-inference)). È un punto di partenza da correggere con gli stessi criteri, non uno schema da copiare. Il caricamento da file e da S3 ha la sua lezione, [la successiva del modulo](/course/real-time-analytics/caricare-dati-file-s3/).
 
-## La tabella ricostruita: ordine, partizione e tipi giusti
+## La tabella ricostruita: ORDER BY, PRIMARY KEY e partizione
 
 I criteri, in ordine di priorità:
 
 1. Elenca i filtri della query dominante, quella che parte più volte al giorno. Quelle colonne aprono la chiave.
-2. Tra le colonne di filtro, prima quelle con meno valori distinti: la documentazione consiglia la cardinalità crescente, per l'indice e per la compressione. La regola cede alla query dominante, perché un filtro su una colonna in coda è meno efficace di uno in testa ([scelta della chiave](https://clickhouse.com/docs/best-practices/choosing-a-primary-key)).
-3. Partiziona solo per il ciclo di vita dei dati, un mese alla volta.
-4. Usa tipi stretti: `LowCardinality` per le stringhe con pochi valori, nessun `Nullable` senza una ragione.
+2. Tra le colonne di filtro, prima quelle con meno valori distinti: la documentazione consiglia la cardinalità crescente, per l'indice e per la compressione. La regola cede alla query dominante, perché un filtro su una colonna in coda è meno efficace di uno in testa ([scelta della chiave](https://clickhouse.com/docs/concepts/best-practices/choosing-a-primary-key)).
+3. Dopo le colonne di uguaglianza, la colonna dei filtri di intervallo, quasi sempre il tempo.
+4. Partiziona solo per il ciclo di vita dei dati, un mese alla volta.
+5. Usa tipi stretti: `LowCardinality` o `Enum8` per le stringhe con pochi valori, nessun `Nullable` senza una ragione.
 
 Lo schema corretto, con la copia dei dati dalla tabella sbagliata e la stessa misura:
 
 ```sql
 -- Schema corretto: la chiave parte dal filtro della scheda cliente.
-CREATE TABLE eventi_web_v2
+CREATE TABLE analytics.eventi_web_v2
 (
     ts DateTime,
     id_cliente UInt32,
+    data_iscrizione Date,
     id_campagna UInt16,
     pagina LowCardinality(String),
-    stato LowCardinality(String),
+    stato Enum8('ok' = 1, 'errore' = 2, 'timeout' = 3, 'redirect' = 4, 'bloccato' = 5),
     durata_ms UInt32
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
 ORDER BY (id_cliente, ts);
 
-INSERT INTO eventi_web_v2 SELECT * FROM eventi_web_v1;
+-- Le stringhe di stato diventano valori dell'Enum8 per nome.
+INSERT INTO analytics.eventi_web_v2 SELECT * FROM analytics.eventi_web_v1;
 
-OPTIMIZE TABLE eventi_web_v2 FINAL;
+OPTIMIZE TABLE analytics.eventi_web_v2 FINAL;
 
 -- Stessa query, stesso risultato: 49.152 righe lette invece di 5.000.000.
-SELECT count(), avg(durata_ms) FROM eventi_web_v2 WHERE id_cliente = 42;
+SELECT count(), avg(durata_ms) FROM analytics.eventi_web_v2 WHERE id_cliente = 42;
 
 -- Granuli letti dopo l'indice primario: 6 su 612.
-EXPLAIN indexes = 1 SELECT count() FROM eventi_web_v2 WHERE id_cliente = 42;
+EXPLAIN indexes = 1 SELECT count() FROM analytics.eventi_web_v2 WHERE id_cliente = 42;
 
 -- Partizioni e spazio delle due tabelle: 116 e 4 partizioni.
 SELECT table, uniqExact(partition) AS partizioni, formatReadableSize(sum(data_compressed_bytes)) AS su_disco
 FROM system.parts
-WHERE active AND table LIKE 'eventi_web_v%'
+WHERE active AND database = 'analytics' AND table LIKE 'eventi_web_v%'
 GROUP BY table
 ORDER BY table;
 ```
 
-Il risultato è quello previsto dal conto dei granuli: da 5.000.000 righe a 49.152, due ordini di grandezza sulla stessa query e con lo stesso risultato. Lo spazio su disco scende da 95,21 a 48,29 MiB, quindi del 49%, perché 48,29 ÷ 95,21 = 0,507.
+Il risultato è quello previsto dal conto dei granuli: da 5.000.000 righe a 49.152. `EXPLAIN indexes = 1` lo mostra senza eseguire la query: nella sezione `PrimaryKey` compare `Condition: (id_cliente in [42, 42])` e `Granules: 6/612`. Lo spazio su disco scende da 104,80 a 48,84 MiB, quindi del 53%, perché 48,84 ÷ 104,80 = 0,466.
 
-La correzione non si fa sul posto. ClickHouse non permette di modificare la chiave primaria di una tabella esistente: si crea la tabella nuova, si copia con `INSERT … SELECT` come nel blocco qui sopra e si scambiano i nomi con `EXCHANGE TABLES`, che è atomico. Costa tempo e spazio doppio durante la copia, e se le scritture continuano devi decidere come non perderle. La chiave si sceglie prima del primo milione di righe, non dopo il miliardo.
+La correzione non si fa sul posto. ClickHouse non permette di cambiare l'ordine di una tabella esistente riscrivendo le righe: si crea la tabella nuova, si copia con `INSERT … SELECT` come nel blocco qui sopra e si scambiano i nomi con `EXCHANGE TABLES`, che è atomico. Costa tempo e spazio doppio durante la copia.
 
-## La seconda domanda: indice di salto o projection
+### PRIMARY KEY e ORDER BY non sono la stessa cosa
 
-La scheda cliente ora è veloce. Poi arriva la seconda domanda: tutti gli eventi di una campagna. `id_campagna` non è in testa alla chiave e le campagne sono mescolate in ogni granulo, quindi la query torna a leggere tutto.
+Nella v2 c'è solo `ORDER BY`, e va bene: se non scrivi `PRIMARY KEY`, la chiave primaria coincide con la chiave di ordinamento. Le due clausole però dicono cose diverse. `ORDER BY` decide l'ordine fisico delle righe dentro ogni parte. `PRIMARY KEY` decide quali colonne entrano nell'indice sparso, che sta tutto in memoria. Se le scrivi entrambe, la chiave primaria deve essere un prefisso della chiave di ordinamento ([glossario: sorting key](https://clickhouse.com/docs/concepts/core-concepts/glossary)).
 
-Gli strumenti sono due. L'indice di salto (data skipping index) tiene un riassunto di ogni blocco di granuli e scarta quelli che non possono contenere il valore. La projection tiene una seconda copia della tabella con un altro ordine, scelta in automatico dal motore quando conviene.
-
-Il criterio: **indice di salto se i valori della colonna sono già raggruppati dall'ordine fisico, projection se non lo sono.** Per controllare, non servono ipotesi: basta confrontare i granuli letti prima e dopo.
+Serve per un ordine lungo, utile a compressione o spareggi, e un indice corto, perché filtri solo sulla prima colonna. E c'è un fatto che sorprende chi arriva da PostgreSQL: la chiave primaria di ClickHouse non è unica. Due righe con la stessa chiave convivono senza errori.
 
 ```sql
--- Senza indici: 5.000.000 righe lette.
-SELECT count() FROM eventi_web_v2 WHERE id_campagna = 7;
+-- Indice corto, ordine lungo: PRIMARY KEY è un prefisso di ORDER BY.
+CREATE TABLE analytics.sessioni
+(
+    id_cliente UInt32,
+    ts DateTime,
+    id_sessione UInt64
+)
+ENGINE = MergeTree
+PRIMARY KEY id_cliente
+ORDER BY (id_cliente, ts, id_sessione);
 
-ALTER TABLE eventi_web_v2 ADD INDEX idx_campagna id_campagna TYPE set(100) GRANULARITY 1;
-ALTER TABLE eventi_web_v2 MATERIALIZE INDEX idx_campagna SETTINGS mutations_sync = 1;
+SELECT sorting_key, primary_key FROM system.tables WHERE database = 'analytics' AND name = 'sessioni';
 
--- Con l'indice di salto: ancora 5.000.000 righe, 612 granuli su 612.
-SELECT count() FROM eventi_web_v2 WHERE id_campagna = 7;
-EXPLAIN indexes = 1 SELECT count() FROM eventi_web_v2 WHERE id_campagna = 7;
+-- La chiave primaria non è un vincolo di unicità: due righe identiche, count() = 2.
+INSERT INTO analytics.sessioni VALUES (42, '2026-01-01 10:00:00', 1), (42, '2026-01-01 10:00:00', 1);
+SELECT count() FROM analytics.sessioni;
 
-ALTER TABLE eventi_web_v2 ADD PROJECTION per_campagna (SELECT * ORDER BY id_campagna, ts);
-ALTER TABLE eventi_web_v2 MATERIALIZE PROJECTION per_campagna SETTINGS mutations_sync = 1;
+-- Una chiave primaria che non è un prefisso dell'ordinamento viene rifiutata.
+-- errore atteso: BAD_ARGUMENTS
+CREATE TABLE analytics.sessioni_errata
+(
+    id_cliente UInt32,
+    ts DateTime
+)
+ENGINE = MergeTree
+PRIMARY KEY ts
+ORDER BY (id_cliente, ts);
+
+-- Una colonna Nullable nella chiave viene rifiutata di default.
+-- errore atteso: ILLEGAL_COLUMN
+CREATE TABLE analytics.chiave_nullable
+(
+    id_cliente Nullable(UInt32),
+    ts DateTime
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+```
+
+L'ultimo errore spiega perché nella v1 `id_cliente Nullable(UInt32)` conviveva con `ORDER BY ts`: finché la colonna non entra nella chiave, il `Nullable` passa. Appena la sposti in testa all'ordinamento, ClickHouse la rifiuta, a meno di attivare `allow_nullable_key`, ed è un altro motivo per non mettere `Nullable` dove non serve. Se hai bisogno di deduplicare per chiave, lo strumento è [`ReplacingMergeTree`](/course/real-time-analytics/cdc-pattern).
+
+## Tipi di colonna: il conto byte per byte
+
+L'esperimento precedente cambia tipi, chiave e partizione insieme, quindi non separa il peso di ciascuna scelta. Per isolare i tipi serve una tabella in cui lo stesso dato compare in più colonne con tipi diversi, nello stesso ordine. Lo spazio di ciascuna si legge in `system.columns`.
+
+```sql
+-- Lo stesso dato in tipi diversi, stesso ordine fisico: cambia solo il tipo.
+CREATE TABLE analytics.confronto_tipi
+(
+    id_cliente UInt32,
+    ts DateTime,
+    stato_string String,
+    stato_lowcard LowCardinality(String),
+    stato_enum Enum8('ok' = 1, 'errore' = 2, 'timeout' = 3, 'redirect' = 4, 'bloccato' = 5),
+    durata_uint64 UInt64,
+    durata_uint32 UInt32,
+    durata_uint16 UInt16,
+    durata_nullable Nullable(UInt16),
+    importo_float Float64,
+    importo_decimal Decimal(9, 2),
+    ts_datetime64 DateTime64(3)
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+
+-- Un importo sintetico in centesimi, da 0,00 a 99,99 euro.
+INSERT INTO analytics.confronto_tipi
+SELECT
+    id_cliente, ts,
+    stato, stato, stato,
+    durata_ms, durata_ms, durata_ms, durata_ms,
+    (cityHash64(ts) % 10000) / 100,
+    toDecimal64(cityHash64(ts) % 10000, 2) / 100,
+    ts
+FROM analytics.eventi_web_v2;
+
+-- Spazio compresso e non compresso di ogni colonna.
+SELECT name, type, formatReadableSize(data_compressed_bytes) AS compresso, formatReadableSize(data_uncompressed_bytes) AS non_compresso
+FROM system.columns
+WHERE database = 'analytics' AND table = 'confronto_tipi'
+ORDER BY name;
+
+-- Byte letti dallo stesso filtro sui tre tipi di stato.
+SELECT count() FROM analytics.confronto_tipi WHERE stato_string = 'errore';
+SELECT count() FROM analytics.confronto_tipi WHERE stato_lowcard = 'errore';
+SELECT count() FROM analytics.confronto_tipi WHERE stato_enum = 'errore';
+
+-- Byte letti con e senza Nullable.
+SELECT count() FROM analytics.confronto_tipi WHERE durata_uint16 > 4000;
+SELECT count() FROM analytics.confronto_tipi WHERE durata_nullable > 4000;
+
+-- Float accumula l'errore di rappresentazione, Decimal no.
+SELECT 0.1 + 0.2 AS somma_float, toDecimal32(0.1, 2) + toDecimal32(0.2, 2) AS somma_decimal;
+
+-- Enum8 rifiuta un valore non dichiarato: è anche una validazione.
+-- errore atteso: UNKNOWN_ELEMENT_OF_ENUM
+INSERT INTO analytics.eventi_web_v2 (ts, id_cliente, data_iscrizione, id_campagna, pagina, stato, durata_ms)
+VALUES ('2026-05-01 00:00:00', 1, '2024-01-01', 1, '/home', 'annullato', 10);
+```
+
+La tabella riassume l'output del runner, sullo stesso dato da cinque milioni di righe.
+
+| Dato | Tipo | Compresso | Non compresso |
+|---|---|---:|---:|
+| stato (5 valori) | `String` | 20,25 MiB | 67,70 MiB |
+| stato (5 valori) | `LowCardinality(String)` | 2,89 MiB | 4,78 MiB |
+| stato (5 valori) | `Enum8` | 3,38 MiB | 4,77 MiB |
+| durata (0–4.999 ms) | `UInt64` | 17,18 MiB | 38,15 MiB |
+| durata (0–4.999 ms) | `UInt32` | 14,25 MiB | 19,07 MiB |
+| durata (0–4.999 ms) | `UInt16` | 9,58 MiB | 9,54 MiB |
+| durata (0–4.999 ms) | `Nullable(UInt16)` | 9,60 MiB | 14,31 MiB |
+| importo | `Float64` | 20,43 MiB | 38,15 MiB |
+| importo | `Decimal(9, 2)` | 15,73 MiB | 19,07 MiB |
+| istante | `DateTime` | 19,16 MiB | 19,07 MiB |
+| istante | `DateTime64(3)` | 28,63 MiB | 38,15 MiB |
+
+**Stringhe con pochi valori.** `LowCardinality(String)` tiene un dizionario dei valori e scrive per ogni riga un piccolo indice: da 20,25 a 2,89 MiB, sette volte meno. Il filtro su `stato` legge circa 46 milioni di byte con `String` e 5.000.000 con `LowCardinality` o `Enum8`, cioè un byte per riga. La soglia indicativa è sotto i 10.000 valori distinti ([scelta dei tipi](https://clickhouse.com/docs/concepts/best-practices/select-data-type)). `Enum8` occupa lo stesso spazio ma rifiuta all'inserimento ogni valore non dichiarato, come mostra l'errore `UNKNOWN_ELEMENT_OF_ENUM` su `'annullato'`, e per aggiungere un valore devi modificare la tabella. Quindi `Enum8` per un insieme chiuso, come lo stato di un evento definito dall'applicazione, e `LowCardinality` per valori che crescono, come le pagine di un catalogo. `Enum8` tiene fino a 256 valori, `Enum16` fino a 65.536.
+
+**Interi della larghezza giusta.** Le durate stanno sotto 5.000 ms. `UInt16` arriva a 65.535 e basta: 2 byte per riga contro gli 8 di `UInt64`, e su disco da 17,18 a 9,58 MiB. La regola è il tipo più stretto che contiene il massimo plausibile, senza segno se i negativi non esistono: se un timeout può durare 70 secondi, `UInt16` trabocca e serve `UInt32`.
+
+**Il costo di `Nullable`.** Sul disco quasi non si vede, 9,60 contro 9,58 MiB, perché una maschera di zeri si comprime benissimo. Si vede in lettura: lo stesso filtro legge 10.000.000 byte su `UInt16` e 15.000.000 su `Nullable(UInt16)`, il 50% in più, perché il motore apre e decomprime anche la maschera.
+
+**Soldi in `Decimal`.** `Float64` è binario e accumula l'errore di rappresentazione: `0.1 + 0.2` restituisce `0.30000000000000004`, mentre la somma di due `Decimal` restituisce `0.3`. Per un importo che deve quadrare con la contabilità usa `Decimal(P, S)`, dove `P` è il numero totale di cifre e `S` quelle dopo la virgola: `Decimal(9, 2)` arriva a 9.999.999,99 euro in 4 byte, e qui occupa anche meno spazio del `Float64`, da 20,43 a 15,73 MiB.
+
+**Tempo alla precisione che serve.** `DateTime` conta i secondi in 4 byte, `DateTime64(3)` i millisecondi in 8: da 19,16 a 28,63 MiB per un dato che qui non ha millisecondi. Usa `DateTime64` solo se i millisecondi sono davvero nel dato, e `Date` se ti serve solo il giorno.
+
+## Indici di salto: minmax e set alla prova
+
+La scheda cliente ora è veloce. Arrivano altre due domande: gli eventi dei clienti iscritti da dicembre 2025, e gli eventi di una campagna. Né `data_iscrizione` né `id_campagna` sono in testa alla chiave, quindi l'indice primario non le aiuta.
+
+Il primo strumento è l'indice di salto (data skipping index). Tiene un riassunto di ogni blocco di granuli e scarta i blocchi che non possono contenere il valore cercato. Il tipo `minmax` salva minimo e massimo della colonna, e serve ai filtri di intervallo. Il tipo `set(N)` salva l'elenco dei valori distinti, fino a `N`, e serve ai filtri di uguaglianza e `IN`. `GRANULARITY 1` vuol dire un riassunto per ogni granulo ([esempi di indici di salto](https://clickhouse.com/docs/concepts/features/performance/skip-indexes/skipping-indexes-examples)).
+
+Si definisce con `ALTER TABLE … ADD INDEX`, oppure con una riga `INDEX` nel `CREATE TABLE`. `ADD INDEX` vale solo per i dati inseriti dopo: per costruirlo anche sulle parti esistenti serve `MATERIALIZE INDEX`, che è una mutation e di default gira in background. `mutations_sync = 1` la fa attendere, così la misura successiva la vede.
+
+Il criterio da tenere a mente: **un indice di salto funziona solo se i valori della colonna sono già raggruppati dall'ordine fisico.** I due casi del dataset lo mostrano da lati opposti.
+
+```sql
+-- Prima dell'indice: 5.000.000 righe lette per 430.400 restituite.
+SELECT count() FROM analytics.eventi_web_v2 WHERE data_iscrizione >= '2025-12-01';
+
+-- minmax sulla data di iscrizione, correlata con id_cliente, che apre la chiave.
+ALTER TABLE analytics.eventi_web_v2 ADD INDEX idx_iscrizione data_iscrizione TYPE minmax GRANULARITY 1;
+ALTER TABLE analytics.eventi_web_v2 MATERIALIZE INDEX idx_iscrizione SETTINGS mutations_sync = 1;
+
+-- Con l'indice minmax: 445.248 righe lette, 56 granuli su 612.
+SELECT count() FROM analytics.eventi_web_v2 WHERE data_iscrizione >= '2025-12-01';
+EXPLAIN indexes = 1 SELECT count() FROM analytics.eventi_web_v2 WHERE data_iscrizione >= '2025-12-01';
+
+-- set sulla campagna, che è mescolata in ogni granulo.
+ALTER TABLE analytics.eventi_web_v2 ADD INDEX idx_campagna id_campagna TYPE set(100) GRANULARITY 1;
+ALTER TABLE analytics.eventi_web_v2 MATERIALIZE INDEX idx_campagna SETTINGS mutations_sync = 1;
+
+-- Con l'indice set: ancora 5.000.000 righe, 612 granuli su 612.
+SELECT count() FROM analytics.eventi_web_v2 WHERE id_campagna = 7;
+EXPLAIN indexes = 1 SELECT count() FROM analytics.eventi_web_v2 WHERE id_campagna = 7;
+
+-- Lo spazio dei due indici.
+SELECT name, type, formatReadableSize(data_compressed_bytes) AS su_disco
+FROM system.data_skipping_indices
+WHERE database = 'analytics' AND table = 'eventi_web_v2';
+```
+
+Il `minmax` funziona, e il conto si prevede. I clienti sono iscritti uno al giorno dal 2023-06-01, quindi dal 2025-12-01 in poi ci sono gli id da 914 a 999: 86 clienti su 1.000, l'8,6%. Poiché la tabella è ordinata per `id_cliente`, quei clienti occupano la coda di ogni parte, e l'8,6% di 612 granuli fa 52,6 granuli, più quelli a cavallo dei confini. `EXPLAIN` riporta, nella sezione `Skip`, `Granules: 56/612`. Le righe lette scendono da 5.000.000 a 445.248, cioè 11,2 volte in meno, e sono meno di 56 × 8.192 = 458.752 perché tra i 56 ci sono gli ultimi granuli di ogni parte, che sono incompleti. L'indice occupa 2,50 KiB.
+
+Il `set` non scarta niente: `Granules: 612/612` nella sezione `Skip`. Ogni granulo contiene righe di tutte le cinquanta campagne, quindi ogni riassunto contiene il 7 e nessun blocco si può escludere. Si pagano 46,45 KiB e il lavoro di ogni inserimento senza guadagnare in lettura. Il `set` funziona su una colonna con pochi valori per granulo, che cambia di rado lungo l'ordine della chiave.
+
+## Projection: un secondo ordine nella stessa tabella
+
+Per la campagna serve l'altro strumento. La projection tiene una seconda copia dei dati, dentro le stesse parti della tabella, con un altro ordine. Il motore la sceglie da solo al momento della query quando legge meno granuli della tabella principale, e la tiene aggiornata a ogni `INSERT` ([projection](https://clickhouse.com/docs/concepts/features/projections/projections)). Si definisce con `ADD PROJECTION` e, come l'indice, si costruisce sui dati esistenti con `MATERIALIZE PROJECTION`.
+
+```sql
+-- Una copia ordinata per campagna, gestita dal motore.
+ALTER TABLE analytics.eventi_web_v2 ADD PROJECTION per_campagna (SELECT * ORDER BY (id_campagna, ts));
+ALTER TABLE analytics.eventi_web_v2 MATERIALIZE PROJECTION per_campagna SETTINGS mutations_sync = 1;
 
 -- Con la projection: 139.264 righe, 17 granuli su 612.
-SELECT count() FROM eventi_web_v2 WHERE id_campagna = 7;
-EXPLAIN indexes = 1 SELECT count() FROM eventi_web_v2 WHERE id_campagna = 7;
+SELECT count() FROM analytics.eventi_web_v2 WHERE id_campagna = 7;
+EXPLAIN indexes = 1 SELECT count() FROM analytics.eventi_web_v2 WHERE id_campagna = 7;
 
 -- Il costo della projection: una copia della tabella.
 SELECT formatReadableSize(sum(data_compressed_bytes)) AS su_disco
 FROM system.projection_parts
-WHERE active AND table = 'eventi_web_v2';
+WHERE active AND database = 'analytics' AND table = 'eventi_web_v2';
 ```
 
-L'indice di salto ha controllato tutti i 612 granuli e non ne ha scartato nessuno, perché ogni granulo contiene righe di tutte le cinquanta campagne. Si paga in scrittura e in spazio senza guadagnare in lettura, e lo si scopre quando la tabella ha già un miliardo di righe. Con poca correlazione tra la colonna filtrata e la chiave di ordinamento l'indice non salta nulla.
+`EXPLAIN` mostra `ReadFromMergeTree (per_campagna)`: la query non ha nominato la projection, l'ha scelta il motore. Le righe lette scendono da 5.000.000 a 139.264, perché 17 granuli × 8.192 righe = 139.264, una riduzione di 5.000.000 ÷ 139.264 = 35,9 volte. Il prezzo è lo spazio: 64,90 MiB, più della tabella che la contiene (48,84 MiB), perché ordinata per campagna si comprime peggio, e ogni `INSERT` scrive due volte.
 
-La projection riporta le righe lette da 5.000.000 a 139.264: 17 granuli × 8.192 righe = 139.264. È una riduzione di 5.000.000 ÷ 139.264 = 35,9 volte. Ha però un prezzo: 54,83 MiB, più della tabella che la contiene (48,29 MiB), perché ordinata per campagna si comprime peggio.
+Una projection può anche aggregare. Con un `GROUP BY` nella definizione ogni parte conserva i totali per campagna, e la query che li chiede legge quelli invece degli eventi. La clausola `PROJECTION nome (SELECT …)` si scrive anche tra le colonne di un `CREATE TABLE`, e allora vale dal primo inserimento.
 
-Il dataset è sintetico e uniforme, e questo semplifica i numeri. Con clienti reali un cliente grande può occupare da solo centinaia di granuli, e la distribuzione dei valori cambia i conti. Una terza strada, la materialized view verso una seconda tabella, ha la sua lezione nel modulo.
+```sql
+-- Projection aggregata, costruita anche sui dati esistenti.
+ALTER TABLE analytics.eventi_web_v2 ADD PROJECTION totali_campagna (SELECT id_campagna, count(), sum(durata_ms) GROUP BY id_campagna);
+ALTER TABLE analytics.eventi_web_v2 MATERIALIZE PROJECTION totali_campagna SETTINGS mutations_sync = 1;
 
-## Misurare il lavoro e non i millisecondi
+SELECT id_campagna, count() AS eventi, sum(durata_ms) AS durata
+FROM analytics.eventi_web_v2
+GROUP BY id_campagna
+ORDER BY id_campagna
+LIMIT 3;
 
-I millisecondi dipendono dal carico del server in quel momento. Il lavoro no. Per questo la metrica che separa chi ottimizza da chi tira a indovinare è il rapporto tra righe lette e righe restituite, cioè `read_rows` e `result_rows` in `system.query_log`.
+EXPLAIN indexes = 1 SELECT id_campagna, count(), sum(durata_ms) FROM analytics.eventi_web_v2 GROUP BY id_campagna;
 
-La tabella riassume le tre configurazioni dell'esempio, con i numeri letti nelle sezioni precedenti.
+SELECT sum(rows) AS righe, formatReadableSize(sum(data_compressed_bytes)) AS su_disco
+FROM system.projection_parts
+WHERE active AND database = 'analytics' AND table = 'eventi_web_v2' AND name = 'totali_campagna';
 
-| Configurazione | Righe lette | Granuli letti | Spazio su disco |
+-- La stessa projection dichiarata alla creazione della tabella.
+CREATE TABLE analytics.eventi_con_totali
+(
+    ts DateTime,
+    id_campagna UInt16,
+    durata_ms UInt32,
+    PROJECTION totali_campagna (SELECT id_campagna, count(), sum(durata_ms) GROUP BY id_campagna)
+)
+ENGINE = MergeTree
+ORDER BY ts;
+```
+
+La query legge 200 righe (50 campagne per 4 parti) invece di 5.000.000, con `ReadFromMergeTree (totali_campagna)` nel piano. La projection occupa 2,38 KiB contro i 64,90 MiB di quella riordinata, ma serve soltanto le query che si ricavano da quei totali.
+
+La regola di scelta si riduce a una domanda. Se la colonna del filtro è già raggruppata dall'ordine della chiave, basta un indice di salto, che costa pochi KiB. Se non lo è, l'indice non salta nulla e serve un secondo ordine: una projection, che costa una copia dei dati, oppure una [materialized view](/course/real-time-analytics/materialized-views) verso una seconda tabella.
+
+I millisecondi dipendono dal carico del server, il lavoro no. Per questo la metrica da guardare è il rapporto tra righe lette e righe restituite, cioè `read_rows` e `result_rows` in `system.query_log`, oppure i granuli che `EXPLAIN indexes = 1` lascia passare.
+
+| Configurazione | Righe lette | Granuli letti | Spazio aggiunto |
 |---|---:|---:|---:|
-| v1, filtro su cliente | 5.000.000 | 612 su 612 | 95,21 MiB |
-| v2, filtro su cliente | 49.152 | 6 su 612 | 48,29 MiB |
-| v2 con projection, filtro su campagna | 139.264 | 17 su 612 | 48,29 MiB + 54,83 MiB |
+| v1, filtro su cliente | 5.000.000 | 580 su 580 | tabella da 104,80 MiB |
+| v2, filtro su cliente | 49.152 | 6 su 612 | tabella da 48,84 MiB |
+| v2 con `minmax`, filtro su iscrizione | 445.248 | 56 su 612 | 2,50 KiB |
+| v2 con `set`, filtro su campagna | 5.000.000 | 612 su 612 | 46,45 KiB |
+| v2 con projection, filtro su campagna | 139.264 | 17 su 612 | 64,90 MiB |
+| v2 con projection aggregata, totali per campagna | 200 | 4 su 4 | 2,38 KiB |
 
-Una query lenta si diagnostica in tre mosse: leggi il rapporto, lancia `EXPLAIN indexes = 1` per vedere quali granuli sopravvivono a ogni indice, poi confronta i filtri con le colonne di testa della chiave. Se il rapporto è alto e nessun indice scarta granuli, il problema è nell'ordine, e nessun parametro del server lo risolve.
+Il dataset è uniforme; un cliente reale grande può occupare centinaia di granuli. Il metodo resta: prevedi, misura con `EXPLAIN`, tieni lo strumento solo se il numero scende.
 
-## Verifica sulle tue tabelle
+## Verifica: tabelle e indici come in un task d'esame
 
-1. Una tabella di 20 milioni di righe ha `ORDER BY ts` e la query dominante filtra per `tenant_id`. Quanti granuli ti aspetti di leggere e perché?
+1. Task in stile esame: crea il database `negozio` e una tabella `negozio.ordini` per ordini con istante al millisecondo, importo in euro, un canale tra quattro valori fissi (`negozio`, `web`, `app`, `telefono`), codice negozio sotto i 5.000 e codice cliente; la query più frequente filtra per `id_negozio` e un intervallo di giorni. Quale `CREATE` scrivi, e perché quell'`ORDER BY`?
 
 <details>
 <summary>Mostra risposta</summary>
 
-20.000.000 ÷ 8.192 ≈ 2.442 granuli, e con il filtro su `tenant_id` fuori dalla chiave tutti sono candidati. L'indice primario non può scartare nulla perché i tenant sono mescolati in ogni blocco. Serve una chiave che parta da `tenant_id`.
+La chiave apre con `id_negozio`, il filtro di uguaglianza della query dominante, e prosegue con `ts`, il filtro di intervallo: così le righe di un negozio sono contigue e, dentro il negozio, ordinate per tempo, e l'indice primario scarta sia gli altri negozi sia i giorni fuori intervallo. I tipi seguono i criteri: `UInt16` basta per meno di 5.000 negozi, `DateTime64(3)` perché il millisecondo è richiesto, `Enum8` per un insieme chiuso di quattro valori, `Decimal(10, 2)` per i soldi. La partizione mensile serve solo se gli ordini scadono per mese; nessuna colonna è `Nullable` perché il testo non lo chiede.
+
+```sql
+CREATE DATABASE IF NOT EXISTS negozio;
+
+CREATE TABLE negozio.ordini
+(
+    id_ordine UInt64,
+    id_negozio UInt16,
+    id_cliente UInt32,
+    ts DateTime64(3),
+    canale Enum8('negozio' = 1, 'web' = 2, 'app' = 3, 'telefono' = 4),
+    importo Decimal(10, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (id_negozio, ts);
+
+-- Controllo: chiave di ordinamento e chiave primaria coincidono.
+SELECT sorting_key, primary_key FROM system.tables WHERE database = 'negozio' AND name = 'ordini';
+```
 
 </details>
 
-2. Dopo la correzione la query legge 49.152 righe e ne restituisce 4.967. Perché il rapporto non scende sotto 9,9, e come lo spieghi a un collega?
+2. Una tabella di 20 milioni di righe ha `ORDER BY ts` e la query dominante filtra per `tenant_id`. Quanti granuli ti aspetti di leggere e perché?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Il motore legge sempre granuli interi da 8.192 righe, quindi legge righe che poi il filtro scarta. 6 granuli × 8.192 = 49.152 righe, mentre le righe utili sono 4.967. Il rapporto 49.152 ÷ 4.967 = 9,9 è il costo dell'arrotondamento al granulo, ed è normale.
+20.000.000 ÷ 8.192 ≈ 2.442 granuli, e con il filtro su `tenant_id` fuori dalla chiave tutti sono candidati. I tenant sono mescolati in ogni blocco, quindi serve una chiave che parta da `tenant_id`: tabella nuova e copia con `INSERT … SELECT`.
 
 </details>
 
-3. Una tabella ha una partizione per ora e dopo un mese conta 720 partizioni. Che cosa cambia se la passi a una partizione per mese?
+3. Task in stile esame: sulla tabella `negozio.ordini` definisci un indice di salto `minmax` su `importo` e un indice `set` su `id_cliente` con al massimo 100 valori per blocco, validi anche per le righe già presenti. Quali istruzioni scrivi, e quale controllo fai dopo?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Le partizioni scendono da 720 a 1, quindi meno parti da aprire e più merge possibili tra parti della stessa partizione. Le query non diventano più veloci per effetto della partizione. Perdi la possibilità di scadere i dati ora per ora, che raramente serve.
+Ogni indice richiede due istruzioni: `ADD INDEX` lo definisce per i dati nuovi, `MATERIALIZE INDEX` lo costruisce sulle parti esistenti. Dopo, `EXPLAIN indexes = 1` sulla query reale mostra nella sezione `Skip` quanti granuli sopravvivono: se il numero non scende, l'indice va tolto con `DROP INDEX`, perché costa a ogni inserimento senza ridurre le letture. Con i clienti mescolati in ogni granulo il `set` su `id_cliente` rischia proprio questa fine, ed è il caso della domanda successiva. Anche `importo` non segue l'ordine della chiave, quindi con ogni probabilità neppure il `minmax` scarta nulla.
+
+```sql
+ALTER TABLE negozio.ordini ADD INDEX idx_importo importo TYPE minmax GRANULARITY 1;
+ALTER TABLE negozio.ordini MATERIALIZE INDEX idx_importo SETTINGS mutations_sync = 1;
+
+ALTER TABLE negozio.ordini ADD INDEX idx_cliente id_cliente TYPE set(100) GRANULARITY 1;
+ALTER TABLE negozio.ordini MATERIALIZE INDEX idx_cliente SETTINGS mutations_sync = 1;
+
+EXPLAIN indexes = 1 SELECT count() FROM negozio.ordini WHERE importo > 500;
+```
 
 </details>
 
-4. Una colonna `stato String` ha 5 valori distinti su 5 milioni di righe. Quale tipo usi e quale controllo fai prima di cambiarlo?
+4. Task in stile esame: le query del servizio clienti filtrano `negozio.ordini` per `id_cliente`, che non è nella chiave e non è raggruppato dall'ordine. Definisci una projection che le serva anche sui dati esistenti. Quali istruzioni scrivi, e come verifichi che il motore la usi?
 
 <details>
 <summary>Mostra risposta</summary>
 
-`LowCardinality(String)`, perché 5 valori sono molto sotto la soglia indicativa di 10.000. Prima verifica con `SELECT uniqExact(stato)` che la cardinalità resti bassa nei dati reali, poi confronta lo spazio su disco con `system.parts` dopo la copia.
+Un indice di salto non basterebbe, perché i clienti sono mescolati in ogni granulo: serve un secondo ordine. La projection lo aggiunge dentro la tabella, e `EXPLAIN indexes = 1` conferma che il motore la sceglie quando compare `ReadFromMergeTree (per_cliente)`. Il costo è una copia delle colonne selezionate, qui tutte.
+
+```sql
+ALTER TABLE negozio.ordini ADD PROJECTION per_cliente (SELECT * ORDER BY (id_cliente, ts));
+ALTER TABLE negozio.ordini MATERIALIZE PROJECTION per_cliente SETTINGS mutations_sync = 1;
+
+EXPLAIN indexes = 1 SELECT count() FROM negozio.ordini WHERE id_cliente = 42;
+```
 
 </details>
 
-5. Un indice `set(100)` su `id_campagna` non riduce le righe lette. Quale controllo lo conferma e quale alternativa provi?
+5. Una colonna `stato String` ha 5 valori distinti su 5 milioni di righe, decisi dall'applicazione e stabili da anni. Scegli `LowCardinality(String)` o `Enum8`, e quale controllo fai prima di cambiarla?
 
 <details>
 <summary>Mostra risposta</summary>
 
-`EXPLAIN indexes = 1` mostra la sezione `Skip` con 612 granuli su 612: l'indice non scarta nulla perché le campagne sono mescolate in ogni granulo. L'alternativa è una projection ordinata per `id_campagna`, che nell'esempio scende a 17 granuli, al costo di una copia della tabella.
+Entrambi riducono lo spazio di circa sette volte rispetto a `String` (nell'esempio da 20,25 a 2,89 o 3,38 MiB) e leggono un byte per riga. Con un insieme chiuso e stabile `Enum8` aggiunge la validazione: un valore non dichiarato viene rifiutato all'inserimento. Prima di cambiare il tipo verifica con `SELECT uniqExact(stato)` che i valori siano davvero quelli attesi, poi confronta lo spazio in `system.columns` dopo la copia.
 
 </details>

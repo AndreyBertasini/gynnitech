@@ -1,80 +1,126 @@
 ---
 title: "Progetto: pipeline real-time end-to-end"
 description: >-
-  Progetto guidato da Kafka a ClickHouse: ingestione con eventi duplicati, rollup idempotente con stati uniqExact, dashboard sul rollup e allarme per gateway con persistenza, con tutti i numeri riproducibili in chDB.
+  Progetto finale del modulo: dal file esportato da Kafka all'allarme per gateway, con schema e dizionario, caricamento con trasformazioni, rollup resistente ai retry, pagamenti deduplicati con ReplacingMergeTree, delete leggero e ricostruzione del rollup, tutto rieseguibile in chDB.
 module: "Modulo 12: Real-time analytics con ClickHouse"
-order: 9
-category: Lab
+order: 13
+category: Tecnico
 headerImage: /course-headers/real-time-analytics-caso-studio-ginnytech-ad.webp
 headerImageAlt: "Progetto: pipeline real-time end-to-end - immagine ufficiale della lezione su GinnyTech, creata da AD"
 difficulty: avanzato
-duration: 50 min
+duration: 60 min
 prerequisites:
   - real-time-analytics/cheat-sheet
 learningObjectives:
-  - Costruire un rollup per minuto e gateway con stati uniqExact che resta corretto in presenza di retry duplicati
-  - Quantificare il danno di una vista ingenua confrontando conteggi e ricavi con la deduplica esatta su event_id
-  - Scrivere un allarme per gateway con persistenza su tre minuti chiusi che intercetta un circuito rotto nascosto dal totale
+  - Costruire una pipeline completa in ClickHouse, da un file CSV con colonne da correggere fino a un rollup per minuto e gateway i cui conteggi restano corretti in presenza di retry
+  - Quantificare il danno di una vista ingenua confrontando righe, approvati e ricavi con il rollup a stati e con una tabella ReplacingMergeTree letta con FINAL
+  - Scrivere un allarme per gateway che tratta i minuti senza righe come zero e instradarlo con un dizionario e un segnale di freschezza indipendente
+  - Togliere dati con un delete leggero e ricostruire le righe del rollup che la vista materializzata non aggiorna da sola
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2026-11-29
 ---
 
-Un marketplace lancia una vendita lampo con circa 600 tentativi di pagamento al minuto trasmessi su Kafka. Alle 12:14 un gateway di carte prepagate smette di funzionare per quasi tutti i clienti. In quello stesso periodo un errore di rete fa ritentare l'invio di alcuni messaggi, e la dashboard mostra ricavi più alti del reale proprio mentre il flusso degli incassi si sta rompendo.
+Un marketplace prepara la seconda vendita lampo dell'anno. Alla prima, con circa 600 tentativi di pagamento al minuto trasmessi su Kafka, è andato storto tutto quello che poteva andare storto nello stesso quarto d'ora: alle 12:14 il gateway delle carte prepagate ha smesso di funzionare per quasi tutti i clienti, un errore di rete ha fatto ritentare l'invio di una parte dei messaggi, e la dashboard mostrava ricavi più alti del reale proprio mentre gli incassi crollavano. L'unico allarme, sul totale del sito, non è mai scattato. È uno scenario costruito, con numeri di esempio generati dal codice della pagina.
 
-## Eventi doppi e un circuito spento nel totale
+Il team ha ancora l'export del topic di quella mezz'ora, e lo usa per collaudare la pipeline nuova prima della vendita successiva. Il collaudo è il progetto di questa pagina.
 
-Lo scenario è costruito, con numeri di esempio generati dal codice che segue e rieseguibili in chDB, il motore ClickHouse in-process per Python. Il servizio di checkout pubblica sul topic `checkout.events.v1` ogni tentativo di pagamento con `event_id`, `order_id`, `occurred_at`, `payment_gateway`, `status` (`approved` o `declined`), `amount_eur` e `gateway_latency_ms`. I gateway sono quattro: `CARD_IT`, `PAYPAL`, `PREPAID_IT` e `WALLET`, con 150 tentativi al minuto ciascuno per 30 minuti.
+> **Idea chiave:** una pipeline real-time regge il picco solo se ogni stadio ha una responsabilità sola: lo schema decide che cosa si legge in fretta, il caricamento corregge i dati prima che entrino, gli stati a insieme del rollup rendono innocui i retry nei conteggi, l'allarme guarda ogni gateway e anche i minuti vuoti, e le correzioni a posteriori passano da strumenti fatti per cambiare dati immutabili.
 
-Il prototipo costruito in fretta presenta due guasti concatenati. Il primo: un timeout sul bilanciatore induce il servizio a ritentare l'invio di una frazione dei messaggi, quindi sul topic compaiono eventi con lo stesso `event_id`. La vista che somma i messaggi in arrivo li conta due volte. Il secondo: alle 12:14 `PREPAID_IT` inizia a rifiutare circa il 92% dei pagamenti con latenza sopra i 4 secondi. L'unico allarme controlla il totale degli ordini approvati del sito, e gli altri tre gateway compensano abbastanza da non farlo scattare.
+> **Obiettivi d'esame coperti:** nessuno, lezione di contesto: il progetto riusa gli obiettivi delle lezioni precedenti, e l'ultima tabella dice dove compare ogni categoria dell'esame.
 
-> **Idea chiave:** una pipeline real-time è affidabile solo se separa tre responsabilità: l'idempotenza sull'identità dell'evento, il rollup incrementale con stati componibili e l'allarme scomposto per gateway con persistenza. Ognuna ripara un guasto diverso e nessuna sostituisce le altre.
+## Una vendita lampo, due guasti e un collaudo
 
-La lezione costruisce l'intera catena in un unico dataset sintetico e misura, a ogni passo, la differenza tra la versione ingenua e quella corretta.
+Il servizio di checkout pubblica sul topic `checkout.events.v1` un evento per ogni tentativo di pagamento: `event_id`, `order_id`, istante, gateway, esito, importo in centesimi, latenza del gateway e istante di arrivo. I gateway sono quattro, `CARD_IT`, `PAYPAL`, `PREPAID_IT` e `WALLET`, con 150 tentativi al minuto ciascuno per 30 minuti, cioè 4 × 150 × 30 = 18.000 eventi.
 
-## Quattro stadi, quattro responsabilità
+Il primo guasto è nella consegna. Kafka garantisce *at-least-once*: un messaggio può arrivare più di una volta, e dopo un timeout il connettore ha rimandato circa il 9% degli eventi. Il secondo è nel gateway: dalle 12:14 `PREPAID_IT` rifiuta circa il 92% dei pagamenti con latenze sopra i 4 secondi, mentre gli altri tre gateway continuano a lavorare. Nel file c'è anche una sorpresa che il QA confessa solo a vendita finita: 30 pagamenti di prova da 1 euro lanciati in produzione alle 12:05 su `CARD_IT`.
 
-Una pipeline end-to-end per questo caso ha quattro stadi accoppiati ma con responsabilità distinte.
+Il collaudo carica il file come se arrivasse dal topic, in modo che ogni vista materializzata scatti come scatterebbe in produzione, e a ogni passo confronta la versione ingenua con quella corretta.
 
 ```mermaid
 flowchart LR
-    P["Checkout (produce eventi con event_id)"] --> K["Kafka: checkout.events.v1 (at-least-once)"]
-    K -->|"lotti ogni 1-2 s"| R["checkout_events_raw (MergeTree)"]
-    R -->|"MV con stati uniqExact"| U["checkout_rollup_1m (AggregatingMergeTree)"]
-    U -->|"-Merge, minuti chiusi"| D["Dashboard (Grafana)"]
-    U -->|"tre minuti per gateway"| A["Allarme P1 con runbook"]
+    F["Export del topic (CSV)"] -->|"INSERT … SELECT con trasformazioni"| R["events_raw (MergeTree, indice minmax)"]
+    R -->|"vista ingenua: count e sum"| B["rollup_ingenuo (SummingMergeTree)"]
+    R -->|"vista con stati uniqExact"| U["rollup_1m (AggregatingMergeTree)"]
+    R -->|"vista senza aggregazione"| P["pagamenti (ReplacingMergeTree)"]
+    U --> D["Dashboard e allarme per gateway"]
+    G["gateway_dict (dizionario)"] --> D
+    P -->|"FINAL"| C["Ricavi esatti"]
 ```
 
-Il primo stadio è il trasporto. I produttori scrivono su un topic Kafka e la consegna è *at-least-once*: un messaggio può arrivare più di una volta. L'identità dell'evento, cioè `event_id`, è l'unico strumento per riconoscere i doppioni a valle.
+Le tre frecce che escono da `events_raw` sono tre viste materializzate sulla stessa tabella. Ognuna riceve gli stessi blocchi inseriti, doppioni compresi: la differenza la fa che cosa scrivono e in quale motore.
 
-Il secondo stadio è la tabella raw, che conserva gli eventi come sono arrivati, doppioni compresi. Il terzo è il rollup per minuto e gateway: una vista materializzata scrive stati binari e non numeri finiti, così le finestre larghe si ottengono fondendo stati. Il quarto stadio sono dashboard e allarme, che leggono solo il rollup e solo i minuti chiusi.
+## Lo schema: tipi, chiave, un indice e un dizionario
 
-La scelta di fondo è che la deduplica non può affidarsi ai merge della raw. Una vista materializzata si attiva su ogni blocco inserito, prima di qualsiasi merge: se lo stesso evento arriva in due blocchi, la vista lo vede due volte. Lo stato `uniqExact` risolve questo problema perché è un insieme di identificatori, non un contatore.
+La query che conta durante la vendita è sempre la stessa: un gateway, un intervallo di minuti. La chiave di ordinamento parte quindi da `payment_gateway` e prosegue con `occurred_at`, come spiega la lezione su [MergeTree e la chiave primaria](/course/real-time-analytics/clickhouse-fondamenti). I tipi sono i più stretti che bastano: `LowCardinality(String)` per i quattro gateway, `Enum8` per l'esito, che ha due valori, `UInt16` per la latenza, che non supera qualche migliaio di millisecondi, e `Decimal(10, 2)` per gli importi.
 
-## Tre errori che il carico di picco porta a galla
+La seconda domanda, più rara, viene dall'assistenza clienti: che cosa è successo all'ordine 7777? `order_id` non sta nella chiave, ma cresce con il tempo, e il tempo è la seconda colonna della chiave: dentro ogni granulo i numeri d'ordine stanno in un intervallo stretto. È il caso in cui un [indice di salto minmax](/course/real-time-analytics/clickhouse-fondamenti#indici-di-salto-minmax-e-set-alla-prova) scarta molti granuli. Il dataset è piccolo, quindi la tabella usa granuli da 256 righe invece delle 8.192 di default, per avere abbastanza granuli da contare.
 
-Il blocco seguente crea la tabella raw e la vista ingenua che somma direttamente i messaggi. È l'implementazione che si scrive per prima, e funziona finché nessun messaggio arriva due volte.
+Il dizionario serve all'allarme: per ogni gateway dice quale turno chiamare e su quale gateway spostare il traffico. La chiave è una stringa, quindi il layout è `COMPLEX_KEY_HASHED`; con una sola colonna la chiave si può passare da sola o in una tupla, e qui la tupla rende esplicito che la chiave è composta ([dizionari](/course/real-time-analytics/dizionari)).
 
 ```sql
--- Tabella di atterraggio: eventi come arrivano da Kafka, doppioni inclusi.
-CREATE TABLE checkout_events_raw
+CREATE DATABASE checkout;
+
+-- Tipi stretti, chiave dalla query dominante (gateway, poi tempo), indice minmax per l'assistenza.
+CREATE TABLE checkout.events_raw
 (
     event_id String,
     order_id UInt64,
     occurred_at DateTime('UTC'),
     payment_gateway LowCardinality(String),
-    status LowCardinality(String),
+    status Enum8('approved' = 1, 'declined' = 2),
     amount_eur Decimal(10, 2),
-    gateway_latency_ms UInt32,
-    ingested_at DateTime('UTC')
+    gateway_latency_ms UInt16,
+    ingested_at DateTime('UTC'),
+    INDEX idx_order order_id TYPE minmax GRANULARITY 1
 )
 ENGINE = MergeTree
 PARTITION BY toYYYYMM(occurred_at)
-ORDER BY (payment_gateway, toStartOfHour(occurred_at), event_id);
+ORDER BY (payment_gateway, occurred_at)
+SETTINGS index_granularity = 256;
 
--- ERRORE 1: count e somma dentro la vista contano ogni arrivo, anche i retry.
-CREATE TABLE rollup_bad
+-- Anagrafica dei gateway: turno responsabile e gateway di riserva.
+CREATE TABLE checkout.gateway_info
+(
+    payment_gateway String,
+    owner String,
+    riserva String
+)
+ENGINE = MergeTree
+ORDER BY payment_gateway;
+
+INSERT INTO checkout.gateway_info VALUES
+    ('CARD_IT', 'turno-carte', 'PAYPAL'),
+    ('PAYPAL', 'turno-wallet', 'CARD_IT'),
+    ('PREPAID_IT', 'turno-carte', 'CARD_IT'),
+    ('WALLET', 'turno-wallet', 'PAYPAL');
+
+CREATE DICTIONARY checkout.gateway_dict
+(
+    payment_gateway String,
+    owner String DEFAULT 'piattaforma-dati',
+    riserva String DEFAULT ''
+)
+PRIMARY KEY payment_gateway
+SOURCE(CLICKHOUSE(TABLE 'gateway_info' DB 'checkout'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 300 MAX 600);
+
+SELECT dictGet('checkout.gateway_dict', ('owner', 'riserva'), tuple('PREPAID_IT')) AS instradamento;
+```
+
+Per `PREPAID_IT` il dizionario risponde turno `turno-carte` e riserva `CARD_IT`. Il `DEFAULT` di `owner` è la rete di sicurezza: un gateway nuovo, non ancora in anagrafica, finisce al team della piattaforma dati invece che a nessuno.
+
+## Le viste, create prima del primo insert
+
+Una vista materializzata incrementale è un trigger: esegue la sua query sui blocchi che entrano nella tabella sorgente e scrive il risultato nella destinazione ([viste incrementali](https://clickhouse.com/docs/materialized-view/incremental-materialized-view)). Non vede quello che c'era prima della sua creazione, quindi nel collaudo le viste nascono prima del caricamento; su una tabella già piena servirebbe un backfill ([materialized view](/course/real-time-analytics/materialized-views#il-backfill-insert--select-su-un-confine-fissato)).
+
+La prima vista è quella che si scrive per prima e che ha fatto danni alla vendita: `countIf` e `sumIf` dentro una `SummingMergeTree`. La seconda aggrega per minuto e gateway salvando stati: `uniqExactState(event_id)` è un insieme di identificativi, e un identificativo che ripassa non lo cambia. Non tutti gli stati sono insiemi: `quantileState` raccoglie i valori di latenza, e una copia rimandata pesa come un'osservazione in più. Il p95 del rollup è quindi quello delle righe arrivate, non degli eventi. La terza non aggrega affatto: copia i pagamenti approvati in una `ReplacingMergeTree`, che al merge tiene una sola riga per chiave.
+
+```sql
+-- ERRORE voluto: conteggi e somme contano ogni arrivo, anche i retry.
+CREATE TABLE checkout.rollup_ingenuo
 (
     payment_gateway LowCardinality(String),
     minuto DateTime('UTC'),
@@ -84,221 +130,445 @@ CREATE TABLE rollup_bad
 ENGINE = SummingMergeTree
 ORDER BY (payment_gateway, minuto);
 
-CREATE MATERIALIZED VIEW mv_bad TO rollup_bad AS
+CREATE MATERIALIZED VIEW checkout.mv_ingenuo TO checkout.rollup_ingenuo AS
 SELECT
     payment_gateway,
     toStartOfMinute(occurred_at) AS minuto,
     countIf(status = 'approved') AS approvati,
     sumIf(amount_eur, status = 'approved') AS ricavo_eur
-FROM checkout_events_raw
+FROM checkout.events_raw
 GROUP BY payment_gateway, minuto;
-```
 
-### Sommare i messaggi nella vista senza proteggersi dai retry
-
-Sintomo: i ricavi live sono più alti dei ricavi contabili di fine giornata. Sembra ragionevole perché la raw usa un motore che deduplica, ma la vista viene eseguita prima della deduplica su disco. Se il retry arriva cinque secondi dopo il primo invio, la vista scatta due volte e aggiunge conteggio e importo due volte. La correzione è un'identità nello stato: `uniqExactState(event_id)`.
-
-### Non separare salute tecnica e metriche di business
-
-Sintomo: gli ordini di un gateway scendono e nessuno sa dire perché. Se il rollup traccia solo approvati e ricavi, il reperibile non distingue in trenta secondi tra clienti che hanno cambiato metodo, banca in timeout o connettore fermo. Il rollup deve portare anche il tasso di rifiuto e il 95° percentile della latenza, nello stesso posto, per gateway.
-
-### Allarme sul totale del sito invece che per gateway
-
-Sintomo: un circuito perde il 90% dei pagamenti e nessuno viene avvertito. Un controllo sul totale vede una discesa, ma un picco di visite o gli altri gateway la compensano. Solo un controllo raggruppato per `payment_gateway` su tre minuti chiusi consecutivi isola il circuito rotto.
-
-## Il rollup che resiste ai retry
-
-I criteri di costruzione, in ordine:
-
-1. Il rollup è una tabella `AggregatingMergeTree` ordinata per `(payment_gateway, minuto)`.
-2. Ogni misura non additiva è uno stato: `uniqExactState(event_id)` per i tentativi, `uniqExactIfState` per approvati e rifiutati, `quantileState(0.95)` per la latenza, `avgIfState` per l'importo medio.
-3. La vista materializzata scrive nel rollup con `TO` e solo stati, mai numeri finiti.
-4. Il dataset di prova inserisce prima gli eventi e poi un secondo lotto con circa il 9% di doppioni, per simulare i retry.
-
-```sql
--- Rollup per minuto e gateway: ogni misura è uno stato componibile.
-CREATE TABLE checkout_rollup_1m
+-- Rollup per minuto e gateway: solo stati. Gli insiemi uniqExact non cambiano con i retry, il p95 sì.
+CREATE TABLE checkout.rollup_1m
 (
     payment_gateway LowCardinality(String),
     minuto DateTime('UTC'),
     tentativi_state AggregateFunction(uniqExact, String),
     approvati_state AggregateFunction(uniqExactIf, String, UInt8),
     rifiutati_state AggregateFunction(uniqExactIf, String, UInt8),
-    importo_medio_state AggregateFunction(avgIf, Float64, UInt8),
-    p95_state AggregateFunction(quantile(0.95), UInt32)
+    p95_state AggregateFunction(quantile(0.95), UInt16)
 )
 ENGINE = AggregatingMergeTree
 ORDER BY (payment_gateway, minuto);
 
-CREATE MATERIALIZED VIEW mv_checkout_rollup_1m TO checkout_rollup_1m AS
+CREATE MATERIALIZED VIEW checkout.mv_rollup_1m TO checkout.rollup_1m AS
 SELECT
     payment_gateway,
     toStartOfMinute(occurred_at) AS minuto,
     uniqExactState(event_id) AS tentativi_state,
     uniqExactIfState(event_id, status = 'approved') AS approvati_state,
     uniqExactIfState(event_id, status = 'declined') AS rifiutati_state,
-    avgIfState(toFloat64(amount_eur), status = 'approved') AS importo_medio_state,
     quantileState(0.95)(gateway_latency_ms) AS p95_state
-FROM checkout_events_raw
+FROM checkout.events_raw
 GROUP BY payment_gateway, minuto;
 
--- Sorgente sintetica: 18.000 eventi in 30 minuti, 4 gateway, 150 tentativi al minuto ciascuno.
--- Dal minuto 14 PREPAID_IT rifiuta circa il 92% dei pagamenti con latenza sopra 4 secondi.
-CREATE VIEW sorgente_eventi AS
-SELECT
-    concat('ev-', toString(n)) AS event_id,
-    n AS order_id,
-    toDateTime('2026-11-15 12:00:00', 'UTC') + intDiv(n, 600) * 60 + intDiv(n % 600, 10) AS occurred_at,
-    ['CARD_IT', 'PAYPAL', 'PREPAID_IT', 'WALLET'][1 + n % 4] AS payment_gateway,
-    if(cityHash64(n, 1) % 100 < if(payment_gateway = 'PREPAID_IT' AND intDiv(n, 600) >= 14, 92, 6), 'declined', 'approved') AS status,
-    toDecimal64(round(20 + (cityHash64(n, 3) % 8000) / 100, 2), 2) AS amount_eur,
-    toUInt32(if(payment_gateway = 'PREPAID_IT' AND intDiv(n, 600) >= 14, 4000, 200) + cityHash64(n, 2) % 300) AS gateway_latency_ms,
-    occurred_at + 1 AS ingested_at
-FROM (SELECT number AS n FROM numbers(18000));
-
--- Primo invio: tutti gli eventi. Secondo invio: i retry, circa il 9% degli stessi event_id.
-INSERT INTO checkout_events_raw SELECT * FROM sorgente_eventi;
-INSERT INTO checkout_events_raw SELECT * FROM sorgente_eventi WHERE cityHash64(order_id, 9) % 100 < 9;
-```
-
-## Il conto del danno: vista ingenua contro stati esatti
-
-Con i dati caricati il confronto si fa con poche query. Il blocco misura le righe nella raw, i conteggi delle due viste e i ricavi in tre modi.
-
-```sql
--- Raw: 19.602 righe per 18.000 eventi unici, cioè 8,9% di doppioni.
-SELECT count() AS righe_raw, uniqExact(event_id) AS eventi_unici,
-       round((count() - uniqExact(event_id)) * 100 / uniqExact(event_id), 1) AS duplicati_pct
-FROM checkout_events_raw;
-
--- Vista ingenua: 16.143 approvati e 968.010,27 euro.
-SELECT sum(approvati) AS approvati_vista_ingenua, sum(ricavo_eur) AS ricavo_ingenuo FROM rollup_bad;
-
--- Rollup con stati: 14.835 approvati unici.
-SELECT uniqExactIfMerge(approvati_state) AS approvati_unici FROM checkout_rollup_1m;
-
--- Valore contabile: deduplica sulla raw con l'ultima versione di ogni event_id.
-SELECT sum(amount_eur) AS ricavo_esatto, count() AS approvati
-FROM (
-    SELECT event_id, argMax(amount_eur, ingested_at) AS amount_eur, argMax(status, ingested_at) AS status
-    FROM checkout_events_raw GROUP BY event_id
+-- Pagamenti approvati, uno per evento dopo il merge: la copia più recente vince.
+CREATE TABLE checkout.pagamenti
+(
+    event_id String,
+    order_id UInt64,
+    occurred_at DateTime('UTC'),
+    payment_gateway LowCardinality(String),
+    amount_eur Decimal(10, 2),
+    ingested_at DateTime('UTC')
 )
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(occurred_at)
+ORDER BY (payment_gateway, occurred_at, event_id);
+
+-- Vista senza aggregazione: filtra e copia, colonne associate per nome.
+CREATE MATERIALIZED VIEW checkout.mv_pagamenti TO checkout.pagamenti AS
+SELECT event_id, order_id, occurred_at, payment_gateway, amount_eur, ingested_at
+FROM checkout.events_raw
 WHERE status = 'approved';
 
--- Stima live dal rollup: approvati unici per importo medio: 889.576,43 euro.
-SELECT round(uniqExactIfMerge(approvati_state) * avgIfMerge(importo_medio_state), 2) AS ricavo_stimato
-FROM checkout_rollup_1m;
+-- Merge fermi per osservare le tabelle prima che il server le fonda.
+SYSTEM STOP MERGES checkout.rollup_1m;
+SYSTEM STOP MERGES checkout.pagamenti;
 ```
 
-Il calcolo, passo per passo. Gli eventi unici sono 18.000 e la raw ne contiene 19.602: la differenza è 19.602 − 18.000 = 1.602 righe doppie, pari a 1.602 ÷ 18.000 = 8,9%.
+La chiave di `pagamenti` merita una riga. In una `ReplacingMergeTree` la chiave di ordinamento è l'identità della riga, e la lezione sul [CDC](/course/real-time-analytics/cdc-pattern#chiave-stabile-versione-flag) vieta di metterci colonne che cambiano. Gateway e istante di un tentativo non cambiano mai, e le copie di un retry li hanno identici: stanno nella chiave senza rompere la deduplica, e permettono di leggere un intervallo di tempo senza scorrere tutta la tabella. La versione è l'istante di arrivo, che per i retry va bene perché le copie differiscono solo per quello.
 
-La vista ingenua conta 16.143 approvati. Quelli veri sono 14.835. L'eccesso è 16.143 − 14.835 = 1.308 approvati, cioè +8,8%. Il rollup con stati restituisce 14.835, esattamente il valore corretto, perché lo stesso `event_id` entra una sola volta nell'insieme.
+## Il file della vendita, corretto mentre entra
 
-Sui ricavi, la vista ingenua mostra 968.010,27 euro e la deduplica esatta sulla raw dà 890.062,24 euro. La differenza è 968.010,27 − 890.062,24 = 77.948,03 euro, cioè +8,8%: la dashboard sovrastima di quasi 78.000 euro in mezz'ora. Sono i doppioni, non un errore di calcolo.
+L'export ha le abitudini del connettore che l'ha scritto: istanti in formato ISO con la `Z` finale, esiti in maiuscolo, importi in centesimi interi. Le correzioni stanno nel `SELECT` dell'insert, con le colonne da sistemare lette come testo dalla struttura esplicita di `file()`, la tecnica della lezione sul [caricamento da file](/course/real-time-analytics/caricare-dati-file-s3#trasformare-le-colonne-mentre-entrano). Il primo insert del blocco genera il file, così il progetto si riesegue da zero; in chDB `file()` scrive e legge nella cartella corrente, su un server solo dentro `user_files_path`.
 
-Il ricavo del rollup non è un numero esatto. `uniqExact` conta gli eventi ma non somma gli importi, quindi la stima live è approvati unici × importo medio: 14.835 × 59,96 euro circa = 889.576,43 euro. Lo scarto dal valore esatto è 889.576,43 − 890.062,24 = −485,81 euro, cioè −0,05%. Per una dashboard operativa è un errore trascurabile. Per un bilancio no, e per quello si usa la query contabile sulla raw, deduplicata per `event_id`.
+Il retry del connettore è un secondo insert dallo stesso file, limitato al 9% circa degli eventi e con un istante di arrivo di 5 secondi più tardo. I due insert di caricamento portano `async_insert = 0` perché restino due blocchi separati ([insert asincroni](/course/real-time-analytics/clickhouse-ottimizzazione)).
 
-## Dashboard sul rollup e allarme per gateway
+```sql
+-- Il file come lo scrive il connettore: ISO con Z, esito maiuscolo, importo in centesimi.
+INSERT INTO FUNCTION file('checkout_export.csv', 'CSVWithNames')
+SELECT
+    event_id, order_id,
+    formatDateTime(ts, '%Y-%m-%dT%H:%i:%SZ') AS occurred_at,
+    payment_gateway, upper(status) AS status, amount_cents, gateway_latency_ms,
+    formatDateTime(ts + 1, '%Y-%m-%dT%H:%i:%SZ') AS ingested_at
+FROM
+(
+    -- 18.000 eventi: 4 gateway, 150 al minuto ciascuno, dalle 12:00 alle 12:29.
+    -- Dal minuto 14 PREPAID_IT rifiuta circa il 92% dei pagamenti con latenza sopra 4 secondi.
+    SELECT
+        concat('ev-', toString(n)) AS event_id,
+        n AS order_id,
+        toDateTime('2026-11-15 12:00:00', 'UTC') + intDiv(n, 600) * 60 + intDiv(n % 600, 10) AS ts,
+        ['CARD_IT', 'PAYPAL', 'PREPAID_IT', 'WALLET'][1 + n % 4] AS payment_gateway,
+        if(cityHash64(n, 1) % 100 < if(payment_gateway = 'PREPAID_IT' AND intDiv(n, 600) >= 14, 92, 6), 'declined', 'approved') AS status,
+        2000 + cityHash64(n, 3) % 8000 AS amount_cents,
+        if(payment_gateway = 'PREPAID_IT' AND intDiv(n, 600) >= 14, 4000, 200) + cityHash64(n, 2) % 300 AS gateway_latency_ms
+    FROM (SELECT number AS n FROM numbers(18000))
+    UNION ALL
+    -- I 30 pagamenti di prova del QA, da 1 euro, alle 12:05 su CARD_IT.
+    SELECT
+        concat('test-', toString(number + 1)), 900001 + number,
+        toDateTime('2026-11-15 12:05:00', 'UTC') + number,
+        'CARD_IT', 'approved', 100, 180
+    FROM numbers(30)
+)
+SETTINGS engine_file_truncate_on_insert = 1;
 
-I pannelli leggono solo il rollup, con i combinatori `-Merge`, e si fermano ai minuti chiusi (`minuto < toStartOfMinute(now())`). L'allarme controlla gli ultimi tre minuti chiusi per ogni gateway. Nel blocco `adesso` è fissato alle 12:17 per rendere il risultato riproducibile.
+SELECT * FROM file('checkout_export.csv', 'CSVWithNames', 'event_id String, order_id UInt64, occurred_at String, payment_gateway String, status String, amount_cents UInt32, gateway_latency_ms UInt16, ingested_at String') LIMIT 2;
+
+-- Primo invio: tutto il file, con le colonne corrette nel SELECT.
+INSERT INTO checkout.events_raw SETTINGS async_insert = 0
+SELECT
+    event_id, order_id,
+    parseDateTimeBestEffort(occurred_at),
+    payment_gateway,
+    lower(status),
+    toDecimal64(amount_cents, 2) / 100,
+    gateway_latency_ms,
+    parseDateTimeBestEffort(ingested_at)
+FROM file('checkout_export.csv', 'CSVWithNames',
+    'event_id String, order_id UInt64, occurred_at String, payment_gateway String, status String, amount_cents UInt32, gateway_latency_ms UInt16, ingested_at String');
+
+-- Il retry del connettore: circa il 9% degli eventi, arrivati 5 secondi dopo.
+INSERT INTO checkout.events_raw SETTINGS async_insert = 0
+SELECT
+    event_id, order_id,
+    parseDateTimeBestEffort(occurred_at),
+    payment_gateway,
+    lower(status),
+    toDecimal64(amount_cents, 2) / 100,
+    gateway_latency_ms,
+    parseDateTimeBestEffort(ingested_at) + 5
+FROM file('checkout_export.csv', 'CSVWithNames',
+    'event_id String, order_id UInt64, occurred_at String, payment_gateway String, status String, amount_cents UInt32, gateway_latency_ms UInt16, ingested_at String')
+WHERE cityHash64(order_id, 9) % 100 < 9 AND startsWith(event_id, 'ev-');
+
+-- Controllo del caricamento: righe, eventi, intervallo di tempo.
+SELECT count() AS righe, uniqExact(event_id) AS eventi, min(occurred_at) AS primo, max(occurred_at) AS ultimo
+FROM checkout.events_raw;
+```
+
+Le due righe lette per prova sono, in questa esecuzione, due pagamenti del QA, con istanti come `2026-11-15T12:05:00Z`, esito `APPROVED` e importo `100`. Dopo i due insert la raw ha 19.632 righe per 18.030 eventi distinti, dalle 12:00:00 alle 12:29:59 UTC: le date non si sono spostate di fuso, perché la `Z` dice a `parseDateTimeBestEffort` che l'istante è già in UTC. `toDecimal64(amount_cents, 2) / 100` divide un decimale per un intero e conserva le due cifre: 100 centesimi diventano 1,00 euro, senza passare da un `Float64` che potrebbe arrotondare.
+
+In produzione il file è sostituito dal topic. Le due strade sono quelle note: il motore `ENGINE = Kafka` con una vista che scrive nella raw, oppure un connettore esterno che scrive a lotti. Il motore nativo non è più disarmato davanti ai messaggi rotti: `kafka_skip_broken_messages` tollera un numero di messaggi illeggibili per blocco, e `kafka_handle_error_mode` può salvare errore e messaggio grezzo in colonne virtuali (`stream`) o in `system.dead_letter_queue` ([motore Kafka](https://clickhouse.com/docs/engines/table-engines/integrations/kafka)). Un connettore esterno resta la scelta quando la lettura del topic deve scalare in modo indipendente dai nodi del database. Le regole su lotti e retry sono nella lezione sui [pattern di ingestion](/course/real-time-analytics/clickhouse-ottimizzazione).
+
+## Il conto del danno: righe, stati, ricavi e byte
+
+Con i dati caricati, tre viste hanno ricevuto gli stessi due blocchi. Il confronto si fa con poche query, tutte da rileggere numero per numero.
+
+```sql
+-- Raw: righe, eventi unici, quota di doppioni.
+SELECT count() AS righe_raw, uniqExact(event_id) AS eventi_unici,
+       round((count() - uniqExact(event_id)) * 100 / uniqExact(event_id), 1) AS duplicati_pct
+FROM checkout.events_raw;
+
+-- Vista ingenua: approvati e ricavi come li mostrava la dashboard della vendita.
+SELECT sum(approvati) AS approvati_ingenui, sum(ricavo_eur) AS ricavo_ingenuo FROM checkout.rollup_ingenuo;
+
+-- Rollup con stati: righe fisiche, chiavi distinte, approvati unici.
+SELECT count() AS righe_rollup, uniqExact(payment_gateway, minuto) AS chiavi,
+       uniqExactIfMerge(approvati_state) AS approvati_unici
+FROM checkout.rollup_1m;
+
+-- Pagamenti: prima e dopo la deduplica fatta in lettura da FINAL.
+SELECT count() AS righe, sum(amount_eur) AS ricavo FROM checkout.pagamenti;
+SELECT count() AS righe, sum(amount_eur) AS ricavo FROM checkout.pagamenti FINAL;
+
+-- La stessa serie per minuto e gateway, dalla raw e dal rollup (un thread, per misurare).
+SELECT payment_gateway, toStartOfMinute(occurred_at) AS minuto, uniqExact(event_id) AS tentativi,
+       round(uniqExactIf(event_id, status = 'declined') * 100 / tentativi, 1) AS rifiuto_pct
+FROM checkout.events_raw
+GROUP BY payment_gateway, minuto
+ORDER BY payment_gateway, minuto
+LIMIT 1
+SETTINGS max_threads = 1;
+
+SELECT payment_gateway, minuto, uniqExactMerge(tentativi_state) AS tentativi,
+       round(uniqExactIfMerge(rifiutati_state) * 100 / tentativi, 1) AS rifiuto_pct
+FROM checkout.rollup_1m
+GROUP BY payment_gateway, minuto
+ORDER BY payment_gateway, minuto
+LIMIT 1
+SETTINGS max_threads = 1;
+
+-- Il p95 del rollup contro il p95 calcolato con una copia per evento.
+SELECT countIf(r.p95 != e.p95) AS celle_diverse, count() AS celle, max(abs(r.p95 - e.p95)) AS scarto_max_ms
+FROM
+(
+    SELECT payment_gateway, minuto, quantileMerge(0.95)(p95_state) AS p95
+    FROM checkout.rollup_1m GROUP BY payment_gateway, minuto
+) AS r
+INNER JOIN
+(
+    SELECT payment_gateway, toStartOfMinute(occurred_at) AS minuto, quantile(0.95)(gateway_latency_ms) AS p95
+    FROM (SELECT * FROM checkout.events_raw LIMIT 1 BY event_id)
+    GROUP BY payment_gateway, minuto
+) AS e USING (payment_gateway, minuto);
+
+-- L'assistenza cerca un ordine: quanti granuli scarta l'indice minmax.
+SELECT count() FROM checkout.events_raw WHERE order_id = 7777 SETTINGS max_threads = 1;
+EXPLAIN indexes = 1 SELECT * FROM checkout.events_raw WHERE order_id = 7777;
+```
+
+Il calcolo, passo per passo. La raw ha 19.632 righe per 18.030 eventi unici: 19.632 − 18.030 = 1.602 righe doppie, pari a 1.602 ÷ 18.030 = 8,9%. Prima del delete delle prove i numeri includono i 30 pagamenti del QA.
+
+La vista ingenua conta 16.173 approvati, il rollup con stati 14.865: l'eccesso è 16.173 − 14.865 = 1.308 approvati, +8,8%. Sui ricavi la vista ingenua dice 968.048,92 euro, la tabella dei pagamenti letta con `FINAL` 890.100,23: la differenza è 77.948,69 euro, ancora +8,8%. In mezz'ora la dashboard della vendita sovrastimava di quasi 78.000 euro, e non per un errore di calcolo: sono i doppioni, sommati una volta per ogni arrivo.
+
+Due numeri mostrano che i motori che fondono righe vanno letti come se il merge non fosse ancora passato. Senza `FINAL` la tabella `pagamenti` ha 16.173 righe e 968.048,92 euro, esattamente come la vista ingenua: la vista senza aggregazione ha copiato anche i retry, perché una vista incrementale non sa se un evento è già passato. È il merge, o `FINAL` in lettura, a lasciarne uno per chiave. Allo stesso modo il rollup ha 240 righe per 120 chiavi, 4 gateway × 30 minuti: una per blocco inserito, finché i merge sono fermi. Ogni query sul rollup deve quindi fondere gli stati con `-Merge` e un `GROUP BY` sulla chiave, come fanno tutte quelle della pagina; un `SELECT` che prendesse le righe una per una vedrebbe, per lo stesso minuto, una riga completa e una con i soli retry.
+
+Il rollup riduce le righe molto più dei byte. La serie per minuto e gateway, che dà 150 tentativi e il 3,3% di rifiuti per `CARD_IT` alle 12:00 da entrambe le parti, legge 19.632 righe e 320.167 byte dalla raw, contro 240 righe e 97.338 byte dal rollup: 82 volte meno righe, ma solo 3,3 volte meno byte, perché gli stati esatti contengono gli identificativi. Nella lezione sulle [dashboard](/course/real-time-analytics/dashboards#lo-stesso-pannello-su-tabella-grezza-e-su-rollup), con un altro rapporto tra eventi e celle, il rollup a stati esatti leggeva più byte della tabella grezza. Prima di promettere un risparmio si misura.
+
+Il p95 è l'eccezione tra gli stati. Confrontato con quello calcolato tenendo una copia per evento, differisce in 105 celle su 120, al massimo di 13,15 millisecondi: poco, perché qui i retry sono scelti a caso. Se a essere ritentate fossero proprio le richieste lente, quelle finite in timeout, le copie spingerebbero il p95 verso l'alto. Per una latenza esatta per evento serve deduplicare prima, con `LIMIT 1 BY event_id` sulla raw o a monte dell'insert.
+
+L'indice di salto fa il suo lavoro sulla ricerca dell'assistenza: dei 76 granuli delle due parti ne restano 15, e la query legge 3.906 righe su 19.632 per trovare l'unico evento dell'ordine 7777.
+
+## Tre errori che il carico di picco porta a galla
+
+### Contare gli arrivi invece degli eventi
+
+**Sintomo:** i ricavi live superano di qualche punto quelli contabili di fine giornata. **Perché sembra ragionevole:** la raw ha un `event_id`, e si pensa che qualcuno, da qualche parte, deduplichi. Ma la vista scatta su ogni blocco prima di qualunque merge, e un retry arrivato cinque secondi dopo è un blocco come gli altri. **Correzione:** l'identità dentro lo stato, `uniqExactState(event_id)`, per i conteggi; per gli importi una tabella `ReplacingMergeTree` letta con `FINAL`, perché una somma non sa riconoscere un doppione.
+
+### Allarme sul totale del sito
+
+**Sintomo:** un gateway perde il 90% dei pagamenti e nessuno viene chiamato. **Perché sembra ragionevole:** il totale è il numero che guarda la direzione, e un guasto grave dovrebbe vedersi. Ma tre gateway sani su quattro compensano: il calo esiste, è parziale, e una soglia fissa lo manca o scatta a vuoto in altri momenti. **Correzione:** la regola raggruppa per `payment_gateway` e chiede tre minuti chiusi consecutivi, con il volume tra le condizioni.
+
+### Cercare il guasto solo nelle righe che ci sono
+
+**Sintomo:** un connettore si ferma, la dashboard mostra «nessun allarme» e il grafico finisce semplicemente prima. **Perché succede:** una query che parte dalle righe osservate non può restituire un gateway che non ha righe, e nessun `HAVING` sceglie un gruppo che non esiste. **Correzione:** la griglia dei minuti attesi per ogni gateway atteso, con un `LEFT JOIN` verso il rollup, così un minuto senza righe vale zero; è lo stesso principio della lezione sull'[anomaly detection](/course/real-time-analytics/anomaly-detection#la-query-di-rilevazione-su-mediana-mad-e-tre-minuti).
+
+## Dashboard e allarme per gateway, minuti vuoti compresi
+
+Il pannello legge il rollup e si ferma ai minuti chiusi. La prima query mostra `PREPAID_IT` attorno al guasto, la seconda quello che vede chi guarda solo il totale degli approvati. La terza è la regola ingenua sul volume, valutata alle 12:33, tre minuti dopo l'ultimo evento del file: immagina che il connettore si sia fermato alle 12:30.
 
 ```sql
 -- Dashboard: PREPAID_IT minuto per minuto attorno al guasto.
 SELECT
-    payment_gateway,
-    minuto,
+    payment_gateway, minuto,
     uniqExactMerge(tentativi_state) AS tentativi,
-    round(uniqExactIfMerge(rifiutati_state) * 100 / uniqExactMerge(tentativi_state), 1) AS rifiuto_pct,
+    round(uniqExactIfMerge(rifiutati_state) * 100 / tentativi, 1) AS rifiuto_pct,
     round(quantileMerge(0.95)(p95_state)) AS p95_ms
-FROM checkout_rollup_1m
-WHERE minuto >= toDateTime('2026-11-15 12:13:00', 'UTC')
-  AND minuto < toDateTime('2026-11-15 12:17:00', 'UTC')
-  AND payment_gateway = 'PREPAID_IT'
+FROM checkout.rollup_1m
+WHERE payment_gateway = 'PREPAID_IT'
+  AND minuto >= toDateTime('2026-11-15 12:13:00', 'UTC') AND minuto < toDateTime('2026-11-15 12:17:00', 'UTC')
 GROUP BY payment_gateway, minuto
 ORDER BY minuto;
 
--- Allarme: tre minuti chiusi critici su tre, per gateway.
--- Un minuto è critico se ha almeno 20 tentativi e (rifiuto > 25% oppure p95 > 2.500 ms).
-WITH
-    toDateTime('2026-11-15 12:17:00', 'UTC') AS adesso,
-    finestra AS
-    (
-        SELECT
-            payment_gateway,
-            minuto,
-            uniqExactMerge(tentativi_state) AS tentativi,
-            uniqExactIfMerge(rifiutati_state) * 100 / tentativi AS rifiuto_pct,
-            quantileMerge(0.95)(p95_state) AS p95_ms,
-            (tentativi >= 20 AND (rifiuto_pct > 25 OR p95_ms > 2500)) AS critico
-        FROM checkout_rollup_1m
-        WHERE minuto >= adesso - INTERVAL 3 MINUTE AND minuto < adesso
-        GROUP BY payment_gateway, minuto
-    )
-SELECT payment_gateway, countIf(critico) AS minuti_critici_su_3,
-       round(avg(rifiuto_pct), 1) AS rifiuto_medio_pct, round(max(p95_ms)) AS p95_max_ms
-FROM finestra
-GROUP BY payment_gateway
-HAVING minuti_critici_su_3 = 3;
-
--- Cosa vedrebbe un allarme sul totale: approvati al minuto su tutto il sito.
+-- Quello che vede un allarme sul totale: approvati al minuto su tutto il sito.
 SELECT minuto, uniqExactIfMerge(approvati_state) AS approvati_totali
-FROM checkout_rollup_1m
+FROM checkout.rollup_1m
 WHERE minuto >= toDateTime('2026-11-15 12:13:00', 'UTC') AND minuto < toDateTime('2026-11-15 12:17:00', 'UTC')
 GROUP BY minuto ORDER BY minuto;
+
+-- Regola ingenua sul volume alle 12:33: parte dalle righe del rollup.
+WITH toDateTime('2026-11-15 12:33:00', 'UTC') AS adesso
+SELECT payment_gateway, count() AS minuti_sotto_soglia
+FROM
+(
+    SELECT payment_gateway, minuto, uniqExactMerge(tentativi_state) AS tentativi
+    FROM checkout.rollup_1m
+    WHERE minuto >= adesso - INTERVAL 3 MINUTE AND minuto < adesso
+    GROUP BY payment_gateway, minuto
+)
+WHERE tentativi < 20
+GROUP BY payment_gateway;
 ```
 
-La prima query mostra il guasto: al minuto 12:13 `PREPAID_IT` ha un rifiuto del 7,3% e una latenza p95 di 475 millisecondi, poi dal minuto 12:14 il rifiuto sale al 91,3%, al 90,7% e al 92%, con un p95 intorno ai 4.280 millisecondi. L'allarme si accende alle 12:17, dopo tre minuti chiusi, e restituisce una sola riga: `PREPAID_IT`, tre minuti critici, rifiuto medio 91,3%, p95 massimo 4.289 millisecondi.
+Alle 12:13 `PREPAID_IT` rifiuta il 7,3% con un p95 di 475 millisecondi; dalle 12:14 il rifiuto sale al 91,3%, al 90,7% e al 92%, con un p95 tra 4.279 e 4.289 millisecondi. Gli approvati totali passano da 555 al minuto a 428, 424 e 443: un calo del 23% circa. Una soglia fissa a 300 non lo vede; una a 500 lo vedrebbe, ma non direbbe quale gateway escludere, e suonerebbe in ogni ora di traffico basso. La regola ingenua delle 12:33 non restituisce nessuna riga: il rollup non ha righe dopo le 12:29, e per lei va tutto bene.
 
-L'allarme sul totale racconta un'altra storia. Gli approvati totali passano da 555 al minuto alle 12:13 a 428, 424 e 443. È un calo, circa il 23%, ma un controllo con soglia fissa sul totale a 300 non scatta mai, e uno con soglia a 800 scatterebbe anche prima del guasto. Il danno si stima così: 555 − 428 = 127 approvati in meno al minuto, a circa 60 euro l'uno, cioè 127 × 60 = 7.620 euro al minuto. Con tre minuti di attesa sono 3 × 7.620 = 22.860 euro prima dell'allarme, che con la deviazione del traffico su un gateway di riserva evita di perdere i restanti minuti della vendita.
+Il danno della vendita si stima così: 555 − 428 = 127 approvati in meno al minuto, a circa 60 euro l'uno, il valore medio dei pagamenti approvati (890.100,23 ÷ 14.865 = 59,88). Fanno 127 × 60 = 7.620 euro al minuto, quindi 3 × 7.620 = 22.860 euro nei tre minuti che la persistenza aspetta prima di suonare. È il prezzo del rumore evitato, e va scritto nel progetto come tempo di rilevazione.
 
-Il pannello dovrebbe mostrare anche il ritardo di freschezza, `now() - max(ingested_at)`, e non solo gli ordini. Senza di esso un connettore Kafka fermo produce una serie che sembra un calo di vendite.
+La regola corretta è una vista parametrica: la stessa query si chiama con l'istante di valutazione, che in produzione l'applicazione passa come `toString(toStartOfMinute(now('UTC')))`. Il fuso conta: la vista legge il parametro come UTC, e `now()` senza argomento usa il fuso del server; in chDB, con il fuso `Europe/Berlin`, i due valori differiscono di un'ora. La griglia nasce dall'anagrafica dei gateway, tre minuti chiusi per ciascuno; il `LEFT JOIN` porta i valori del rollup, già fusi per minuto, e con `join_use_nulls = 0`, il default, un minuto senza righe arriva con zero tentativi. L'impostazione sta dentro la vista: con `join_use_nulls = 1` il minuto vuoto arriverebbe come `NULL`, nessuna condizione su `NULL` è vera e l'allarme non restituirebbe nessuna riga. Un minuto è critico se ha meno di 20 tentativi, se rifiuta più del 25% o se il p95 supera i 2.500 millisecondi. Il dizionario aggiunge turno e riserva.
 
-## Ingestione nativa o connettore esterno
+```sql
+CREATE VIEW checkout.allarme_gateway AS
+WITH toDateTime({adesso:String}, 'UTC') AS adesso
+SELECT
+    g.payment_gateway AS gateway,
+    countIf(o.tentativi < 20 OR o.rifiutati * 100 > 25 * o.tentativi OR o.p95_ms > 2500) AS minuti_critici,
+    sum(o.tentativi) AS tentativi_3m,
+    round(max(o.p95_ms)) AS p95_max_ms,
+    dictGet('checkout.gateway_dict', 'owner', tuple(gateway)) AS owner,
+    dictGet('checkout.gateway_dict', 'riserva', tuple(gateway)) AS riserva
+FROM
+(
+    -- La griglia: ogni gateway atteso, per ognuno dei tre minuti chiusi.
+    SELECT payment_gateway, adesso - toIntervalMinute(arrayJoin([1, 2, 3])) AS minuto
+    FROM checkout.gateway_info
+) AS g
+LEFT JOIN
+(
+    -- Una riga per gateway e minuto, anche se il rollup ne ha diverse non ancora fuse.
+    SELECT payment_gateway, minuto,
+           uniqExactMerge(tentativi_state) AS tentativi,
+           uniqExactIfMerge(rifiutati_state) AS rifiutati,
+           quantileMerge(0.95)(p95_state) AS p95_ms
+    FROM checkout.rollup_1m
+    WHERE minuto >= adesso - INTERVAL 3 MINUTE AND minuto < adesso
+    GROUP BY payment_gateway, minuto
+) AS o ON g.payment_gateway = o.payment_gateway AND g.minuto = o.minuto
+GROUP BY gateway
+HAVING minuti_critici = 3
+ORDER BY gateway
+SETTINGS join_use_nulls = 0;
 
-Il primo anello della pipeline, dal topic alla tabella, ha due soluzioni: il motore `ENGINE = Kafka` di ClickHouse, abbinato a una vista materializzata che scrive nella `MergeTree`, oppure un connettore esterno come Kafka Connect, Vector o Bento che scrive a lotti via interfaccia HTTP o nativa.
+SELECT * FROM checkout.allarme_gateway(adesso = '2026-11-15 12:17:00');
+SELECT * FROM checkout.allarme_gateway(adesso = '2026-11-15 12:33:00');
 
-Il criterio: **motore Kafka nativo quando il flusso è JSON o Avro già validato e vuoi zero componenti in più; connettore esterno quando servono una coda per i messaggi malformati (dead letter queue), una scala indipendente dai nodi del database o un mascheramento dei dati personali prima della scrittura.**
+-- L'impostazione nella vista vale anche se la sessione usa join_use_nulls = 1.
+SELECT count() AS righe FROM checkout.allarme_gateway(adesso = '2026-11-15 12:17:00') SETTINGS join_use_nulls = 1;
 
-L'errore tipico è usare il motore nativo senza gestire i messaggi rotti: un singolo JSON corrotto può fermare il consumo della partizione se non imposti `kafka_skip_broken_messages`. L'errore opposto è mettere in piedi un cluster di connettori per leggere un solo topic interno già validato, con un costo operativo senza beneficio.
+-- Freschezza: secondi dall'ultimo arrivo, alle 12:33.
+SELECT dateDiff('second', max(ingested_at), toDateTime('2026-11-15 12:33:00', 'UTC')) AS secondi_senza_dati
+FROM checkout.events_raw;
+```
 
-In entrambi i casi la dimensione del lotto segue la regola già vista nel modulo: raggruppare le righe, con un tempo massimo di attesa. In questo scenario 600 tentativi al minuto sono 10 al secondo, quindi un flush ogni secondo scrive lotti da circa 10 righe, cioè 60 parti al minuto, mentre un lotto da 10.000 righe richiederebbe 1.000 secondi di attesa, oltre sedici minuti. Il tempo massimo decide, e il rollup assorbe senza problemi lotti piccoli, perché ogni lotto aggiorna una sola riga per gateway e per minuto.
+Alle 12:17 esce una sola riga: `PREPAID_IT`, tre minuti critici su tre, 450 tentativi, p95 massimo 4.289 millisecondi, turno `turno-carte`, riserva `CARD_IT`. Il reperibile sa chi è di turno e dove spostare il traffico. Alle 12:33 escono tutti e quattro i gateway, con zero tentativi: la griglia ha visto il silenzio che la regola ingenua ignorava.
 
-Quello che qui resta fuori è la riconciliazione finanziaria del giorno dopo con i file di regolamento delle carte, che avviene in un processo batch separato. Per i ricavi esatti al centesimo vale la query contabile sulla raw, deduplicata per `event_id`.
+Quattro silenzi nello stesso minuto, però, non sono quattro guasti di gateway, e mandarli a `turno-carte` e `turno-wallet` sveglierebbe le persone sbagliate. La freschezza dice che l'ultimo arrivo risale a 175 secondi prima, e dice solo questo: non arrivano dati. Un checkout fermo, che non produce eventi, e un connettore fermo, che non li consegna, lasciano lo stesso `max(ingested_at)`. Per instradare serve un segnale indipendente dagli eventi di pagamento, con la regola della lezione sulle [dashboard](/course/real-time-analytics/dashboards). La regola pratica: quando tutti i gateway tacciono insieme, l'allarme per gateway si sospende e decide la regola di freschezza.
+
+## I pagamenti di prova: delete leggero e rollup da ricostruire
+
+A vendita finita il QA confessa i 30 pagamenti di prova. Vanno tolti dalla raw e dai pagamenti, e un [delete leggero](/course/real-time-analytics/delete-e-update#delete-from-una-maschera-su-_row_exists) è lo strumento giusto: maschera le righe subito e lascia ai merge la pulizia del disco. La raw non ha projection, quindi il `DELETE` non incontra il limite di `lightweight_mutation_projection_mode`. Il blocco riattiva prima i merge fermati per osservare le tabelle.
+
+```sql
+SYSTEM START MERGES checkout.rollup_1m;
+SYSTEM START MERGES checkout.pagamenti;
+
+-- Prima: le prove nella raw, e il minuto delle 12:05 di CARD_IT nel rollup.
+SELECT
+    (SELECT count() FROM checkout.events_raw WHERE startsWith(event_id, 'test-')) AS prove_raw,
+    (SELECT uniqExactMerge(tentativi_state) FROM checkout.rollup_1m
+     WHERE payment_gateway = 'CARD_IT' AND minuto = '2026-11-15 12:05:00') AS tentativi_rollup;
+
+DELETE FROM checkout.events_raw WHERE startsWith(event_id, 'test-');
+DELETE FROM checkout.pagamenti WHERE startsWith(event_id, 'test-');
+
+-- Dopo: la raw è pulita, il rollup no.
+SELECT
+    (SELECT count() FROM checkout.events_raw WHERE startsWith(event_id, 'test-')) AS prove_raw,
+    (SELECT uniqExact(event_id) FROM checkout.events_raw
+     WHERE payment_gateway = 'CARD_IT' AND toStartOfMinute(occurred_at) = '2026-11-15 12:05:00') AS tentativi_raw,
+    (SELECT uniqExactMerge(tentativi_state) FROM checkout.rollup_1m
+     WHERE payment_gateway = 'CARD_IT' AND minuto = '2026-11-15 12:05:00') AS tentativi_rollup;
+
+-- Ricostruzione del minuto: via le righe del rollup, poi gli stati ricalcolati dalla raw deduplicata.
+ALTER TABLE checkout.rollup_1m DELETE
+WHERE payment_gateway = 'CARD_IT' AND minuto = '2026-11-15 12:05:00'
+SETTINGS mutations_sync = 1;
+
+INSERT INTO checkout.rollup_1m
+SELECT
+    payment_gateway,
+    toStartOfMinute(occurred_at) AS minuto,
+    uniqExactState(event_id),
+    uniqExactIfState(event_id, status = 'approved'),
+    uniqExactIfState(event_id, status = 'declined'),
+    quantileState(0.95)(gateway_latency_ms)
+FROM
+(
+    -- Una copia per evento, così anche il p95 conta ogni tentativo una volta.
+    SELECT * FROM checkout.events_raw
+    WHERE payment_gateway = 'CARD_IT' AND toStartOfMinute(occurred_at) = '2026-11-15 12:05:00'
+    LIMIT 1 BY event_id
+)
+GROUP BY payment_gateway, minuto;
+
+SELECT uniqExactMerge(tentativi_state) AS tentativi_rollup
+FROM checkout.rollup_1m
+WHERE payment_gateway = 'CARD_IT' AND minuto = '2026-11-15 12:05:00';
+
+SELECT count() AS pagamenti, sum(amount_eur) AS ricavo FROM checkout.pagamenti FINAL;
+SELECT uniqExactIfMerge(approvati_state) AS approvati FROM checkout.rollup_1m;
+```
+
+Prima del delete la raw ha 30 righe di prova e il rollup conta 180 tentativi per `CARD_IT` alle 12:05, cioè 150 + 30. Dopo il delete la raw ne ha 0 e conta 150 tentativi in quel minuto, ma il rollup ne conta ancora 180. Non è un difetto di chDB: una vista materializzata reagisce agli insert, e un `DELETE` o un `ALTER` sulla sorgente non le arriva. Su una `AggregatingMergeTree` non si può nemmeno sottrarre uno stato, quindi la cella si ricostruisce: una mutation con `ALTER TABLE … DELETE` toglie le righe di quel minuto, e un `INSERT … SELECT` dalla raw, che ormai è pulita, riscrive gli stati. `LIMIT 1 BY event_id` tiene una copia per evento: agli stati `uniqExact` non servirebbe, al p95 sì. Dopo, il rollup dice 150.
+
+L'ordine conta. La ricostruzione va fatta su minuti chiusi e fuori dalla finestra dei retry: se un retry per le 12:05 arrivasse tra la mutation e l'insert, la vista lo scriverebbe nel rollup e l'insert lo aggiungerebbe di nuovo: gli insiemi `uniqExact` lo assorbono, il p95 e qualunque conteggio semplice lo contano due volte. Su intervalli larghi conviene ricostruire per partizione, o tenere i rollup consolidati con una vista refreshable, come suggerisce la lezione sulle [materialized view](/course/real-time-analytics/materialized-views).
+
+Alla fine i conti tornano: 14.835 pagamenti approvati per 890.070,23 euro, cioè 14.865 − 30 = 14.835 e 890.100,23 − 30 = 890.070,23, e il rollup conta gli stessi 14.835 approvati.
+
+## Le cinque categorie d'esame nel progetto
+
+Il progetto non è un esame, ma usa almeno una volta ogni categoria della [ClickHouse Certified Developer](https://clickhouse.com/learn/certification). La tabella dice dove, e quale lezione la spiega per intero.
+
+| Categoria d'esame | Dove compare nel progetto | Lezione |
+|---|---|---|
+| Modeling data | `CREATE DATABASE checkout`, tipi stretti in `events_raw`, chiave `(payment_gateway, occurred_at)`, dizionario `gateway_dict` con `dictGet` | [MergeTree](/course/real-time-analytics/clickhouse-fondamenti), [Dizionari](/course/real-time-analytics/dizionari) |
+| Inserting data | export CSV letto con `file()` e struttura esplicita, trasformazioni nel `SELECT`, retry dallo stesso file, ricostruzione del rollup con `INSERT … SELECT` dalla raw | [File e S3](/course/real-time-analytics/caricare-dati-file-s3) |
+| Analyzing data | `toStartOfMinute`, `uniqExact`, `quantile`, `countIf`, `startsWith`, serie per minuto e gateway, allarme con `HAVING` | [Funzioni](/course/real-time-analytics/funzioni-e-aggregazioni) |
+| Optimizing query performance | vista con stati su `AggregatingMergeTree`, vista senza aggregazione su `pagamenti`, indice `minmax` su `order_id` | [Materialized view](/course/real-time-analytics/materialized-views), [MergeTree](/course/real-time-analytics/clickhouse-fondamenti) |
+| Deduplication and mutations | `ReplacingMergeTree` letta con `FINAL`, `DELETE FROM` sulla raw e sui pagamenti, `ALTER TABLE … DELETE` sul rollup | [CDC](/course/real-time-analytics/cdc-pattern), [DELETE e UPDATE](/course/real-time-analytics/delete-e-update) |
+
+Restano fuori, perché il caso non li chiede, `s3()`, le projection e `CollapsingMergeTree`: la [cheat sheet](/course/real-time-analytics/cheat-sheet) ne riporta la sintassi minima con la lezione di riferimento.
 
 ## Collaudo prima del go-live
 
-1. Nel dataset di prova il 9% dei messaggi è duplicato. Quali tre numeri confronti per dimostrare che il rollup è corretto?
+1. Sul rollup del progetto, scrivi la query che restituisce per ogni gateway, a intervalli di 10 minuti tra le 12:00 e le 12:30, i tentativi distinti e il tasso di rifiuto in percentuale con un decimale, ordinata per intervallo e gateway. Che tasso di rifiuto ha `PREPAID_IT` nell'intervallo delle 12:10?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Righe nella raw contro eventi unici (19.602 contro 18.000), approvati della vista ingenua contro approvati del rollup con stati (16.143 contro 14.835) e ricavo ingenuo contro ricavo esatto sulla raw (968.010,27 contro 890.062,24 euro). Il rollup deve coincidere con gli unici, non con le righe.
+Si raggruppa sull'intervallo con `toStartOfInterval` e si fondono gli stati con `-Merge`, che restano corretti attraverso più minuti e più righe non fuse. Escono 12 righe da 1.500 tentativi. `PREPAID_IT` alle 12:10 è al 58,1%: quattro minuti normali e sei di guasto nello stesso intervallo.
+
+```sql
+SELECT
+    toStartOfInterval(minuto, INTERVAL 10 MINUTE) AS intervallo,
+    payment_gateway,
+    uniqExactMerge(tentativi_state) AS tentativi,
+    round(uniqExactIfMerge(rifiutati_state) * 100 / tentativi, 1) AS rifiuto_pct
+FROM checkout.rollup_1m
+WHERE minuto >= toDateTime('2026-11-15 12:00:00', 'UTC') AND minuto < toDateTime('2026-11-15 12:30:00', 'UTC')
+GROUP BY intervallo, payment_gateway
+ORDER BY intervallo, payment_gateway;
+```
 
 </details>
 
-2. La stima live del ricavo è approvati unici per importo medio. Quanto vale lo scarto sul dataset e quando non è accettabile?
+2. Nel collaudo il 9% dei messaggi è duplicato. Quali tre confronti dimostrano che il rollup e la tabella dei pagamenti sono corretti?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Lo scarto è 889.576,43 − 890.062,24 = −485,81 euro, cioè −0,05%. Per una dashboard operativa è accettabile. Per chiusure contabili, report ai finanziari o riconciliazioni con la banca serve il valore esatto, calcolato sulla raw deduplicata per `event_id`.
+Prima del delete delle prove: righe della raw contro eventi unici (19.632 contro 18.030), approvati della vista ingenua contro approvati del rollup a stati (16.173 contro 14.865), e ricavo ingenuo contro `sum` con `FINAL` su `pagamenti` (968.048,92 contro 890.100,23 euro). Il rollup deve coincidere con gli eventi unici, non con le righe, e `pagamenti` senza `FINAL` deve sembrare sbagliato quanto la vista ingenua finché il merge non passa.
 
 </details>
 
-3. Perché l'allarme scatta alle 12:17 e non alle 12:15, e quanto costa quell'attesa?
+3. Perché l'allarme su `PREPAID_IT` scatta alle 12:17 e non alle 12:15, e quanto costa quell'attesa?
 
 <details>
 <summary>Mostra risposta</summary>
 
-Perché richiede tre minuti chiusi consecutivi critici: 12:14, 12:15 e 12:16, e il minuto 12:17 è ancora aperto. La persistenza elimina i falsi positivi da fluttuazione. Il costo è 3 × 7.620 = 22.860 euro di vendite perse nel caso costruito, un prezzo da dichiarare nel progetto come tempo di rilevazione.
+Perché chiede tre minuti chiusi critici, 12:14, 12:15 e 12:16, e alle 12:17 il minuto delle 12:17 è ancora aperto. La persistenza toglie i falsi positivi di un minuto sfortunato. Nel caso costruito costa 3 × 7.620 = 22.860 euro di vendite perse, un prezzo da dichiarare come tempo di rilevazione.
 
 </details>
 
-4. Un collega propone di sostituire `uniqExactState` con `uniqState` per risparmiare memoria. Che cosa controlli prima di accettare?
+4. Alle 12:33 l'allarme restituisce tutti e quattro i gateway con zero tentativi e la freschezza segna 175 secondi. Chi chiami?
 
 <details>
 <summary>Mostra risposta</summary>
 
-`uniq` è approssimato, `uniqExact` conserva l'insieme degli identificatori. Con 150 tentativi per gateway al minuto la memoria dell'insieme è piccola, quindi il risparmio è modesto, e l'errore potrebbe sporcare il conteggio che vuoi usare come verità. Si confronta l'errore su un periodo reale e si accetta `uniq` solo se resta entro la tolleranza concordata e la cardinalità per cella è molto più alta.
+Non i turni dei gateway: quattro silenzi insieme indicano una causa comune a monte. La freschezza dice solo che non arrivano dati, quindi si guarda un segnale indipendente: se il ritardo del consumer cresce o i contatori del produttore salgono, la chiamata va alla piattaforma dati; se tacciono anche heartbeat e produttore, al turno checkout; senza segnali, a entrambi.
+
+</details>
+
+5. Dopo il `DELETE FROM` delle prove un collega dice che il rollup «si aggiornerà al prossimo merge». Ha ragione?
+
+<details>
+<summary>Mostra risposta</summary>
+
+No. Il merge fonde le righe del rollup, ma non sa nulla delle righe tolte dalla raw: la vista reagisce solo agli insert, e il minuto delle 12:05 resta a 180 tentativi. Si ricostruisce la cella con `ALTER TABLE … DELETE` sul rollup e un `INSERT … SELECT` dalla raw pulita, su minuti chiusi e fuori dalla finestra dei retry.
 
 </details>
