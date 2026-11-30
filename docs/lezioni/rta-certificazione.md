@@ -96,6 +96,7 @@ Decisioni:
 - Il ritardo ora si misura sulla prima copia arrivata (`min(ingested_at)`): prima `max` includeva i 4 secondi del retry (massimo 609 e 6 secondi, ora 606 e 2; p99 587 invariato).
 - Corretti: la deduplicazione non è un'idea del modello Dataflow; il budget sommava la latenza di trasporto al watermark che già la contiene; il writer Python ricalcolava `occurred_at` a ogni invio; «picco mille volte più alto» non era sostenuto da nulla.
 - Nuovo: scomposizione ritardo/duplicati (2.400 e 3.600 unici), finestre sliding con `arrayJoin` (8 finestre, somma 18.000), sessioni con `lagInFrame` (4 sessioni), cruscotto alle 19:50/19:55/19:56 con watermark di 10 minuti. Le funzioni `tumble`/`hop` non sono usate (la pagina https://clickhouse.com/docs/reference/functions/regular-functions/time-window-functions le dà come sperimentali).
+- Fix di revisione (2026-11-30): il tempo di elaborazione è l'orologio della macchina che esegue l'operatore e `ingested_at` ne fa le veci; il watermark è un istante di tempo di evento che avanza con il flusso (pagina Flink), «fine finestra più N minuti» è la forma semplificata; la correzione dell'orologio del dispositivo va in una colonna a parte (prima copia, `argMin`), fuori dalla chiave; le viste materializzate contano i retry.
 
 ### clickhouse-fondamenti
 Fonti verificate (Context7 `/clickhouse/clickhouse-docs` e clickhouse.com/docs, 2026-11-29):
