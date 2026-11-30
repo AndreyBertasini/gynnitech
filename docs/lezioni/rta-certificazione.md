@@ -39,7 +39,7 @@ Esecuzione del runner:
 wsl -e bash -c "cd /mnt/c/Users/User/Desktop/gynnitech && PYTHONPATH=~/chlib python3 docs/lezioni/strumenti/run-clickhouse-sql.py <lezione.mdx> --show"
 ```
 
-Verifica: lo stesso comando su `src/content/corso/real-time-analytics/cdc-pattern.mdx` deve uscire con 0 e stampare «3 blocchi, 29 istruzioni eseguite» e «ClickHouse 26.11.1.1 · chDB 26.11.1». Il venv `<scratchpad>/chvenv` di Windows non serve.
+Verifica: lo stesso comando su `src/content/corso/real-time-analytics/cdc-pattern.mdx` deve uscire con 0 e stampare «6 blocchi, 41 istruzioni eseguite» (dalla riscrittura del Task 8) e «ClickHouse 26.11.1.1 · chDB 26.11.1». Il venv `<scratchpad>/chvenv` di Windows non serve.
 
 Note: il README del runner dice «verificato su chDB 4.4.0 = ClickHouse 26.9.2.1»; qui gira 26.11.1.1, quindi rifare il confronto se un comportamento differisce. `cdc-pattern.mdx` passa: nessun debito da sanare nel Task 7.
 
@@ -231,7 +231,25 @@ Decisioni:
 - Fix di revisione (2026-11-30): `APPEND INCREMENTAL` (ogni refresh legge solo le righe arrivate dal precedente; una sola sorgente `MergeTree`, niente join) verificato su https://clickhouse.com/docs/reference/statements/create/view; colonna raggruppata fuori dalla chiave in `SummingMergeTree` sommata se numerica; task 3 chiede il backfill; risposta 5 limitata alle viste incrementali, con attesa della mutazione; motivo di `async_insert = 0` nella demo.
 
 ### cdc-pattern
-Fonti e decisioni: da compilare.
+Fonti verificate (clickhouse.com/docs, pagine `.md` lette il 2026-11-30, URL con HTTP 200 dopo i redirect; default letti da `system.settings`, `system.merge_tree_settings` e `system.settings_changes` di chDB 4.5.1 = ClickHouse 26.11.1.1):
+
+- `ReplacingMergeTree([ver [, is_deleted]])`: duplicati per `ORDER BY` e non `PRIMARY KEY`; deduplica solo ai merge, a un'ora non pianificabile, alcuni dati possono restare non fusi; `OPTIMIZE` da non usare come abitudine; senza `ver` vince l'ultima inserita, con `ver` la più alta, a parità l'ultima inserita; `ver` di tipo `UInt*`, `Date`, `DateTime`, `DateTime64`; `is_deleted` `UInt8`, solo insieme a `ver`; la riga di cancellazione resta dopo il merge per nascondere versioni più vecchie in ritardo; pulizia con `allow_experimental_replacing_merge_with_cleanup` e `OPTIMIZE … FINAL CLEANUP`, oppure automatica con `enable_replacing_merge_with_cleanup_for_min_age_to_force_merge`, `min_age_to_force_merge_on_partition_only`, `min_age_to_force_merge_seconds`; «eventual correctness»: https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replacingmergetree
+- Guida: mutation sconsigliate per molti piccoli cambiamenti; colonne di `ORDER BY` immutabili, chiave primaria della sorgente inclusa; `FINAL` più costoso senza filtro sulla chiave; `PREWHERE` non usato con `FINAL` se il `WHERE` non usa la chiave; partizioni con chiave immutabile e `do_not_merge_across_partitions_select_final`; condizioni per `CLEANUP` (nessuna versione vecchia dopo, repliche sincronizzate, insert fermi) e cancellazioni sotto il 10%: https://clickhouse.com/docs/concepts/features/operations/update/replacing-merge-tree
+- `FINAL` (fonde in lettura, può leggere le colonne della chiave primaria, più costoso in calcolo e memoria ma meno di `OPTIMIZE`, alternativa con un'aggregazione, impostazione `final`): https://clickhouse.com/docs/reference/statements/select/from
+- Debezium PostgreSQL: campo `op` (`c`, `u`, `d`, …), `before`/`after` (il `before` dipende da `REPLICA IDENTITY`), `lsn` nel blocco `source`: https://debezium.io/documentation/reference/stable/connectors/postgresql.html
+- `CollapsingMergeTree` ammette solo inserimento strettamente consecutivo, `VersionedCollapsingMergeTree` qualunque ordine (per il paragrafo di rimando): https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/versionedcollapsingmergetree
+- Da `system.settings_changes`: `optimize_move_to_prewhere_if_final` 0 → 1 nella 26.10 (solo condizioni sulla sola chiave di ordinamento: la guida è superata su questo punto, e la prosa lo dice); `enable_automatic_decision_for_merging_across_partitions_for_final` nuova nella 26.2 con valore 1 (espressione di partizione deterministica e colonne tutte nella chiave primaria); `async_insert` 0 → 1 nella 26.2. Valori attuali: `do_not_merge_across_partitions_select_final` 0, `final` 0, `optimize_on_insert` 1, `allow_experimental_replacing_merge_with_cleanup` 0, `enable_replacing_merge_with_cleanup_for_min_age_to_force_merge` 0, `min_age_to_force_merge_seconds` 0.
+
+Decisioni:
+
+- Tenuti dalla versione precedente: il caso d'apertura (150.000 righe e 15.052.863,68 contro 90.000 e 9.025.122,29), il conto a mano, `flusso_cdc`, `ordini_v1` con i tre errori, `ordini_v2` con `ReplacingMergeTree(_versione, _eliminato)`, la riconciliazione a due zeri, la sezione sulla riconciliazione a versione fissa, le domande su `now()` e su 130.000 contro 90.000. L'idea chiave è passata nell'intro, prima del blockquote degli obiettivi.
+- Insert delle demo con `async_insert = 0`: i numeri senza `FINAL` (130.000) dipendono dalle parti, e un server dalla 26.2 può accorpare insert piccoli. chDB non ha la coda asincrona attiva (dichiarato in prosa), quindi i numeri non cambiano.
+- Nuovo: costo di `FINAL` misurato con le statistiche del runner: conteggio completo 194.464 righe lette, filtro sulla chiave 16.384, filtro su `stato` 194.464 (20.000 spediti); `argMax` con `GROUP BY` 130.000 righe lette, stesso risultato (90.000, 9.025.122,29). Non si spiega perché il conteggio con `FINAL` legge più righe della tabella: è un dato osservato.
+- Nuovo: righe cancellate. Dopo `OPTIMIZE … FINAL` 100.000 righe di cui 10.000 cancellazioni; evento in ritardo per l'ordine 10 (versione 102 < 104) nascosto; `OPTIMIZE … FINAL CLEANUP` senza impostazione fallisce con `SUPPORT_IS_DISABLED` (osservato in chDB); dopo la pulizia 90.000 righe, l'evento in ritardo per l'ordine 20 lo resuscita: 90.001 ordini e 9.025.123,29.
+- «Replacing o Collapsing» ridotta a un paragrafo con rimando in prosa a `delete-e-update` (non ancora esistente, vedi «Link da aggiungere»); tolti gli esempi `ordini_collapsing`/`ordini_versioned`, che passano a quella lezione.
+- Verifica: task d'esame sui `clienti` (`ReplacingMergeTree(aggiornato_il, eliminato)`, `DEFAULT 0` sul flag; risultato 1 Roma, 2 Torino) e parità di versione (vince l'ultima inserita, `anna.rossi@esempio.it`), entrambi eseguiti dal runner; più due domande concettuali tenute e una nuova su `CLEANUP` notturno.
+- Prerequisito aggiunto: `clickhouse-ottimizzazione` (parti, merge, `async_insert`). `difficulty`, `title`, URL e immagine invariati; `duration` 40 → 50 min.
+- **chDB diverso dal server:** solo la coda di `async_insert`; merge, `FINAL`, `OPTIMIZE … CLEANUP`, `SYSTEM STOP/START MERGES` si comportano come da documentazione.
 
 ### delete-e-update
 Fonti e decisioni: da compilare.
@@ -253,4 +271,4 @@ Fonti e decisioni: da compilare.
 
 ## Link da aggiungere
 
-Nessuna voce aperta.
+- `cdc-pattern.mdx` → `delete-e-update`: sezione «Replacing o Collapsing», la frase «Ne parla la lezione successiva, `delete-e-update`».

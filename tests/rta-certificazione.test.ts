@@ -8,7 +8,7 @@ import { describe, expect, test } from "vitest";
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
 /** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views"];
+const RISCRITTE: string[] = ["clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -38,6 +38,7 @@ const OBIETTIVI: Record<string, string[]> = {
         "Define a materialized view that stores the result of a non-aggregation query",
         "Define a materialized view that stores the result of an aggregate function using the AggregatingMergeTree or SummingMergeTree table engines",
     ],
+    "cdc-pattern": ["Implement an efficient upsert strategy using the ReplacingMergeTree table engine"],
 };
 
 /** I 21 obiettivi pubblici dell'esame, nel testo ufficiale in inglese. */
