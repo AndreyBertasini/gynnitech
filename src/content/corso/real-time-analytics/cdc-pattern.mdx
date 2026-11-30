@@ -171,6 +171,8 @@ I criteri, in ordine di priorità:
 4. Si legge con `FINAL`, filtrando sulle colonne della chiave dove si può.
 5. Si riconcilia con la sorgente: stesso numero di righe e stesso totale.
 
+Un upsert sostituisce la riga intera. La versione che vince non eredita nulla da quella precedente: una colonna che l'insert non nomina prende il suo default, non il valore che aveva prima. Il CDC manda la riga completa (`after`) proprio per questo, e lo stesso vale per qualunque client che scrive in una `ReplacingMergeTree`.
+
 La tabella corretta, con gli stessi eventi:
 
 ```sql
@@ -195,8 +197,8 @@ INSERT INTO ordini_v2 SETTINGS async_insert = 0 SELECT * FROM flusso_cdc WHERE _
 -- Senza FINAL: 130.000 righe e 13.033.869,23, con versioni vecchie e ordini cancellati.
 SELECT count() AS righe, sum(importo) AS fatturato FROM ordini_v2;
 
--- Con FINAL: 90.000 righe e 9.025.122,29, come la sorgente.
-SELECT count() AS righe, sum(importo) AS fatturato FROM ordini_v2 FINAL;
+-- Con FINAL: 90.000 righe e 9.025.122,29, come la sorgente (un thread, per misurare le righe lette).
+SELECT count() AS righe, sum(importo) AS fatturato FROM ordini_v2 FINAL SETTINGS max_threads = 1;
 
 -- La riconciliazione con la sorgente: due zeri.
 SELECT
@@ -215,11 +217,12 @@ La lettura è reversibile: `FINAL` si può sostituire con un'altra forma di quer
 `FINAL` fonde in memoria quello che i merge non hanno ancora fuso, e può leggere anche le colonne della chiave che la query non nomina. Il suo costo dipende da quante righe deve guardare. Il blocco misura tre letture e propone l'alternativa che la documentazione suggerisce: un'aggregazione che sceglie da sola la versione più alta.
 
 ```sql
+-- Le letture misurate girano su un thread, come il conteggio con FINAL del blocco precedente.
 -- FINAL con un filtro sulla chiave: due granuli invece della tabella intera.
-SELECT stato, importo FROM ordini_v2 FINAL WHERE id_ordine = 4242;
+SELECT stato, importo FROM ordini_v2 FINAL WHERE id_ordine = 4242 SETTINGS max_threads = 1;
 
 -- FINAL con un filtro su una colonna fuori dalla chiave: legge tutto come senza filtro.
-SELECT count() AS spediti FROM ordini_v2 FINAL WHERE stato = 'spedito';
+SELECT count() AS spediti FROM ordini_v2 FINAL WHERE stato = 'spedito' SETTINGS max_threads = 1;
 
 -- FINAL come impostazione: vale per tutte le tabelle della query.
 SELECT count() AS righe FROM ordini_v2 WHERE id_ordine = 4242 SETTINGS final = 1;
@@ -235,12 +238,13 @@ FROM
     FROM ordini_v2
     GROUP BY id_ordine
 )
-WHERE eliminato = 0;
+WHERE eliminato = 0
+SETTINGS max_threads = 1;
 ```
 
-Le statistiche del runner dicono quanto pesa il filtro. Il conteggio completo con `FINAL` del blocco precedente legge 194.464 righe. Con `WHERE id_ordine = 4242` ne legge 16.384, cioè due granuli da 8.192: 194.464 ÷ 16.384 = 11,9 volte in meno. Con `WHERE stato = 'spedito'` torna a 194.464, e la risposta è 20.000 ordini spediti: il filtro su una colonna fuori dalla chiave non viene spostato in `PREWHERE`, quindi non riduce la lettura. Dalla 26.10 `optimize_move_to_prewhere_if_final` vale 1 e porta in `PREWHERE` le condizioni sulla sola chiave di ordinamento; la guida a `ReplacingMergeTree` dice ancora che con `FINAL` il `PREWHERE` non si usa, e per le colonne fuori dalla chiave resta vero.
+Le statistiche del runner dicono quanto pesa il filtro. Le letture misurate girano con `max_threads = 1`, perché con `FINAL` eseguito in parallelo il motore rilegge alcune righe e il conteggio cresce con i thread: in chDB, sulla stessa tabella, il conteggio completo passa da 130.000 righe lette con un thread a 194.464 con otto. Con un thread il conteggio completo con `FINAL` del blocco precedente legge 130.000 righe, cioè la tabella intera. Con `WHERE id_ordine = 4242` ne legge 16.384, cioè due granuli da 8.192: 130.000 ÷ 16.384 = 7,9 volte in meno. Con `WHERE stato = 'spedito'` torna a 130.000, e la risposta è 20.000 ordini spediti: `stato` non sta nella chiave di ordinamento, quindi l'indice primario non può scartare granuli e il filtro non riduce la lettura. Dalla 26.10 `optimize_move_to_prewhere_if_final` vale 1 e porta in `PREWHERE` le condizioni sulla sola chiave di ordinamento; la guida a `ReplacingMergeTree` dice ancora che con `FINAL` il `PREWHERE` non si usa, e per le colonne fuori dalla chiave resta vero.
 
-La versione con `argMax` restituisce gli stessi 90.000 ordini e 9.025.122,29 euro leggendo 130.000 righe, cioè la tabella una volta sola. È la forma da usare quando la query aggrega comunque per chiave, oppure quando si vuole scegliere esplicitamente che cosa significa «ultima versione». Il prezzo è la scrittura: un `argMax` per ogni colonna e il filtro sul flag, che `FINAL` applica da solo.
+La versione con `argMax` restituisce gli stessi 90.000 ordini e 9.025.122,29 euro e legge anch'essa 130.000 righe: sulla lettura non c'è vantaggio, la tabella va scorsa tutta in entrambi i casi. È la forma da usare quando la query aggrega comunque per chiave, oppure quando si vuole scegliere esplicitamente che cosa significa «ultima versione». Il prezzo è la scrittura: un `argMax` per ogni colonna e il filtro sul flag, che `FINAL` applica da solo. E c'è una differenza a parità di versione: `ReplacingMergeTree` tiene l'ultima riga inserita, mentre per [argMax](https://clickhouse.com/docs/reference/functions/aggregate-functions/argMax) la scelta tra più righe con lo stesso massimo non è deterministica, quindi due `argMax` separati possono prendere i valori da righe diverse. Se le versioni possono ripetersi, si prendono le colonne insieme con un solo `argMax(tuple(importo, _eliminato), _versione)`, oppure si rende la versione unica.
 
 Le partizioni sono l'altra leva. I merge avvengono dentro una partizione, e se la chiave di partizione non cambia mai per una riga, tutte le versioni di quella riga finiscono nella stessa partizione. Allora `FINAL` può fondere ogni partizione per conto suo, in parallelo: è ciò che chiede l'impostazione `do_not_merge_across_partitions_select_final = 1`. Nella 26.11 vale 0, ma `enable_automatic_decision_for_merging_across_partitions_for_final`, introdotta nella 26.2 con valore 1, attiva l'ottimizzazione da sola quando l'espressione di partizione è deterministica e le sue colonne stanno tutte nella chiave primaria (valori letti da `system.settings` e `system.settings_changes` di chDB). Partizionare per una colonna che cambia, come lo stato, rompe tutto: due versioni della stessa riga in partizioni diverse non vengono mai fuse dai merge, e `FINAL` le tratta come righe distinte appena si attiva la fusione per partizione.
 
@@ -330,18 +334,22 @@ SELECT id_cliente, email, citta FROM clienti FINAL ORDER BY id_cliente;
 
 </details>
 
-2. Il cliente 1 cambia email due volte e il CRM manda entrambe le righe con lo stesso `aggiornato_il`, in due insert successivi. Quale email resta, e come lo verifichi?
+2. Il cliente 1 cambia email due volte e il CRM manda entrambe le righe con lo stesso `aggiornato_il`, in due insert successivi. Poi un altro sistema invia per lo stesso cliente solo la città nuova, Firenze, alle 13:00. Quale email resta dopo ciascun passo, e come lo verifichi?
 
 <details>
 <summary>Mostra risposta</summary>
 
-A parità di versione vince l'ultima riga inserita, come dice la pagina del motore: resta la seconda email. La verifica con `FINAL` restituisce `anna.rossi@esempio.it`. È un comportamento su cui conviene non contare: se due modifiche possono cadere nello stesso secondo, serve una versione più fine, un `DateTime64` o la posizione nel log.
+A parità di versione vince l'ultima riga inserita, come dice la pagina del motore: resta la seconda email. La verifica con `FINAL` restituisce `anna.rossi@esempio.it`. È un comportamento su cui conviene non contare: se due modifiche possono cadere nello stesso secondo, serve una versione più fine, un `DateTime64` o la posizione nel log. Dopo l'insert con la sola città, invece, l'email è vuota: la riga delle 13:00 vince intera e la colonna non nominata prende il default di `String`, la stringa vuota. Chi aggiorna una `ReplacingMergeTree` deve mandare tutte le colonne.
 
 ```sql
 INSERT INTO clienti (id_cliente, email, citta, aggiornato_il) VALUES (1, 'anna.r@esempio.it', 'Roma', '2026-11-29 12:00:00');
 INSERT INTO clienti (id_cliente, email, citta, aggiornato_il) VALUES (1, 'anna.rossi@esempio.it', 'Roma', '2026-11-29 12:00:00');
 
 SELECT email FROM clienti FINAL WHERE id_cliente = 1;
+
+INSERT INTO clienti (id_cliente, citta, aggiornato_il) VALUES (1, 'Firenze', '2026-11-29 13:00:00');
+
+SELECT email, citta FROM clienti FINAL WHERE id_cliente = 1;
 ```
 
 </details>
