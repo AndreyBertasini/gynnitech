@@ -224,3 +224,11 @@ export const CH_GUIDE_POSTS: Array<{ slug: string; label: string }> = [
   { slug: 'implementare-clickhouse-in-azienda', label: 'Implementare ClickHouse in azienda' },
   { slug: 'clickhouse-marketing-analytics', label: 'ClickHouse per il marketing analytics' },
 ];
+
+/** Briciole di pane di una pagina del polo (usate da ChLayout e ChHero). */
+export function chCrumbs(page: ChPage): Array<{ name: string; path: string }> {
+  const hub = chPage(CH_HUB_PATH);
+  if (page.path === CH_HUB_PATH) return [{ name: 'Home', path: '/' }, { name: hub.label, path: hub.path }];
+  if (page.path === CH_LANDING_PATH) return [{ name: 'Home', path: '/' }, { name: 'Consulenza ClickHouse', path: page.path }];
+  return [{ name: 'Home', path: '/' }, { name: hub.label, path: hub.path }, { name: page.label, path: page.path }];
+}
