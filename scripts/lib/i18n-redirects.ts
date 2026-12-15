@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import matter from 'gray-matter';
-import { enBlogSlug, isEnPublished, type EnBlogData } from '../../src/lib/i18n-rules';
+import { EN_STATIC_PAGES, enBlogSlug, isEnPublished, type EnBlogData } from '../../src/lib/i18n-rules';
 
 export type EnBlogRecord = { itSlug: string; data: EnBlogData };
 export type RedirectRule = { from: string; to: string };
@@ -50,6 +50,7 @@ export const buildI18nRedirects = (posts: EnBlogRecord[], italianTopLevel: strin
   rules.push({ from: '/en/course', to: '/course/' }, { from: '/en/course/*', to: '/course/:splat' });
   for (const page of italianTopLevel) {
     if (page === 'blog' || page === 'course' || page === 'en') continue;
+    if (EN_STATIC_PAGES.some((p) => p.en === `/en/${page}/`)) continue; // esiste la pagina inglese vera
     rules.push(...both(`/en/${page}`, `/${page}/`));
   }
   return rules;
