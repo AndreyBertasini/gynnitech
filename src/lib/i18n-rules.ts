@@ -19,3 +19,12 @@ export const itBlogPath = (itSlug: string) => `/blog/${itSlug}/`;
 export const enBlogPath = (itSlug: string, data: EnBlogData) => `/en/blog/${enBlogSlug(itSlug, data)}/`;
 
 export type Alternates = { it: string; en: string };
+
+/**
+ * Pagine statiche con una vera traduzione inglese scritta a mano: pagina IT -> pagina EN.
+ * Una pagina entra qui solo insieme al suo file in src/pages/en/. Sitemap, selettore lingua e
+ * 301 (che non devono coprirla) leggono questa lista.
+ */
+export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: string }> = [
+  { it: '/about/', en: '/en/about/', source: 'src/pages/en/about.astro' },
+];

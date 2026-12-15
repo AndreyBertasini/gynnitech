@@ -24,7 +24,8 @@ describe('buildI18nRedirects', () => {
   it('reindirizza corso e pagine statiche EN verso l’italiano', () => {
     const rules = buildI18nRedirects([], ['about', 'glossario', 'blog', 'course'], it_);
     expect(find(rules, '/en/course/*')).toBe('/course/:splat');
-    expect(find(rules, '/en/about/')).toBe('/about/');
+    expect(find(rules, '/en/about/')).toBeUndefined(); // ora esiste la pagina inglese vera
+    expect(find(rules, '/en/glossario/')).toBe('/glossario/');
     expect(find(rules, '/en/')).toBe('/');
     expect(find(rules, '/en/blog/')).toBe('/blog/');
   });
@@ -43,5 +44,13 @@ describe('orderStaticFirst', () => {
     const rules = out.split('\n').filter((l) => l && !l.startsWith('#'));
     expect(rules).toEqual(['/a /x 301', '/b /z 301', '/c/* /y/:splat 301', '/p/:id /q 301']);
     expect(out).toContain('# nota');
+  });
+});
+
+describe('pagine inglesi vere', () => {
+  it('non genera il 301 per /en/about/ (esiste la traduzione) ma lo genera per le altre pagine', () => {
+    const rules = buildI18nRedirects([], ['about', 'contact'], new Set());
+    expect(rules.some((r) => r.from.startsWith('/en/about'))).toBe(false);
+    expect(rules.some((r) => r.from === '/en/contact')).toBe(true);
   });
 });

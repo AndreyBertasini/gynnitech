@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { getCollection, type CollectionEntry } from 'astro:content';
 import { SITE_URL } from '../consts';
 import { getPublishedEnPosts } from './i18n-pages';
+import { EN_STATIC_PAGES } from './i18n-rules';
 import { isLessonIndexable, isPostIndexable } from './indexability';
 import { glossaryTerms, termPath } from './glossary';
 import { CH_PAGES } from './clickhouse-hub';
@@ -92,10 +93,11 @@ export const italianSitemapEntries = async (): Promise<SitemapEntry[]> => {
 };
 
 export const englishSitemapEntries = async (): Promise<SitemapEntry[]> => {
+  const pages = EN_STATIC_PAGES.map((page) => ({ path: page.en, lastmod: gitDate(page.source) }));
   const published = await getPublishedEnPosts();
-  if (published.length === 0) return [];
+  if (published.length === 0) return pages;
   const posts = published.map(({ post, enPath }) => ({ path: enPath, lastmod: blogDate(post) }));
-  return [{ path: '/en/blog/', lastmod: latest(posts.map((p) => p.lastmod)) }, ...posts];
+  return [...pages, { path: '/en/blog/', lastmod: latest(posts.map((p) => p.lastmod)) }, ...posts];
 };
 
 const escapeXml = (value: string) =>

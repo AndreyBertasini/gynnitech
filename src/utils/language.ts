@@ -1,3 +1,5 @@
+import { EN_STATIC_PAGES } from '../lib/i18n-rules';
+
 export type SiteLanguage = 'it' | 'en';
 
 const EN_PREFIX = '/en';
@@ -18,7 +20,10 @@ export const withEnglishPrefix = (pathname: string) => {
 
 // Solo il blog ha una versione inglese (articoli con traduzione rivista): il resto del sito
 // è italiano e i link /en/<altro> risponderebbero 301. Dalle pagine EN puntiamo all'italiano.
-const hasEnglishSection = (pathname: string) => /^\/blog(\/|$)/.test(stripEnglishPrefix(pathname));
+const hasEnglishSection = (pathname: string) => {
+  const path = stripEnglishPrefix(pathname);
+  return /^\/blog(\/|$)/.test(path) || EN_STATIC_PAGES.some((page) => page.it === (path.endsWith('/') ? path : `${path}/`));
+};
 
 export const localizedPath = (pathname: string, language: SiteLanguage) =>
   language === 'en' && hasEnglishSection(pathname) ? withEnglishPrefix(pathname) : stripEnglishPrefix(pathname);
