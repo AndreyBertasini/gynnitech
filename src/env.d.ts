@@ -45,12 +45,17 @@ type GinnyTechGtag = {
   (command: 'consent', action: 'default' | 'update', consent: GoogleConsentState): void;
   (command: 'js', date: Date): void;
   (command: 'config', measurementId: string): void;
+  (command: 'event', name: string, params?: Record<string, string | number | boolean>): void;
 };
 
 interface Window {
   dataLayer?: unknown[];
   gtag?: GinnyTechGtag;
   __ginnytechGaLoaded?: boolean;
+  /** Eventi GA4 raccolti dopo il consenso ma prima che GA parta (idle, fino a ~3 s). Massimo 20. */
+  __ginnytechEventQueue?: Array<[string, Record<string, string | number | boolean>]>;
+  /** Il listener dei click (src/scripts/track-clicks.ts) è già registrato: evita il doppio conteggio. */
+  __ginnytechTrackClicks?: boolean;
   ginnytechOpenCookiePreferences?: () => void;
 }
 

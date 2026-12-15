@@ -67,12 +67,22 @@ export const formatBytes = (bytes: number) => {
   return `${bytes} B`;
 };
 
+const KNOWN_SECTIONS = ['parts', 'merges', 'mutations', 'queries'];
+const recognisedRows = (rows: Row[]) =>
+  rows.filter((r) => typeof r.section === 'string' && KNOWN_SECTIONS.includes(r.section as string));
+
+/**
+ * Vero se l'input contiene almeno una riga di una sezione nota: l'analisi ha lavorato su dati veri.
+ * Un esito «nessuna anomalia» su dati riconosciuti è un'analisi riuscita; «nessun dato riconosciuto» no.
+ * Solo un booleano, nulla del contenuto: serve a decidere se contare l'analisi come completata.
+ */
+export const hasRecognisedData = (text: string): boolean => recognisedRows(parseRows(text).rows).length > 0;
+
 export const analyze = (text: string): Finding[] => {
   const { rows, skipped } = parseRows(text);
   const out: Finding[] = [];
   const T = THRESHOLDS;
-  const KNOWN = ['parts', 'merges', 'mutations', 'queries'];
-  const recognised = rows.filter((r) => typeof r.section === 'string' && KNOWN.includes(r.section as string));
+  const recognised = recognisedRows(rows);
 
   if (recognised.length === 0) {
     return [

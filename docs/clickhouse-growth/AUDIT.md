@@ -4,7 +4,7 @@ Metodo: lettura del repository, richieste HTTP al sito pubblico (`curl`), build 
 Non erano disponibili: Google Search Console, Bing Webmaster Tools, Analytics, PageSpeed/CrUX (host non raggiungibile dall'ambiente). Dove manca il dato, è scritto.
 
 ## Stack
-Astro 5 + Starlight, contenuti MDX in content collections, deploy statico su Cloudflare Pages (`wrangler.toml`), redirect in `public/_redirects`, sitemap generate dalle collection (`src/lib/sitemap-entries.ts`), gate di build `check:i18n-seo` e `check:content-seo`.
+Astro 7 + Starlight, contenuti MDX in content collections, deploy statico su Cloudflare Pages (`wrangler.toml`), redirect in `public/_redirects`, sitemap generate dalle collection (`src/lib/sitemap-entries.ts`), gate di build `check:i18n-seo` e `check:content-seo`.
 
 ## Problemi riprodotti sul sito pubblico
 

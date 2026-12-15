@@ -1,3 +1,31 @@
+# Changelog — Fetta 1, conversione P0 (branch `claude/fetta-1-conversione-p0-179732831328454`, 15 dicembre 2026)
+
+## Aggiunto
+- Home a doppio percorso: hero con due CTA («Esplora il corso gratuito», «Consulenza ClickHouse») e credenziali con link, più la sezione «Per le aziende» tra hero e moduli (`src/components/home/BusinessSection.astro`: cinque card dai servizi del registro, tre strumenti gratuiti, link alla landing).
+- Blocco contestuale «Per le aziende» in fondo a 22 lezioni, da una mappa centrale curata (`src/lib/commercial-paths.ts`, componente `src/components/CommercialBlock.astro`, esportazione `docs/clickhouse-growth/INTERNAL_LINKING_MAP.csv` con `npm run docs:linking-map`). Un solo blocco per lezione, fuori da Pagefind e dal twin Markdown.
+- Eventi GA4 di conversione, solo con consenso e senza dati personali: `home_path_click`, `course_to_service_click`, `booking_clicked`, `email_prepared`, `health_check_started`, `health_check_completed`, `cost_calculator_completed`, `report_downloaded` (`src/lib/tracking.ts`, listener delegato `src/scripts/track-clicks.ts`, coda per gli eventi che precedono l'avvio di GA). Tabella e limiti in `ANALYTICS_PLAN.md`.
+- Report di audit ripetibile: `npm run audit:report` scrive JSON, CSV e Markdown in `reports/site-audit/` (ignorata da git), con link in ingresso totali e contestuali, profondità, orfane, duplicati e invarianti commerciali (`scripts/lib/site-audit-report.ts`, `scripts/audit-report.ts`).
+- CI: passo `npm run audit:report -- --strict` dopo il build e upload dell'artefatto `site-audit` (`.github/workflows/quality.yml`).
+- Test: `tests/tracking.test.ts`, `tests/tracking-wiring.test.ts`, `tests/commercial-paths.test.ts`, `tests/home-guard.test.ts`, `tests/site-audit-report.test.ts`; in `tests/clickhouse-health.test.ts` il test di `hasRecognisedData`. In tutto la suite passa da 32 file e 1361 test a 37 file e 1538 test.
+- Documentazione: `CURRENT_STATE.md`, `ANALYTICS_PLAN.md`, `QA_REPORT.md`, `qa/*.png` (8 screenshot).
+
+## Modificato
+- `src/pages/index.astro`: nuovo hero (riga sopra il titolo, `<h1>` «Data Engineering, Marketing Analytics e ClickHouse», sottotitolo, CTA, credenziali). `<title>`, description e keywords restano identici.
+- `src/utils/analytics.ts`: `trackEvent` accoda (massimo 20) gli eventi arrivati con il consenso salvato ma prima che GA parta; `src/components/GoogleAnalytics.astro` li svuota dopo `gtag('config')`. Vale anche per gli eventi del corso già esistenti (`quiz_submit`, `sql_run`, `lesson_complete`), che prima in quel momento venivano scartati.
+- `src/layouts/Layout.astro` (carica il listener), `src/components/clickhouse/ChLayout.astro`, `ChContactForm.astro`, `src/pages/clickhouse/health-check.astro`, `costi.astro`, `src/components/Footer.astro`: attributi `data-track-*` e chiamate `track(...)`.
+- `src/pages/course/[module]/[slug].astro`: inserisce il blocco dopo «Approfondisci sul blog».
+- `src/lib/clickhouse-health.ts`: `hasRecognisedData` (stessa lista di sezioni di `analyze`), usata per `health_check_completed`.
+- `src/styles/custom.css`, `package.json` (script `audit:report`, `docs:linking-map`), `.gitignore` (`/reports/`).
+- `docs/clickhouse-growth/AUDIT.md`: «Astro 5» corretto in «Astro 7» (`package.json` ha `^7.3.8`).
+
+## Rimosso
+- Dalla home: il vecchio sottotitolo («Marketing e Data Engineering nello stesso percorso…») e la CTA «Inizia a studiare ora». Nessun file MDX di lezione toccato, nessun `dateModified` cambiato.
+
+## Rollback
+`git revert` del merge commit della PR: nessuna migrazione di dati, nessun servizio esterno, nessuna dipendenza nuova. Per spegnere solo i blocchi nelle lezioni basta svuotare `COMMERCIAL_PATHS` in `src/lib/commercial-paths.ts`; il template non li rende più (`commercialPathFor` non trova voci). Provato solo sui test: con `COMMERCIAL_PATHS` vuoto, `npx vitest run tests/commercial-paths.test.ts` dà 3 test falliti su 8 («la mappa ha almeno 20 voci», «commercialPathFor risolve per id della lezione», «il file in docs coincide con la mappa»: il CSV si rigenera con `npm run docs:linking-map`) e vanno adattati; il file è stato poi ripristinato. Non provato: le altre suite e `npm run audit:report` con la mappa vuota (che legge la stessa mappa e dovrebbe smettere di richiedere i blocchi). Gli eventi non partono senza consenso; per fermarli del tutto si toglie l'import di `src/scripts/track-clicks.ts` da `src/layouts/Layout.astro` (non provato: ci si aspetta che i test di aggancio in `tests/tracking-wiring.test.ts` falliscano e vadano aggiornati).
+
+---
+
 # Changelog — ClickHouse growth (branch `claude/clickhouse-growth`, 15 dicembre 2026)
 
 ## Aggiunto
