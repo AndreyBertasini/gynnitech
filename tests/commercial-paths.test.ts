@@ -14,6 +14,9 @@ import { sanitizeParams } from "../src/lib/tracking";
 const courseRoot = path.resolve("src/content/corso");
 const csvPath = path.resolve("docs/clickhouse-growth/INTERNAL_LINKING_MAP.csv");
 
+/** Superlativi e promesse vietati nei testi. `100\s?%` sta fuori dal `\b(...)\b` perché `%` non è un carattere di parola. */
+const BANNED_WORDS = /\b(migliore|migliori|numero uno|leader|garantit\w*)\b|100\s?%/i;
+
 describe("Mappa commerciale lezione → servizio", () => {
     test("la mappa ha almeno 20 voci", () => {
         expect(COMMERCIAL_PATHS.length).toBeGreaterThanOrEqual(20);
@@ -62,7 +65,21 @@ describe("Mappa commerciale lezione → servizio", () => {
         expect(entry.text.length).toBeGreaterThanOrEqual(40);
         expect(entry.text.length).toBeLessThanOrEqual(240);
         expect(entry.text.endsWith(".")).toBe(true);
-        expect(entry.text).not.toMatch(/\b(migliore|numero uno|leader|garantit\w*|100%)\b/i);
+        expect(entry.text).not.toMatch(BANNED_WORDS);
+    });
+
+    test("il controllo sulle parole vietate riconosce superlativi e promesse", () => {
+        for (const banned of [
+            "il migliore",
+            "i migliori",
+            "risultati garantiti",
+            "Il 100% dei casi",
+            "Copre il 100%",
+            "Copre il 100% ",
+        ]) {
+            expect(BANNED_WORDS.test(banned), banned).toBe(true);
+        }
+        expect(BANNED_WORDS.test("Una guida pratica per il merge delle parti.")).toBe(false);
     });
 
     test.each(COMMERCIAL_PATHS)("la voce $lesson produce parametri evento validi", (entry) => {
