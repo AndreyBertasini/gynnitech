@@ -54,6 +54,8 @@ interface Window {
   __ginnytechGaLoaded?: boolean;
   /** Eventi GA4 raccolti dopo il consenso ma prima che GA parta (idle, fino a ~3 s). Massimo 20. */
   __ginnytechEventQueue?: Array<[string, Record<string, string | number | boolean>]>;
+  /** Il listener dei click (src/scripts/track-clicks.ts) è già registrato: evita il doppio conteggio. */
+  __ginnytechTrackClicks?: boolean;
   ginnytechOpenCookiePreferences?: () => void;
 }
 
