@@ -71,7 +71,8 @@ export const analyze = (text: string): Finding[] => {
   const { rows, skipped } = parseRows(text);
   const out: Finding[] = [];
   const T = THRESHOLDS;
-  const recognised = rows.filter((r) => typeof r.section === 'string');
+  const KNOWN = ['parts', 'merges', 'mutations', 'queries'];
+  const recognised = rows.filter((r) => typeof r.section === 'string' && KNOWN.includes(r.section as string));
 
   if (recognised.length === 0) {
     return [
@@ -161,7 +162,8 @@ export const analyze = (text: string): Finding[] => {
         detail: 'Una mutazione che fallisce resta in coda e può bloccare quelle successive.',
         action: 'Leggi latest_fail_reason in system.mutations e correggi la causa, oppure annulla la mutazione con KILL MUTATION.',
       });
-    } else if (num(r.pending) > 0 && num(r.oldest_age_seconds) >= T.mutationOldSeconds) {
+    }
+    if (num(r.pending) > 0 && num(r.oldest_age_seconds) >= T.mutationOldSeconds) {
       out.push({
         severity: 'attenzione',
         area: 'mutazioni',

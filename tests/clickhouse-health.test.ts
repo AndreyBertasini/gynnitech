@@ -44,3 +44,14 @@ describe('clickhouse health check', () => {
     expect(analyze('{"foo":1}')[0].title).toMatch(/Nessun dato riconosciuto/);
   });
 });
+
+describe('clickhouse health check: casi limite', () => {
+  it('righe con sezione sconosciuta non producono un falso "nessuna anomalia"', () => {
+    expect(analyze('{"section":"version","v":"26.1"}')[0].title).toMatch(/Nessun dato riconosciuto/);
+  });
+
+  it('mutazioni fallite e vecchie compaiono entrambe', () => {
+    const f = analyze('{"section":"mutations","pending":3,"oldest_age_seconds":9000,"failing":1}');
+    expect(f.filter((x) => x.area === 'mutazioni')).toHaveLength(2);
+  });
+});

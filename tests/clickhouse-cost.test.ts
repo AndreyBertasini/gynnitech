@@ -12,6 +12,17 @@ describe('clickhouse cost model', () => {
     expect(r.months[11].storedCompressedTb.prudent).toBeGreaterThan(r.months[11].storedCompressedTb.optimistic);
   });
 
+  it('con retention i dati iniziali scadono e il volume non supera la finestra', () => {
+    const r = estimate({ ...base, initialRawGb: 100000, retentionDays: 30, rawGbPerDay: 100 });
+    expect(r.months[11].storedRawGb).toBeCloseTo(3000, 5);
+  });
+
+  it('self-hosted: i nodi crescono con il volume compresso', () => {
+    const r = estimate({ ...base, selfNodes: 1, selfNodeCapacityTb: 0.1, compression: { prudent: 2, base: 5, optimistic: 10 } });
+    expect(r.selfNodesMonth12.prudent).toBeGreaterThan(r.selfNodesMonth12.optimistic);
+    expect(r.selfHostedYear1.prudent).toBeGreaterThan(r.selfHostedYear1.optimistic);
+  });
+
   it('lo scenario prudente costa di più dell\'ottimistico', () => {
     const r = estimate(base);
     expect(r.cloudYear1.prudent).toBeGreaterThan(r.cloudYear1.optimistic);

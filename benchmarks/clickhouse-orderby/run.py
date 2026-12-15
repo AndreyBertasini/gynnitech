@@ -37,7 +37,7 @@ for name, order in LAYOUTS.items():
     s.query(f"""
         INSERT INTO bench.{name}
         SELECT
-            toDateTime('2026-03-01 00:00:00') + intDiv(number, {max(ROWS // (30 * 86400), 1)}) % (30 * 86400) AS ts,
+            toDateTime('2026-03-01 00:00:00') + intDiv(number * 2592000, {ROWS}) AS ts,
             concat('tenant_', leftPad(toString(cityHash64(number, 1) % 100), 3, '0')) AS tenant,
             toUInt32(cityHash64(number, 2) % 1000000) AS user_id,
             (cityHash64(number, 3) % 10000) / 100 AS value

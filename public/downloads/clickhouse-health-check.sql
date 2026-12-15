@@ -60,7 +60,7 @@ SELECT
     sum(read_bytes) AS total_read_bytes,
     sum(read_rows) AS total_read_rows,
     sum(result_rows) AS total_result_rows,
-    substring(normalizeQuery(any(query)), 1, 160) AS sample
+    substringUTF8(normalizeQuery(any(query)), 1, 160) AS sample
 FROM system.query_log
 WHERE type = 'QueryFinish'
   AND event_date >= today() - 7
