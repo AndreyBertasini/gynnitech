@@ -1,0 +1,238 @@
+---
+title: "Materialized Views in ClickHouse per il real-time analytics"
+seoTitle: "Materialized View ClickHouse: guida al real-time analytics"
+description: "Come funzionano le materialized view di ClickHouse: trigger sull'INSERT, rollup con AggregatingMergeTree, stati -State e -Merge, backfill e trappole."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Una materialized view di ClickHouse si aggiorna da sola?"
+    answer: "Sì, ma solo sugli INSERT. La SELECT della vista gira sul blocco di righe appena inserito nella tabella sorgente e scrive il risultato nella tabella di destinazione. Update, delete e TRUNCATE sulla sorgente non cambiano la destinazione, e i dati già presenti prima della creazione della vista non vengono elaborati."
+  - question: "Quando usare AggregatingMergeTree invece di SummingMergeTree?"
+    answer: "SummingMergeTree basta per misure additive, come conteggi e somme. Per utenti distinti, medie e percentili serve AggregatingMergeTree con colonne AggregateFunction: si scrive con le funzioni -State e si legge con le corrispondenti -Merge, perché il risultato parziale di un minuto non si può sommare a quello di un altro."
+  - question: "Come si riempie una materialized view con i dati storici?"
+    answer: "Con un INSERT ... SELECT dalla tabella sorgente verso la tabella di destinazione, limitato alle righe precedenti al momento in cui la vista ha iniziato a ricevere insert. Il confine va scelto con attenzione per non perdere né duplicare righe, e il risultato si verifica confrontando i conteggi."
+  - question: "Perché la mia materialized view dà numeri più alti della tabella grezza?"
+    answer: "Le cause tipiche sono un insert ripetuto dal client senza deduplicazione attiva sulla destinazione, un backfill che si sovrappone alle righe già scritte dalla vista, o una somma di conteggi distinti calcolati per intervallo. Un confronto tra count() sulla sorgente e somma delle visite nel rollup le individua."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Quando una dashboard rallenta perché le righe crescono, la reazione più comune è aggiungere hardware. Spesso il problema è un altro: ogni apertura della dashboard rilegge e riaggrega dati che non cambiano più. Le materialized view di ClickHouse spostano quel lavoro al momento dell'inserimento, così la lettura tocca poche migliaia di righe già aggregate.
+
+Questo articolo spiega come funzionano, come si costruisce un rollup con `AggregatingMergeTree` e gli stati `-State` e `-Merge`, come si riempie lo storico e quali errori producono numeri sbagliati senza alcun messaggio. Tutti gli esempi sono eseguibili: usano dati sintetici generati da una funzione deterministica (20.000 visite all'ora, 2.000 utenti, 4 pagine) e i numeri citati vengono dall'esecuzione in chDB 4.5.1, il motore ClickHouse in-process per Python, che ha riportato la versione 26.11.1.1.
+
+## Che cosa fa una materialized view quando inserisci dati?
+
+Una materialized view incrementale è un trigger sull'`INSERT`. Quando un blocco di righe entra nella tabella sorgente, la `SELECT` della vista gira solo su quel blocco e il risultato viene scritto nella tabella di destinazione indicata da `TO`. Non rilegge la tabella intera, e per questo il costo per insert resta proporzionale al blocco e non allo storico ([documentazione](https://clickhouse.com/docs/concepts/features/materialized-views/incremental-materialized-view)).
+
+Ne seguono tre conseguenze pratiche. La vista vede solo ciò che arriva dopo la sua creazione. Il `GROUP BY` della vista aggrega dentro il blocco, non tra blocchi diversi. Le righe con la stessa chiave arrivate in insert separati restano distinte nella destinazione finché un merge in background non le fonde.
+
+Lo scenario: una tabella `visite` ordinata per `(pagina, ts)` riceve già un'ora di dati prima che esista qualunque vista. Il generatore è una vista parametrica non materializzata, quindi chiunque rieseguendo i blocchi nell'ordine ottiene gli stessi numeri.
+
+```sql
+CREATE DATABASE mv_demo ENGINE = Atomic;
+USE mv_demo;
+
+CREATE TABLE visite
+(
+    ts DateTime,
+    id_utente UInt32,
+    pagina LowCardinality(String),
+    ms_caricamento UInt32
+)
+ENGINE = MergeTree
+ORDER BY (pagina, ts);
+
+CREATE VIEW genera AS
+SELECT
+    toDateTime('2026-12-01 00:00:00') + toIntervalSecond({ora:UInt8} * 3600 + intDiv(number * 3600, 20000)) AS ts,
+    toUInt32(cityHash64(number, {ora:UInt8}) % 2000) AS id_utente,
+    ['home', 'listino', 'prodotto', 'checkout'][1 + cityHash64(number, 7) % 4] AS pagina,
+    toUInt32(200 + cityHash64(number, 99) % 1800) AS ms_caricamento
+FROM numbers(20000);
+
+-- L'ora 0 arriva prima che esista una vista.
+INSERT INTO visite SELECT * FROM genera(ora = 0);
+```
+
+## Come si costruisce un rollup con AggregatingMergeTree?
+
+Il rollup conserva una riga per minuto e pagina. Le misure additive, come le visite, stanno in una colonna `SimpleAggregateFunction(sum, UInt64)`. Quelle che non si possono sommare, come gli utenti distinti e il 95° percentile del tempo di caricamento, stanno in colonne `AggregateFunction`: contengono uno stato intermedio, non un numero. Si scrivono con `uniqExactState` e `quantileState`, si leggono con `uniqExactMerge` e `quantileMerge` ([AggregatingMergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/aggregatingmergetree)).
+
+```sql
+CREATE TABLE rollup_minuto
+(
+    minuto DateTime,
+    pagina LowCardinality(String),
+    visite SimpleAggregateFunction(sum, UInt64),
+    utenti AggregateFunction(uniqExact, UInt32),
+    p95_ms AggregateFunction(quantile(0.95), UInt32)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (pagina, minuto);
+
+CREATE MATERIALIZED VIEW rollup_minuto_mv TO rollup_minuto AS
+SELECT
+    toStartOfMinute(ts) AS minuto,
+    pagina,
+    count() AS visite,
+    uniqExactState(id_utente) AS utenti,
+    quantileState(0.95)(ms_caricamento) AS p95_ms
+FROM visite
+GROUP BY minuto, pagina;
+
+INSERT INTO visite SELECT * FROM genera(ora = 1);
+INSERT INTO visite SELECT * FROM genera(ora = 2);
+```
+
+La chiave `ORDER BY` della destinazione è la granularità del rollup: due righe con lo stesso `(pagina, minuto)` vengono fuse al merge, due righe con chiavi diverse restano separate. Scegliere il minuto invece dell'ora significa poter rispondere a entrambe le domande, perché dai minuti si risale all'ora con un nuovo raggruppamento. L'inverso non vale.
+
+La lettura deve sempre raggruppare e usare le funzioni `-Merge`. Per l'ora 1 il risultato è questo:
+
+```sql
+SELECT
+    pagina,
+    sum(visite) AS visite,
+    uniqExactMerge(utenti) AS utenti_unici,
+    round(quantileMerge(0.95)(p95_ms)) AS p95_ms
+FROM rollup_minuto
+WHERE minuto >= '2026-12-01 01:00:00' AND minuto < '2026-12-01 02:00:00'
+GROUP BY pagina
+ORDER BY pagina;
+```
+
+Per `checkout` l'esecuzione riporta 5.079 visite, 1.837 utenti unici e un p95 di 1.910 ms; `home` ha 4.942 visite, 1.829 utenti e 1.909 ms. La query legge 480 righe del rollup, cioè tutte quelle presenti in quel momento (2 ore, 60 minuti, 4 pagine), invece delle 40.000 visite grezze corrispondenti. Il filtro sul minuto non è un prefisso della chiave `(pagina, minuto)`, quindi su un rollup più grande conviene che la chiave rifletta i filtri più usati. Il p95 di `quantile` è approssimato per costruzione: se serve un valore esatto esiste `quantileExact`, con uno stato molto più grande.
+
+## Perché non basta sommare i conteggi dei minuti?
+
+Perché un utente attivo in 40 minuti diversi dell'ora viene contato 40 volte. Calcolare gli utenti distinti per minuto e poi sommarli è l'errore più frequente nei rollup, e non produce errori: produce un grafico dall'andamento plausibile e dal livello sbagliato.
+
+```sql
+SELECT pagina, sum(u) AS somma_dei_minuti
+FROM
+(
+    SELECT pagina, minuto, uniqExactMerge(utenti) AS u
+    FROM rollup_minuto
+    WHERE minuto >= '2026-12-01 01:00:00' AND minuto < '2026-12-01 02:00:00'
+    GROUP BY pagina, minuto
+)
+GROUP BY pagina
+ORDER BY pagina;
+```
+
+Per `checkout` la somma dei minuti dà 4.965, contro i 1.837 utenti reali dell'ora: 2,7 volte di più. Il tipo `AggregateFunction` esiste per evitare questo errore. Lo stato di `uniqExact` conserva l'insieme dei valori visti, e `uniqExactMerge` unisce gli insiemi di più righe senza contare due volte lo stesso utente. Per la teoria su misure additive e non additive c'è la lezione su [funzioni e aggregazioni](/course/real-time-analytics/funzioni-e-aggregazioni).
+
+## Come si fa il backfill dello storico?
+
+La vista non ha elaborato l'ora 0, quella arrivata prima della sua creazione. Lo si vede confrontando la tabella con il rollup:
+
+```sql
+SELECT
+    (SELECT count() FROM visite) AS nella_tabella,
+    (SELECT sum(visite) FROM rollup_minuto) AS nel_rollup;
+```
+
+Il risultato è 60.000 righe nella tabella e 40.000 visite nel rollup: mancano le 20.000 dell'ora 0. Il backfill è un `INSERT ... SELECT` con la stessa query della vista, limitato alle righe precedenti al primo insert che la vista ha visto. Il confine conta: se lo si sposta in avanti si contano due volte le righe che la vista ha già scritto, se lo si sposta indietro si perdono righe.
+
+```sql
+INSERT INTO rollup_minuto
+SELECT
+    toStartOfMinute(ts) AS minuto,
+    pagina,
+    count() AS visite,
+    uniqExactState(id_utente) AS utenti,
+    quantileState(0.95)(ms_caricamento) AS p95_ms
+FROM visite
+WHERE ts < '2026-12-01 01:00:00'
+GROUP BY minuto, pagina;
+
+SELECT
+    (SELECT count() FROM visite) AS nella_tabella,
+    (SELECT sum(visite) FROM rollup_minuto) AS nel_rollup;
+```
+
+Ora le due cifre coincidono a 60.000. Su una tabella viva il confine va fissato prima di creare la vista, con un valore esplicito come questo, e il controllo finale è sempre il confronto tra `count()` sulla sorgente e somma delle misure additive nel rollup. Un metodo alternativo, per rollup che non si possono ricostruire a pezzi, è creare una seconda tabella di destinazione, riempirla con tutto lo storico e scambiare le tabelle; è più costoso ma ricostruisce da zero.
+
+## Quali trappole producono numeri sbagliati senza errori?
+
+Quattro, tutte verificate sul rollup di questo articolo.
+
+**Righe duplicate prima del merge.** Un lotto in ritardo che riguarda minuti già scritti crea una seconda riga per la stessa chiave. Le letture con `GROUP BY` restano corrette; le letture che contano le righe, no. Dopo l'insert di 1.000 visite in ritardo sull'ora 1 le righe fisiche dell'ora passano da 240 a 300 (60 minuti di `home` hanno ora due righe) mentre le chiavi restano 240; dopo `OPTIMIZE ... FINAL` le righe tornano 240.
+
+```sql
+INSERT INTO visite
+SELECT
+    toDateTime('2026-12-01 01:00:00') + toIntervalSecond(cityHash64(number) % 3600),
+    toUInt32(cityHash64(number, 5) % 2000),
+    'home',
+    500
+FROM numbers(1000);
+
+SELECT count() AS righe_fisiche, uniqExact(minuto, pagina) AS chiavi
+FROM rollup_minuto
+WHERE minuto >= '2026-12-01 01:00:00' AND minuto < '2026-12-01 02:00:00';
+
+OPTIMIZE TABLE rollup_minuto FINAL;
+
+SELECT count() AS righe_fisiche, uniqExact(minuto, pagina) AS chiavi
+FROM rollup_minuto
+WHERE minuto >= '2026-12-01 01:00:00' AND minuto < '2026-12-01 02:00:00';
+```
+
+**Insert ripetuti.** Un client che ritenta dopo un timeout manda lo stesso lotto due volte. Su una destinazione senza finestra di deduplicazione i dati raddoppiano. Il test minimo usa due coppie sorgente-destinazione: nella prima nessuna deduplicazione, nella seconda attiva su entrambe, nella terza solo sulla sorgente.
+
+```sql
+CREATE DATABASE dedup_demo ENGINE = Atomic;
+USE dedup_demo;
+
+CREATE TABLE s_no (id UInt32, v UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE t_no (v UInt64) ENGINE = SummingMergeTree ORDER BY tuple();
+CREATE MATERIALIZED VIEW m_no TO t_no AS SELECT sum(v) AS v FROM s_no;
+INSERT INTO s_no SETTINGS async_insert = 0 VALUES (1, 10), (2, 10);
+INSERT INTO s_no SETTINGS async_insert = 0 VALUES (1, 10), (2, 10);
+SELECT (SELECT count() FROM s_no) AS righe_fonte, (SELECT sum(v) FROM t_no) AS somma_rollup;
+
+CREATE TABLE s_si (id UInt32, v UInt32) ENGINE = MergeTree ORDER BY id SETTINGS non_replicated_deduplication_window = 100;
+CREATE TABLE t_si (v UInt64) ENGINE = SummingMergeTree ORDER BY tuple() SETTINGS non_replicated_deduplication_window = 100;
+CREATE MATERIALIZED VIEW m_si TO t_si AS SELECT sum(v) AS v FROM s_si;
+INSERT INTO s_si SETTINGS async_insert = 0 VALUES (1, 10), (2, 10);
+INSERT INTO s_si SETTINGS async_insert = 0 VALUES (1, 10), (2, 10);
+SELECT (SELECT count() FROM s_si) AS righe_fonte, (SELECT sum(v) FROM t_si) AS somma_rollup;
+
+CREATE TABLE s_mix (id UInt32, v UInt32) ENGINE = MergeTree ORDER BY id SETTINGS non_replicated_deduplication_window = 100;
+CREATE TABLE t_mix (v UInt64) ENGINE = SummingMergeTree ORDER BY tuple();
+CREATE MATERIALIZED VIEW m_mix TO t_mix AS SELECT sum(v) AS v FROM s_mix;
+INSERT INTO s_mix SETTINGS async_insert = 0 VALUES (1, 10), (2, 10);
+INSERT INTO s_mix SETTINGS async_insert = 0 VALUES (1, 10), (2, 10);
+SELECT (SELECT count() FROM s_mix) AS righe_fonte, (SELECT sum(v) FROM t_mix) AS somma_rollup;
+```
+
+Il risultato in chDB 26.11: senza finestre la sorgente ha 4 righe e il rollup somma 40; con la finestra su entrambe 2 righe e somma 20; con la finestra solo sulla sorgente 2 righe ma somma 40. L'ultimo caso è il più insidioso, perché la tabella grezza è corretta e il rollup no. Il comportamento della deduplicazione verso le viste dipende dalla versione e dalle impostazioni: la regola pratica è verificarlo con un test come questo sulla propria installazione, partendo dalla [documentazione sulla deduplicazione degli insert](https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries).
+
+**Mutazioni e cancellazioni.** `ALTER TABLE ... DELETE`, `UPDATE` e `TRUNCATE` sulla sorgente non toccano la destinazione. È coerente con il meccanismo, perché la vista scatta solo sull'insert, ma sorprende chi aspetta uno specchio.
+
+```sql
+USE mv_demo;
+ALTER TABLE visite DELETE WHERE pagina = 'home' SETTINGS mutations_sync = 1;
+
+SELECT
+    (SELECT count() FROM visite) AS nella_tabella,
+    (SELECT sum(visite) FROM rollup_minuto) AS nel_rollup;
+```
+
+Dopo la cancellazione delle visite di `home` la tabella scende a 45.174 righe e il rollup resta a 61.000 visite. Se i dati soggetti a diritto alla cancellazione vivono anche nel rollup, la cancellazione va progettata sul rollup, per esempio tenendo nel rollup solo chiavi aggregate senza identificativi di persona.
+
+**Viste con JOIN.** Con un `JOIN` nella `SELECT` la vista scatta solo sugli insert della tabella a sinistra: se la tabella a destra cambia, il rollup non si aggiorna. Per risultati che dipendono da altre tabelle esistono le viste refreshable, che ricalcolano a intervalli ([documentazione](https://clickhouse.com/docs/concepts/features/materialized-views/refreshable-materialized-view)).
+
+## Quando conviene una materialized view e quando no?
+
+Conviene quando la query di lettura è ripetitiva, aggrega molte righe in poche e il risultato accetta di arrivare per blocchi. Non conviene quando le domande cambiano ogni giorno, perché ogni nuova dimensione richiede un nuovo rollup e un nuovo backfill, né quando i dati sorgente vengono corretti spesso dopo l'insert. In questi casi una query sulla tabella grezza, con una chiave `ORDER BY` pensata per i filtri più comuni, costa meno di quanto sembri. Misurare prima con `rows_read` di una query sulla tabella grezza evita di costruire rollup per tabelle che non ne hanno bisogno.
+
+Una regola di progetto aiuta a decidere: scrivi prima le due o tre query che la dashboard esegue davvero, poi definisci la chiave `ORDER BY` del rollup in modo che ogni query la usi come filtro e raggruppamento. Un rollup con molte dimensioni ad alta cardinalità, come l'URL completo o l'identificativo utente, non riduce le righe quanto serve e diventa una seconda copia della tabella grezza, con il costo di scrittura in più. Prima di consolidarlo, controlla il rapporto tra righe sorgente e righe del rollup: in questo articolo è di 60.000 visite contro 720 chiavi dopo il merge.
+
+Per approfondire il meccanismo in forma di lezione: [materialized view e aggregazioni continue](/course/real-time-analytics/materialized-views), [pattern di ingestion in tempo reale](/course/real-time-analytics/clickhouse-ottimizzazione) e [dashboard su ClickHouse](/course/real-time-analytics/dashboards).
+
+## Quando serve un aiuto esterno
+
+Un rollup sbagliato si nota tardi, di solito quando due report mostrano numeri diversi. Se hai tabelle in produzione e vuoi un controllo di chiavi, backfill e deduplicazione prima di fidarti delle dashboard, trovi il dettaglio dei servizi nella [pagina ClickHouse](/clickhouse/). Per una revisione dello schema o un affiancamento sul rollup puoi usare la [consulenza ClickHouse](/consulenza/clickhouse/).

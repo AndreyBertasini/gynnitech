@@ -1,0 +1,140 @@
+---
+title: "MergeTree e motori delle tabelle ClickHouse: guida pratica"
+seoTitle: "MergeTree e motori tabelle ClickHouse: quale scegliere"
+description: "Come funziona MergeTree in ClickHouse e quando usare Replacing, Summing e AggregatingMergeTree. Parti, merge, deduplicazione e le trappole di FINAL."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Cos'è MergeTree in ClickHouse?"
+    answer: "MergeTree è la famiglia di motori di tabella che ClickHouse usa per i dati analitici. Ogni INSERT scrive una parte immutabile, ordinata secondo la chiave ORDER BY; un processo in background fonde le parti in parti più grandi. Gli altri motori della famiglia (Replacing, Summing, Aggregating) cambiano solo che cosa succede alle righe con la stessa chiave durante il merge."
+  - question: "ReplacingMergeTree elimina i duplicati subito dopo l'INSERT?"
+    answer: "No. La deduplicazione avviene durante il merge in background, che non ha un orario garantito. Fino ad allora una SELECT normale restituisce tutte le versioni di una riga. Per leggere un solo valore per chiave devi usare FINAL oppure aggregare con argMax."
+  - question: "Quando conviene SummingMergeTree rispetto ad AggregatingMergeTree?"
+    answer: "SummingMergeTree basta quando le metriche sono somme di numeri: contatori, importi, eventi. AggregatingMergeTree serve quando devi conservare uno stato intermedio di funzioni non sommabili, come conteggi di valori distinti o quantili, con le combinazioni -State e -Merge."
+  - question: "FINAL rallenta le query?"
+    answer: "FINAL applica la logica di merge al momento della lettura, quindi costa più di una SELECT normale e il costo cresce con il numero di parti e di righe da riconciliare. Va misurato sui tuoi dati: spesso si riduce il problema filtrando per partizione o intervallo di chiave, oppure si sceglie argMax."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Chi arriva a ClickHouse da PostgreSQL o MySQL si aspetta che una tabella abbia una chiave primaria univoca e che un UPDATE modifichi la riga. Qui non succede, e il motivo sta in un solo concetto: il motore della tabella. Scegliere `MergeTree` invece di `ReplacingMergeTree` o `SummingMergeTree` decide come si comportano duplicati, aggiornamenti e aggregazioni.
+
+In questo articolo trovi che cosa fa MergeTree, come nascono e spariscono le parti, quali problemi risolvono i tre motori derivati più usati, una tabella per scegliere e le trappole che sorprendono chi li usa la prima volta. Tutti gli esempi SQL sono stati eseguiti su dati sintetici generati con `numbers()` e con `INSERT` espliciti: non sono dati di clienti.
+
+## Che cos'è MergeTree e perché ClickHouse lavora per parti?
+
+MergeTree è il motore di base per le tabelle analitiche di ClickHouse. Ogni `INSERT` crea sul disco una parte (in inglese part): una cartella con le colonne già ordinate secondo la chiave `ORDER BY`. Le parti non si modificano mai. Un processo in background sceglie parti vicine per dimensione e le fonde in una parte più grande, ancora ordinata.
+
+Questo schema rende le scritture veloci, perché ogni lotto viene scritto in sequenza senza toccare i dati esistenti, e le letture efficienti, perché i dati sono ordinati e si può saltare ciò che non serve. Il prezzo è che la tabella contiene, in ogni momento, più parti attive, e che qualunque cosa debba "accadere tra righe diverse" accade solo quando le parti si fondono.
+
+Un primo esperimento rende l'idea. Creo una tabella, inserisco tre lotti da 100.000 righe e guardo le parti attive in `system.parts`. I dati sono sintetici.
+
+```sql
+CREATE TABLE eventi (id UInt64, utente UInt32, ts DateTime) ENGINE = MergeTree ORDER BY id;
+-- ripeti: 3
+INSERT INTO eventi SELECT number, number % 1000, toDateTime('2026-01-01 00:00:00') + number FROM numbers(100000);
+SELECT count() AS parti, sum(rows) AS righe FROM system.parts WHERE database = currentDatabase() AND table = 'eventi' AND active;
+OPTIMIZE TABLE eventi FINAL;
+SELECT count() AS parti, sum(rows) AS righe FROM system.parts WHERE database = currentDatabase() AND table = 'eventi' AND active;
+```
+
+Nella mia esecuzione la prima `SELECT` restituisce 3 parti e 300.000 righe; dopo `OPTIMIZE ... FINAL` restituisce 1 parte e le stesse 300.000 righe. I tre lotti usavano gli stessi valori di `id`, e MergeTree li ha accettati tutti: la `ORDER BY` serve a ordinare e a indicizzare, non a imporre unicità. Se ti serve una sola riga per chiave, devi scegliere un motore diverso. Per come la chiave di ordinamento guida anche l'indice sparso, leggi [ORDER BY, primary key e partizionamento in ClickHouse](/blog/order-by-primary-key-partizionamento-clickhouse/).
+
+## Come si aggiorna una riga con ReplacingMergeTree?
+
+ReplacingMergeTree gestisce le righe che condividono la stessa chiave di ordinamento: durante il merge ne conserva una sola. Se indichi una colonna di versione, tiene quella con il valore più alto; altrimenti tiene l'ultima inserita. Il modello d'uso è "inserisco la nuova versione della riga invece di fare UPDATE", tipico per anagrafiche, stati di ordine o profili sincronizzati da un database transazionale.
+
+```sql
+CREATE TABLE profili (utente UInt32, piano String, versione UInt32) ENGINE = ReplacingMergeTree(versione) ORDER BY utente;
+INSERT INTO profili VALUES (1, 'free', 1), (2, 'free', 1);
+INSERT INTO profili VALUES (1, 'pro', 2);
+SELECT count() FROM profili;
+SELECT count() FROM profili FINAL;
+SELECT utente, argMax(piano, versione) AS piano FROM profili GROUP BY utente ORDER BY utente;
+OPTIMIZE TABLE profili FINAL;
+SELECT count() FROM profili;
+```
+
+Dopo i due `INSERT` la tabella contiene due utenti, ma `count()` restituisce 3: l'utente 1 esiste ancora in due versioni, perché le due righe stanno in parti diverse e nessun merge le ha ancora toccate. Con `FINAL` il conteggio è 2. La query con `argMax(piano, versione)` restituisce `pro` per l'utente 1 e `free` per l'utente 2, senza `FINAL`. Dopo `OPTIMIZE ... FINAL` anche il conteggio semplice torna a 2.
+
+### Perché la deduplicazione non è immediata?
+
+Perché avviene solo quando ClickHouse decide di fondere le parti, e quel momento non è programmabile né garantito. Due ulteriori vincoli, entrambi previsti dal modello di funzionamento: il merge confronta solo righe della stessa partizione, quindi se la partizione contiene un campo che cambia tra le versioni (per esempio il mese dell'ultimo aggiornamento) le due versioni non si incontrano mai; e la deduplicazione è sulla chiave `ORDER BY` completa, non su una sotto-colonna a piacere. Chi costruisce un report su una tabella Replacing deve quindi scrivere le query come se i duplicati ci fossero sempre.
+
+## Quando usare SummingMergeTree?
+
+SummingMergeTree è pensato per le metriche che si sommano: visite, importi, quantità. Durante il merge le righe con la stessa chiave di ordinamento si riducono a una sola, con le colonne numeriche sommate. Il vantaggio è una tabella molto più piccola dello storico degli eventi, già pronta per le dashboard.
+
+```sql
+CREATE TABLE visite_giorno (giorno Date, pagina String, visite UInt64) ENGINE = SummingMergeTree ORDER BY (giorno, pagina);
+INSERT INTO visite_giorno VALUES ('2026-01-01', '/a', 10), ('2026-01-01', '/b', 5);
+INSERT INTO visite_giorno VALUES ('2026-01-01', '/a', 7);
+SELECT count() FROM visite_giorno;
+SELECT giorno, pagina, sum(visite) AS visite FROM visite_giorno GROUP BY giorno, pagina ORDER BY pagina;
+OPTIMIZE TABLE visite_giorno FINAL;
+SELECT count() FROM visite_giorno;
+```
+
+Prima del merge la tabella ha 3 righe fisiche; la query con `sum()` e `GROUP BY` restituisce già il risultato giusto, 17 visite per `/a` e 5 per `/b`; dopo `OPTIMIZE ... FINAL` le righe fisiche sono 2. La regola da ricordare è la stessa del caso precedente: scrivi sempre la query con `sum()` e `GROUP BY`, perché la riduzione fisica arriva dopo.
+
+## Quando serve AggregatingMergeTree?
+
+Non tutte le metriche si sommano. Gli utenti distinti di due mezze giornate non sono la somma dei distinti delle due metà, perché lo stesso utente può comparire in entrambe. AggregatingMergeTree risolve il problema conservando lo stato intermedio della funzione di aggregazione in una colonna di tipo `AggregateFunction`. Lo stato si scrive con il suffisso `-State` e si legge con `-Merge`.
+
+```sql
+CREATE TABLE utenti_giorno (giorno Date, utenti AggregateFunction(uniq, UInt32)) ENGINE = AggregatingMergeTree ORDER BY giorno;
+INSERT INTO utenti_giorno SELECT toDate(ts), uniqState(utente) FROM eventi WHERE id < 50000 GROUP BY toDate(ts);
+INSERT INTO utenti_giorno SELECT toDate(ts), uniqState(utente) FROM eventi WHERE id >= 50000 GROUP BY toDate(ts);
+SELECT giorno, uniqMerge(utenti) AS utenti_distinti FROM utenti_giorno GROUP BY giorno ORDER BY giorno;
+```
+
+Ho riempito la tabella in due lotti a partire da `eventi`. La lettura con `uniqMerge` combina gli stati dei due lotti e restituisce 1000 utenti distinti sia per il 1 sia per il 2 gennaio, che è il valore corretto per come ho generato i dati (`number % 1000`). Sommare i due conteggi parziali avrebbe dato un numero sbagliato. In pratica questo motore si usa quasi sempre come destinazione di una materialized view, che calcola gli stati a ogni inserimento: se vuoi vedere il pattern completo, la lezione sulle [materialized view e aggregazioni continue](/course/real-time-analytics/materialized-views/) lo costruisce passo per passo.
+
+## Quale motore scegliere?
+
+La scelta dipende da che cosa vuoi che succeda alle righe con la stessa chiave. Questa tabella riassume il confronto.
+
+| Motore | Righe con la stessa chiave ORDER BY | Uso tipico | Trappola principale |
+|---|---|---|---|
+| MergeTree | Restano tutte | Eventi, log, fatti immutabili | Nessuna unicità: i duplicati sono tuoi |
+| ReplacingMergeTree | Ne resta una (ultima o con versione più alta) | Anagrafiche, stati, ultima versione di una riga | Duplicati visibili finché non avviene il merge |
+| SummingMergeTree | Si sommano le colonne numeriche | Contatori e totali giornalieri | Query senza `sum()` e `GROUP BY` leggono righe parziali |
+| AggregatingMergeTree | Si combinano gli stati di aggregazione | Distinti, quantili, medie incrementali | Serve il pattern `-State` e `-Merge` |
+
+Una regola utile: parti da MergeTree semplice per i dati che non cambiano. Passa a ReplacingMergeTree solo se hai davvero il problema "ultima versione di una riga". Usa Summing o Aggregating per tabelle derivate, più piccole, alimentate da una materialized view, non per la tabella grezza.
+
+Le righe da cancellare o da annullare seguono un'altra strada. Per quel caso c'è la lezione su [DELETE e UPDATE, mutation e CollapsingMergeTree](/course/real-time-analytics/delete-e-update/).
+
+## Come si leggono dati deduplicati senza sorprese?
+
+Hai tre strade, con costi diversi. La prima è `FINAL`: applica la logica di merge durante la lettura e restituisce il risultato corretto, ma costa di più di una `SELECT` normale e il costo dipende da quante parti e righe deve riconciliare. La seconda è aggregare con `argMax(colonna, versione)` e `GROUP BY` sulla chiave, come nell'esempio sopra: non dipende dallo stato dei merge, ma la scrivi tu in ogni query. La terza è restringere ciò che `FINAL` deve leggere, filtrando per intervallo di chiave o per partizione.
+
+Non esiste una regola valida per ogni tabella su quale sia più veloce, e per questo conviene misurare con i tuoi dati, guardando `rows_read` e il tempo di esecuzione. Se la tabella è piccola e le query sono occasionali, `FINAL` è la scelta più leggibile. Se la stessa query gira in una dashboard ogni pochi secondi, vale la pena costruire una vista o una tabella derivata che esponga già il dato risolto.
+
+Quattro errori ricorrenti nelle revisioni di schema:
+
+1. Contare righe in una tabella Replacing senza `FINAL` o `argMax` e trovare totali gonfiati.
+2. Mettere nella partizione una colonna che cambia tra le versioni, così le versioni finiscono in partizioni diverse e non vengono mai deduplicate.
+3. Usare `OPTIMIZE ... FINAL` come passaggio di routine: forza merge pesanti sull'intera tabella e non è pensato per l'esecuzione frequente in produzione.
+4. Scegliere ReplacingMergeTree per applicare vincoli di unicità come in un database transazionale: non lo è.
+
+## Domande frequenti
+
+1. **Cos'è MergeTree in ClickHouse?**
+È la famiglia di motori usata per i dati analitici. Ogni `INSERT` scrive una parte immutabile ordinata per `ORDER BY`; un processo in background fonde le parti. Replacing, Summing e Aggregating cambiano solo il trattamento delle righe con la stessa chiave durante il merge.
+
+2. **ReplacingMergeTree elimina i duplicati subito dopo l'INSERT?**
+No. La deduplicazione avviene durante il merge in background, senza un orario garantito. Fino ad allora una `SELECT` normale restituisce tutte le versioni; per leggere un solo valore per chiave usa `FINAL` oppure `argMax`.
+
+3. **Quando conviene SummingMergeTree rispetto ad AggregatingMergeTree?**
+Summing basta quando le metriche sono somme. Aggregating serve per stati di funzioni non sommabili, come distinti e quantili, con `-State` e `-Merge`.
+
+4. **FINAL rallenta le query?**
+Sì, applica la logica di merge in lettura e il costo cresce con parti e righe da riconciliare. Va misurato sui tuoi dati.
+
+## Quando serve un aiuto esterno
+
+Il motore sbagliato si paga più avanti: tabelle che crescono senza controllo, report con totali incoerenti, merge che non reggono il ritmo degli inserimenti. Se stai valutando ClickHouse per un caso reale e vuoi una revisione dello schema prima della messa in produzione, trovi come lavoro nella pagina [consulenza ClickHouse](/consulenza/clickhouse/); una panoramica del percorso e dei temi è su [ClickHouse](/clickhouse/).
+
+Per approfondire in autonomia, tre lezioni del corso partono da qui: [ClickHouse: database colonnare e MergeTree](/course/real-time-analytics/clickhouse-fondamenti/), [Pattern di ingestion in tempo reale](/course/real-time-analytics/clickhouse-ottimizzazione/) e [ClickHouse nel data warehouse moderno](/course/data-warehousing/clickhouse/). La documentazione ufficiale è su [clickhouse.com/docs](https://clickhouse.com/docs).

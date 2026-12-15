@@ -1,0 +1,197 @@
+---
+title: "ClickHouse per il marketing analytics: eventi, funnel e coorti"
+seoTitle: "ClickHouse per il marketing analytics: funnel e coorti"
+description: "Quando ClickHouse serve al marketing analytics: schema eventi, funnel con windowFunnel, retention e sessioni in SQL, e i limiti su identità e consenso."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "ClickHouse è adatto al marketing analytics?"
+    answer: "Sì, quando i dati sono eventi in append (visite, click, acquisti) con volumi alti e le domande sono aggregazioni per tempo, canale o utente. Funnel, retention, sessioni e confronti tra varianti si scrivono in SQL con funzioni dedicate come windowFunnel e retention. Non sostituisce gli strumenti che raccolgono i dati, gestiscono il consenso o uniscono le identità."
+  - question: "Come si calcola un funnel di conversione in ClickHouse?"
+    answer: "Con la funzione di aggregazione windowFunnel: per ogni utente cerca la catena più lunga di eventi nell'ordine indicato, entro una finestra in secondi, e restituisce il livello raggiunto. Poi si conta quanti utenti raggiungono almeno il livello 1, 2, 3 e così via."
+  - question: "ClickHouse risolve l'identity resolution?"
+    answer: "No. ClickHouse conserva e interroga gli eventi, ma decidere che due identificativi appartengono alla stessa persona richiede regole, dati di accesso e spesso una base giuridica. Si risolve a monte, in una CDP o in una pipeline dedicata, e ClickHouse riceve l'identificativo già deciso."
+  - question: "Posso mettere in ClickHouse dati personali dei visitatori?"
+    answer: "Tecnicamente sì, ma in UE e in Italia i dati personali sono soggetti al GDPR e, per l'accesso al dispositivo, alle regole sul consenso. Conviene raccogliere solo i campi necessari, usare identificativi pseudonimi e definire la conservazione. Per il caso concreto serve un parere del titolare del trattamento o di un consulente legale."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+I dati di marketing digitale hanno una forma precisa: sono eventi, ognuno con un orario, un visitatore, un tipo e qualche attributo. Crescono solo in coda e si interrogano quasi sempre per aggregazione. È la forma per cui ClickHouse è progettato, e chi sta valutando dove mettere gli eventi di tracking si chiede se basti davvero o se serva altro attorno.
+
+Questo articolo risponde in tre passi: quali casi d'uso di marketing analytics si adattano a ClickHouse, con uno schema di eventi e tre query eseguibili (funnel, retention, sessioni) più un confronto tra varianti; perché il motore regge volumi alti; dove non basta. I dati sono sintetici, generati da funzioni deterministiche (3.000 visitatori, 10.605 eventi tra il 1 e il 14 novembre 2026), e i numeri vengono dall'esecuzione in chDB 4.5.1, il motore ClickHouse in-process per Python, versione 26.11.1.1.
+
+## Quali casi di marketing analytics si adattano a ClickHouse?
+
+Quelli in cui la domanda è un'aggregazione su molti eventi: funnel di conversione per canale, coorti di ritenzione, sessioni, confronto tra varianti di un test A/B, attribuzione sui touchpoint. Hanno in comune tre proprietà: i dati non si modificano dopo la scrittura, le query leggono poche colonne su tante righe e le dimensioni (canale, campagna, variante, paese) hanno pochi valori distinti.
+
+Lo schema eventi usato negli esempi è volutamente largo e piatto: una riga per evento, con `ts`, `visitatore`, `tipo`, `canale` e `variante`. L'ordinamento `ORDER BY (visitatore, ts)` raggruppa fisicamente gli eventi dello stesso visitatore in ordine di tempo, che è ciò che serve a funnel, sessioni e retention. Chi legge soprattutto per intervalli di date e canale sceglierebbe un'altra chiave: la chiave dipende dalle domande, e va decisa prima di caricare i dati. Una tabella `profili` fa da generatore: assegna a ogni visitatore canale, variante, giorno di arrivo e orario.
+
+```sql
+CREATE DATABASE mkt ENGINE = Atomic;
+USE mkt;
+
+CREATE TABLE profili
+ENGINE = MergeTree ORDER BY visitatore AS
+SELECT
+    toUInt32(number) AS visitatore,
+    ['organico', 'email', 'social', 'ads'][1 + cityHash64(number, 1) % 4] AS canale,
+    if(number % 2 = 0, 'A', 'B') AS variante,
+    toDate('2026-11-01') + toIntervalDay(cityHash64(number, 2) % 7) AS giorno0,
+    toDateTime(giorno0) + toIntervalSecond(8 * 3600 + cityHash64(number, 3) % 36000) AS t0
+FROM numbers(3000);
+
+CREATE TABLE eventi
+(
+    ts DateTime,
+    visitatore UInt32,
+    tipo LowCardinality(String),
+    canale LowCardinality(String),
+    variante LowCardinality(String)
+)
+ENGINE = MergeTree
+ORDER BY (visitatore, ts);
+
+INSERT INTO eventi SELECT t0, visitatore, 'vista', canale, variante FROM profili;
+INSERT INTO eventi SELECT t0 + 100, visitatore, 'carrello', canale, variante FROM profili WHERE cityHash64(visitatore, 4) % 100 < 40;
+INSERT INTO eventi SELECT t0 + 300, visitatore, 'checkout', canale, variante FROM profili WHERE cityHash64(visitatore, 4) % 100 < 40 AND cityHash64(visitatore, 5) % 100 < 50;
+INSERT INTO eventi SELECT t0 + 500, visitatore, 'acquisto', canale, variante FROM profili
+WHERE cityHash64(visitatore, 4) % 100 < 40 AND cityHash64(visitatore, 5) % 100 < 50 AND cityHash64(visitatore, 6) % 100 < if(variante = 'B', 70, 60);
+-- seconda visita nella stessa giornata, tre ore dopo
+INSERT INTO eventi SELECT t0 + 10800, visitatore, 'vista', canale, variante FROM profili WHERE cityHash64(visitatore, 8) % 100 < 20;
+-- ritorni nei giorni successivi
+INSERT INTO eventi
+SELECT toDateTime(giorno0 + toIntervalDay(k)) + 9 * 3600 + cityHash64(visitatore, k) % 3600, visitatore, 'vista', canale, variante
+FROM profili ARRAY JOIN range(1, 8) AS k
+WHERE cityHash64(visitatore, 10 + k) % 100 < 35 - 3 * k;
+
+SELECT count() AS eventi, uniqExact(visitatore) AS visitatori, min(ts) AS primo, max(ts) AS ultimo FROM eventi;
+```
+
+La verifica finale riporta 10.605 eventi, 3.000 visitatori, dal 1 novembre alle 08:00:03 al 14 novembre alle 09:58:32. Il generatore decide in anticipo i comportamenti (probabilità di arrivare al carrello, di tornare nei giorni successivi, una conversione finale diversa tra le due varianti), quindi nessuna cifra qui è un risultato sul mondo reale: serve a mostrare le query.
+
+## Come si misura un funnel con windowFunnel?
+
+`windowFunnel(finestra)(ts, cond1, cond2, ...)` cerca, per ogni gruppo, la catena più lunga di eventi che soddisfano le condizioni nell'ordine dato, con ogni evento successivo entro la finestra in secondi dal primo, e restituisce il livello raggiunto (descritta nella [documentazione ufficiale di ClickHouse](https://clickhouse.com/docs)). Si raggruppa per visitatore e poi si contano i livelli. Qui la finestra è di 86.400 secondi, un giorno.
+
+```sql
+SELECT
+    canale,
+    countIf(livello >= 1) AS viste,
+    countIf(livello >= 2) AS carrello,
+    countIf(livello >= 3) AS checkout,
+    countIf(livello >= 4) AS acquisto
+FROM
+(
+    SELECT visitatore, any(canale) AS canale,
+        windowFunnel(86400)(ts, tipo = 'vista', tipo = 'carrello', tipo = 'checkout', tipo = 'acquisto') AS livello
+    FROM eventi
+    GROUP BY visitatore
+)
+GROUP BY canale ORDER BY canale;
+```
+
+Il canale `ads` conta 760 visitatori, 310 al carrello, 167 al checkout e 103 acquisti; `email` 739, 294, 137 e 97. I numeri si leggono in colonna, non per riga: ogni passo è un sottoinsieme del precedente per costruzione. Due scelte vanno dichiarate sempre, perché cambiano il risultato: la finestra di conversione e l'unità, cioè visitatore o sessione. Il corso le tratta nella lezione su [funnel e sessionizzazione](/course/advanced-sql/funnel-e-sessionizzazione).
+
+La stessa query, raggruppata per variante, serve a un confronto A/B. Il generatore assegna 60 per cento di probabilità di concludere dopo il checkout alla variante A e 70 alla B:
+
+```sql
+SELECT
+    variante,
+    count() AS visitatori,
+    countIf(livello = 4) AS acquisti,
+    round(100 * acquisti / visitatori, 1) AS conversione_pct
+FROM
+(
+    SELECT visitatore, any(variante) AS variante,
+        windowFunnel(86400)(ts, tipo = 'vista', tipo = 'carrello', tipo = 'checkout', tipo = 'acquisto') AS livello
+    FROM eventi
+    GROUP BY visitatore
+)
+GROUP BY variante ORDER BY variante;
+```
+
+La variante A chiude con 171 acquisti su 1.500 visitatori (11,4 per cento), la B con 223 (14,9 per cento). La differenza è costruita dal generatore, quindi la query serve a mostrare la forma, non a dimostrare un effetto. Su dati reali la tabella delle conversioni è il punto di partenza: per decidere se una differenza è rumore servono dimensione del campione e un test, come spiegato nella sezione del corso sulla [significatività statistica](/course/significativita-statistica/ab-test-dalla-variante-alla-decisione).
+
+## Come si calcola la retention di una coorte?
+
+`retention(cond1, cond2, ...)` restituisce un array di 0 e 1 per gruppo: il primo elemento indica se la prima condizione è vera, i successivi se anche la prima e la condizione i-esima lo sono (descritta nella [documentazione ufficiale di ClickHouse](https://clickhouse.com/docs)). Applicata per visitatore, con la coorte uguale al primo giorno in cui si è visto, e sommata per coorte, dà la tabella classica di ritenzione. La coorte si calcola con una funzione di finestra, `min(...) OVER (PARTITION BY visitatore)`.
+
+```sql
+SELECT
+    coorte,
+    sum(r[1]) AS giorno_0,
+    sum(r[2]) AS giorno_1,
+    sum(r[3]) AS giorno_7,
+    round(100 * giorno_1 / giorno_0, 1) AS ritenzione_g1_pct
+FROM
+(
+    SELECT
+        visitatore, coorte,
+        retention(giorno = coorte, giorno = coorte + 1, giorno = coorte + 7) AS r
+    FROM
+    (
+        SELECT visitatore, toDate(ts) AS giorno, min(toDate(ts)) OVER (PARTITION BY visitatore) AS coorte
+        FROM eventi
+    )
+    GROUP BY visitatore, coorte
+)
+GROUP BY coorte ORDER BY coorte;
+```
+
+La coorte del 1 novembre ha 449 visitatori, 127 tornati il giorno dopo (28,3 per cento) e 71 dopo sette giorni. Le sette coorti hanno una ritenzione al giorno 1 compresa tra 28,3 e 34,5 per cento. Il caso d'uso reale si complica con coorti per canale, per settimana e per primo acquisto, ma lo scheletro resta questo; la logica delle coorti è nella lezione [coorti e retention](/course/advanced-sql/coorti-e-retention). Un dettaglio che sfugge: i giorni oltre l'ultima data presente nei dati non sono zero, sono ancora da osservare, e vanno esclusi dal denominatore.
+
+## Come si ricostruiscono le sessioni?
+
+Una sessione è una sequenza di eventi dello stesso visitatore senza pause oltre una soglia, di solito 30 minuti. La tecnica è un flag che vale 1 quando il distacco dall'evento precedente supera la soglia, sommato in modo cumulato per numerare le sessioni.
+
+```sql
+SELECT
+    count() AS sessioni,
+    uniqExact(visitatore) AS visitatori,
+    round(sum(n_eventi) / count(), 2) AS eventi_per_sessione
+FROM
+(
+    SELECT visitatore, sessione, count() AS n_eventi
+    FROM
+    (
+        SELECT
+            visitatore, ts,
+            sum(nuova) OVER (PARTITION BY visitatore ORDER BY ts) AS sessione
+        FROM
+        (
+            SELECT visitatore, ts,
+                if(dateDiff('second', lagInFrame(ts, 1, toDateTime(0)) OVER (PARTITION BY visitatore ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), ts) > 1800, 1, 0) AS nuova
+            FROM eventi
+        )
+    )
+    GROUP BY visitatore, sessione
+);
+```
+
+I 10.605 eventi diventano 8.451 sessioni di 3.000 visitatori, con 1,25 eventi per sessione. Il valore predefinito `toDateTime(0)` in `lagInFrame` fa sì che il primo evento di ogni visitatore apra una sessione.
+
+Per l'attribuzione il percorso è analogo: si prendono i touchpoint che precedono la conversione dentro una finestra e si assegna il credito con una regola. Last touch e first touch si scrivono con `argMax` e `argMin`; i modelli multi-touch sono più lunghi, vedi [modelli di attribuzione](/course/analisi-marketing/modelli-attribuzione).
+
+## Perché ClickHouse regge gli eventi ad alto volume?
+
+Per tre motivi di progetto, non di marketing. La tabella è colonnare: una query che usa tre colonne su venti legge solo quelle tre, ed è il motivo per cui la scelta delle colonne in `SELECT` pesa sul costo. I dati sono ordinati secondo `ORDER BY` e divisi in parti: gli insert in append sono veloci e i filtri sulla chiave saltano intere porzioni di tabella. Infine le colonne ripetitive, come `canale` e `tipo` dichiarate `LowCardinality(String)`, si comprimono bene e si confrontano come interi (vedi la [documentazione ufficiale](https://clickhouse.com/docs)).
+
+Il confronto con un database transazionale va fatto sulle domande, non sul marchio: se le query leggono poche righe per chiave e il dato cambia spesso, un database riga per riga resta la scelta naturale; se aggregano milioni di eventi che non cambiano più, l'organizzazione a colonne fa la differenza. Per questo il tracking si tiene spesso in ClickHouse e l'anagrafica clienti altrove, con un collegamento tra le due tramite l'identificativo pseudonimo.
+
+Per tenere le dashboard veloci quando gli eventi diventano molti, si precalcolano i conteggi per minuto o per giorno con una materialized view, come spiegato in [Materialized Views in ClickHouse per il real-time analytics](/blog/materialized-views-clickhouse-real-time-analytics/). I conteggi distinti e i percentili richiedono stati di aggregazione, non somme.
+
+## Dove ClickHouse non basta?
+
+In tre punti, tutti a monte della tabella eventi.
+
+**Identity resolution.** ClickHouse conserva `visitatore`, ma non decide che il cookie del telefono, quello del portatile e l'email del cliente sono la stessa persona. Quella decisione richiede regole di collegamento, dati di accesso e qualità del match, e si prende in una CDP o in una pipeline apposta; la tabella eventi riceve l'identificativo già risolto. Se la mappatura cambia dopo, le righe storiche vanno riscritte con una pipeline, perché le tabelle MergeTree non sono pensate per aggiornamenti frequenti. Vedi [CDP e identity resolution](/course/analisi-marketing/cdp-identity-resolution-audience-activation).
+
+**Raccolta e consenso.** I dati arrivano da un tracciamento che ha già deciso cosa raccogliere e con quale consenso. Per i visitatori nell'UE, e quindi in Italia, i dati personali ricadono nel GDPR e l'accesso al dispositivo nelle regole sui cookie e tecnologie simili. Ne discendono scelte tecniche che la tabella eventi eredita: raccogliere solo i campi che servono alle domande, usare identificativi pseudonimi invece di email o IP in chiaro, definire per quanto tempo si conservano gli eventi e come si risponde a una richiesta di cancellazione. Questa nota non è una consulenza legale: le basi giuridiche e le scelte per il tuo caso spettano al titolare del trattamento e a un professionista. La parte tecnica del tracciamento lato server è in [server-side tracking](/course/analisi-marketing/server-side-tracking-gtm-server-capi).
+
+**Qualità del tracciamento.** Eventi duplicati, tag mancanti e orari sballati arrivano in tabella tali e quali. ClickHouse li conta con la stessa velocità con cui conta i dati giusti; i controlli di qualità vanno fatti in ingresso e con query di verifica periodiche.
+
+## Quando serve un aiuto esterno
+
+Lo schema degli eventi e la chiave di ordinamento sono scelte difficili da cambiare dopo qualche miliardo di righe. Se stai valutando ClickHouse per il tracking, puoi vedere i servizi nella [pagina ClickHouse](/clickhouse/) oppure chiedere una revisione dello schema e delle query più importanti nella [consulenza ClickHouse](/consulenza/clickhouse/).

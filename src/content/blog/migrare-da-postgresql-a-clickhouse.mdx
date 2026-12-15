@@ -1,0 +1,253 @@
+---
+title: "Come migrare da PostgreSQL a ClickHouse"
+seoTitle: "Migrare da PostgreSQL a ClickHouse: fasi e checklist"
+description: "Come spostare i carichi analitici da PostgreSQL a ClickHouse: fasi, modello denormalizzato, ORDER BY, CDC, doppia scrittura, cutover, rollback e riconciliazione."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Si può sostituire PostgreSQL con ClickHouse?"
+    answer: "Di norma no. ClickHouse è un database analitico colonnare, pensato per scansioni e aggregazioni su molte righe e per inserimenti a lotti. PostgreSQL resta la scelta per transazioni, vincoli e aggiornamenti puntuali. La migrazione sposta i soli carichi di lettura analitica, mentre PostgreSQL continua a essere la fonte di verità."
+  - question: "Come si portano gli UPDATE e i DELETE di PostgreSQL in ClickHouse?"
+    answer: "Si trasformano in nuove righe con una versione crescente e un flag di cancellazione, caricate in una tabella ReplacingMergeTree. La lettura usa FINAL oppure argMax per ottenere l'ultima versione di ogni chiave. Le mutation ALTER TABLE UPDATE e DELETE esistono, ma riscrivono intere parti dati e non sono adatte a un flusso continuo di modifiche."
+  - question: "Come si verifica che i dati migrati siano corretti?"
+    answer: "Con una riconciliazione ripetibile: si confrontano, per ogni intervallo di tempo, il numero di righe, la somma delle misure e un checksum calcolato sulle colonne chiave, nella sorgente e nella destinazione. Le finestre che non coincidono si analizzano riga per riga. La stessa query si ripete durante la doppia scrittura e prima del cutover."
+  - question: "Che tipo ClickHouse corrisponde a timestamptz di PostgreSQL?"
+    answer: "DateTime64(6, 'UTC'). PostgreSQL conserva timestamptz come istante assoluto con risoluzione al microsecondo, quindi la precisione 6 evita perdite. Il fuso orario si imposta alla lettura o nel tipo della colonna, senza trasformare l'istante in un'ora locale prima del caricamento."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Un'applicazione cresce, le dashboard iniziano a scansionare decine di milioni di righe sulla stessa istanza PostgreSQL che serve gli utenti, e qualcuno propone ClickHouse. La proposta è sensata, ma l'errore più comune è leggerla come una sostituzione. Una migrazione ben fatta non toglie PostgreSQL dal sistema: sposta i carichi di lettura analitica su un motore costruito per quel lavoro e lascia al database transazionale ciò che sa fare meglio.
+
+Questo articolo descrive le fasi in ordine, una checklist, la mappatura dei tipi di dato e gli errori che compaiono più spesso. L'esempio SQL gira su ClickHouse con dati sintetici, dichiarati come tali: non descrive nessun cliente reale e non contiene misure di prestazione.
+
+## Quali carichi di PostgreSQL conviene spostare in ClickHouse?
+
+Si sposta una query quando legge molte righe per restituirne poche: aggregazioni per giorno, paese o prodotto, conteggi di eventi, serie storiche. ClickHouse memorizza i dati per colonna e legge solo quelle richieste, per questo questi carichi gli sono congeniali. Restano in PostgreSQL le scritture transazionali, i vincoli di integrità, le ricerche per chiave primaria e tutto ciò che richiede di modificare una singola riga e rileggerla subito.
+
+Un criterio pratico: elenca le dieci query più costose della tua istanza (in PostgreSQL l'estensione pg_stat_statements serve a questo, vedi la [documentazione ufficiale](https://www.postgresql.org/docs/)) e per ciascuna chiediti se è una lettura aggregata, se tollera dati con qualche secondo o minuto di ritardo e se la sua tabella è prevalentemente append-only. Tre risposte affermative indicano un buon candidato. Parti da una sola tabella dei fatti, tipicamente quella degli eventi o degli ordini, non dall'intero schema.
+
+## Come si disegna il modello dati in ClickHouse?
+
+In PostgreSQL il modello è normalizzato e le query fanno join. In ClickHouse conviene denormalizzare le dimensioni più usate dentro la tabella dei fatti, perché una scansione su una tabella larga è più economica di un join ripetuto a ogni richiesta. Le dimensioni piccole e stabili si possono anche tenere separate e leggere tramite dizionari.
+
+La decisione che pesa di più è l'`ORDER BY`. Definisce l'ordine fisico delle righe e l'indice primario sparso: le query che filtrano sul prefisso della chiave leggono pochi blocchi, le altre scansionano molto di più. Si sceglie guardando i filtri delle query dominanti, mettendo davanti le colonne a bassa cardinalità o quelle che filtrano quasi sempre, di solito la data. Non coincide con la chiave primaria di PostgreSQL e non impone unicità.
+
+C'è un secondo effetto, che riguarda chi replica modifiche. Nella famiglia ReplacingMergeTree le righe con la stessa chiave di ordinamento vengono considerate versioni della stessa entità. Per questo la chiave deve contenere solo colonne che non cambiano mai nella vita di una riga, per esempio l'identificativo e la data di creazione, e non lo stato o gli attributi denormalizzati. Se una colonna della chiave cambia, la vecchia e la nuova versione non si riconoscono e coesistono. Maggiori dettagli nelle lezioni su [MergeTree e scelta dell'ORDER BY](/course/real-time-analytics/clickhouse-fondamenti/) e sul [pattern CDC](/course/real-time-analytics/cdc-pattern/).
+
+## Come funziona la mappatura dei tipi da PostgreSQL a ClickHouse?
+
+La tabella riassume le corrispondenze usate più spesso. Verifica sempre i casi limite sulla documentazione ufficiale di entrambi i sistemi ([ClickHouse](https://clickhouse.com/docs), [PostgreSQL](https://www.postgresql.org/docs/)).
+
+| PostgreSQL | ClickHouse | Nota |
+|---|---|---|
+| smallint, integer, bigint | Int16, Int32, Int64 | Usa il tipo più stretto che contiene i valori. Gli UInt solo se il dato non è mai negativo. |
+| numeric(p, s) | Decimal(p, s) | Mai Float per importi monetari. |
+| real, double precision | Float32, Float64 | Le somme in virgola mobile dipendono dall'ordine di calcolo. |
+| boolean | Bool | |
+| text, varchar | String | Per colonne con pochi valori distinti usa LowCardinality(String). |
+| enum | LowCardinality(String) o Enum8/Enum16 | L'Enum richiede un ALTER quando compare un valore nuovo. |
+| date | Date32 | Date copre un intervallo più ristretto e parte dal 1970. |
+| timestamp senza fuso | DateTime64(6) | Decidi e documenta in quale fuso sono state scritte le ore. |
+| timestamptz | DateTime64(6, 'UTC') | Istante assoluto, vedi sotto. |
+| uuid | UUID | |
+| json, jsonb | String, oppure il tipo JSON | Le chiavi usate nei filtri vanno estratte in colonne proprie. |
+| array | Array(T) | |
+| serial, identity | intero normale | ClickHouse non genera sequenze: l'identificativo arriva dalla sorgente. |
+
+## Quali fasi seguire, dalla prima copia al cutover?
+
+La sequenza che consiglio ha otto passi, ciascuno con un'uscita verificabile.
+
+1. **Scelta dei carichi.** Elenco delle query da spostare, con per ciascuna il ritardo massimo tollerabile e chi la consuma.
+2. **Modello e ORDER BY.** Tabella di destinazione in ClickHouse, scritta a partire dalle query dominanti, non dallo schema di origine.
+3. **Caricamento iniziale.** Copia dello storico a lotti, per intervalli di tempo. ClickHouse può leggere direttamente da PostgreSQL con la funzione di tabella `postgresql()`, oppure si passa da file (CSV, Parquet) esportati dalla sorgente. Annota l'istante di riferimento della copia.
+4. **Ingestione continua.** Le modifiche successive a quell'istante arrivano con un flusso CDC (per esempio Debezium su Kafka, o ClickPipes in ClickHouse Cloud) e vengono inserite a lotti, non riga per riga.
+5. **Doppia scrittura e confronto.** Per un periodo concordato l'applicazione continua a leggere da PostgreSQL mentre ClickHouse riceve gli stessi dati; la query di riconciliazione qui sotto gira a intervalli regolari.
+6. **Cutover.** Le letture analitiche passano a ClickHouse, per gradi: un singolo report, poi una dashboard, poi il resto. Scegli tu il criterio di passaggio e lo scrivi prima, non dopo.
+7. **Rollback.** Finché PostgreSQL riceve ancora le scritture, tornare indietro significa rimettere il puntatore delle letture alla sorgente. Va provato prima del cutover, non descritto soltanto.
+8. **Dismissione.** Solo dopo un periodo di stabilità si tolgono gli indici e le query analitiche da PostgreSQL.
+
+Il flusso di righe modificate e cancellate si gestisce con una tabella ReplacingMergeTree, come spiegato nella lezione su [DELETE e UPDATE](/course/real-time-analytics/delete-e-update/) e nella lezione sui [pattern di ingestione](/course/real-time-analytics/clickhouse-ottimizzazione/).
+
+## Come si crea la tabella di destinazione e si riconciliano i dati?
+
+L'esempio seguente usa dati sintetici generati da `numbers()`. Due tabelle `pg_clienti` e `pg_ordini` fanno da stand-in dello snapshot di PostgreSQL (in produzione sarebbero la sorgente o i file esportati). La tabella `ordini_ch` è la destinazione denormalizzata: il paese del cliente è copiato nella riga, la chiave contiene solo colonne immutabili.
+
+```sql
+-- Dati sintetici: due tabelle che rappresentano lo snapshot di PostgreSQL.
+CREATE TABLE pg_clienti
+(
+    id_cliente Int32,
+    paese String
+)
+ENGINE = MergeTree
+ORDER BY id_cliente;
+
+INSERT INTO pg_clienti
+SELECT toInt32(number + 1), ['IT', 'DE', 'FR', 'ES'][number % 4 + 1]
+FROM numbers(1000);
+
+CREATE TABLE pg_ordini
+(
+    id_ordine Int64,
+    id_cliente Int32,
+    stato String,
+    importo Decimal(12, 2),
+    creato_il DateTime64(6, 'UTC'),
+    aggiornato_il DateTime64(6, 'UTC'),
+    nota Nullable(String)
+)
+ENGINE = MergeTree
+ORDER BY id_ordine;
+
+INSERT INTO pg_ordini
+SELECT
+    toInt64(number + 1),
+    toInt32(number % 1000 + 1),
+    ['nuovo', 'pagato', 'spedito'][number % 3 + 1],
+    toDecimal64(cityHash64(number) % 100000, 2) / 100,
+    toDateTime64('2026-01-01 00:00:00', 6, 'UTC') + toIntervalHour(number),
+    toDateTime64('2026-01-01 00:00:00', 6, 'UTC') + toIntervalHour(number),
+    if(number % 7 = 0, NULL, concat('nota-', toString(number)))
+FROM numbers(50000);
+```
+
+La tabella di destinazione e il caricamento iniziale:
+
+```sql
+-- Destinazione: dimensione denormalizzata, chiave fatta di colonne immutabili,
+-- versione e flag di cancellazione per accogliere le modifiche del CDC.
+CREATE TABLE ordini_ch
+(
+    id_ordine Int64,
+    id_cliente Int32,
+    paese_cliente LowCardinality(String),
+    stato LowCardinality(String),
+    importo Decimal(12, 2),
+    creato_il DateTime64(6, 'UTC'),
+    nota Nullable(String),
+    _versione UInt64,
+    _eliminato UInt8
+)
+ENGINE = ReplacingMergeTree(_versione, _eliminato)
+PARTITION BY toYYYYMM(creato_il)
+ORDER BY (toDate(creato_il), id_ordine);
+
+-- Caricamento iniziale: join con la dimensione fatto una volta sola, in ingresso.
+-- La versione è l'istante di ultima modifica in microsecondi.
+INSERT INTO ordini_ch
+SELECT
+    o.id_ordine,
+    o.id_cliente,
+    c.paese,
+    o.stato,
+    o.importo,
+    o.creato_il,
+    o.nota,
+    toUInt64(toUnixTimestamp64Micro(o.aggiornato_il)),
+    0
+FROM pg_ordini AS o
+LEFT JOIN pg_clienti AS c ON c.id_cliente = o.id_cliente
+SETTINGS async_insert = 0;
+```
+
+Ora si simula ciò che accade dopo la copia: la sorgente cambia e il flusso CDC consegna le modifiche. Tre ordini cambiano stato, uno viene cancellato, e un ordine nuovo nasce in PostgreSQL ma non è ancora arrivato a ClickHouse. È la discrepanza che la riconciliazione deve trovare.
+
+```sql
+-- La sorgente cambia: tre ordini passano a 'spedito', uno viene cancellato, uno nuovo nasce.
+INSERT INTO pg_ordini
+SELECT id_ordine, id_cliente, 'spedito', importo, creato_il,
+       toDateTime64('2026-03-01 00:00:00', 6, 'UTC'), nota
+FROM pg_ordini WHERE id_ordine IN (10, 20, 30);
+
+CREATE TABLE pg_ordini_attuale ENGINE = MergeTree ORDER BY id_ordine AS
+SELECT id_ordine, argMax(id_cliente, aggiornato_il) AS id_cliente,
+       argMax(stato, aggiornato_il) AS stato, argMax(importo, aggiornato_il) AS importo,
+       argMax(creato_il, aggiornato_il) AS creato_il, argMax(nota, aggiornato_il) AS nota
+FROM pg_ordini
+WHERE id_ordine NOT IN (40)
+GROUP BY id_ordine;
+
+INSERT INTO pg_ordini_attuale VALUES
+    (50001, 7, 'nuovo', 19.90, toDateTime64('2026-03-02 10:00:00', 6, 'UTC'), NULL);
+
+-- Il flusso CDC consegna le modifiche (versione più alta) e la cancellazione, ma non l'ordine 50001.
+INSERT INTO ordini_ch
+SELECT o.id_ordine, o.id_cliente, c.paese, 'spedito', o.importo, o.creato_il, o.nota,
+       toUInt64(toUnixTimestamp64Micro(toDateTime64('2026-03-01 00:00:00', 6, 'UTC'))), 0
+FROM pg_ordini AS o
+LEFT JOIN pg_clienti AS c ON c.id_cliente = o.id_cliente
+WHERE o.id_ordine IN (10, 20, 30) AND o.aggiornato_il < toDateTime64('2026-03-01', 6, 'UTC')
+SETTINGS async_insert = 0;
+
+INSERT INTO ordini_ch
+SELECT o.id_ordine, o.id_cliente, c.paese, o.stato, o.importo, o.creato_il, o.nota,
+       toUInt64(toUnixTimestamp64Micro(toDateTime64('2026-03-01 00:00:00', 6, 'UTC'))), 1
+FROM pg_ordini AS o
+LEFT JOIN pg_clienti AS c ON c.id_cliente = o.id_cliente
+WHERE o.id_ordine = 40
+SETTINGS async_insert = 0;
+```
+
+La query di riconciliazione confronta per mese tre grandezze: righe, somma degli importi e un checksum (XOR di un hash delle colonne chiave). Un conteggio uguale non basta: due insiemi di righe diversi possono avere lo stesso numero di elementi.
+
+```sql
+-- Riconciliazione per mese: righe, somma e checksum, sorgente contro destinazione.
+-- Si leggono solo le finestre che non coincidono.
+WITH
+sorgente AS
+(
+    SELECT toYYYYMM(creato_il) AS mese, count() AS righe, sum(importo) AS totale,
+           groupBitXor(cityHash64(id_ordine, stato, toString(importo))) AS checksum
+    FROM pg_ordini_attuale
+    GROUP BY mese
+),
+destinazione AS
+(
+    SELECT toYYYYMM(creato_il) AS mese, count() AS righe, sum(importo) AS totale,
+           groupBitXor(cityHash64(id_ordine, stato, toString(importo))) AS checksum
+    FROM ordini_ch FINAL
+    WHERE _eliminato = 0
+    GROUP BY mese
+)
+SELECT
+    mese,
+    s.righe AS righe_pg, d.righe AS righe_ch,
+    s.totale AS totale_pg, d.totale AS totale_ch,
+    s.checksum != d.checksum AS checksum_diverso
+FROM sorgente AS s
+FULL JOIN destinazione AS d USING (mese)
+WHERE s.righe != d.righe OR s.totale != d.totale OR s.checksum != d.checksum
+ORDER BY mese;
+```
+
+L'unica finestra che compare in uscita è quella dell'ordine 50001, mancante a destinazione. Gli ordini modificati e quello cancellato non producono differenze, perché `FINAL` applica la versione più recente e il flag `_eliminato`. Da qui il lavoro è ristretto: si scende dal mese al giorno e poi alla riga, finché si individua il record e la causa.
+
+## Quali errori compaiono più spesso in una migrazione?
+
+**UPDATE come in PostgreSQL.** Scrivere `ALTER TABLE ... UPDATE` a ogni modifica della sorgente riscrive intere parti dati. Per un flusso continuo si usano versioni e ReplacingMergeTree, e le mutation restano per le correzioni rare.
+
+**Chiavi sbagliate.** Due varianti: usare la chiave primaria di PostgreSQL come ORDER BY senza guardare i filtri, oppure inserire nella chiave una colonna che cambia, e ritrovarsi con versioni duplicate. ClickHouse non impone unicità: una `PRIMARY KEY` non rifiuta i duplicati.
+
+**NULL.** Una colonna `Nullable` costa spazio e velocità, perché porta con sé una maschera. Se la sorgente usa NULL con un significato preciso, mantienilo. Se è solo "valore assente" e hai un default sensato, una colonna non nullable è più economica. Decidi per colonna, non per tabella, e verifica che il confronto in riconciliazione tratti i NULL allo stesso modo nei due lati.
+
+**Timestamp e fuso orario.** `timestamptz` di PostgreSQL rappresenta un istante assoluto, mentre `timestamp` senza fuso è un'ora "da muro" priva di riferimento ([documentazione PostgreSQL sui tipi data e ora](https://www.postgresql.org/docs/current/datatype-datetime.html)). Caricare la seconda come se fosse la prima sposta gli orari di ore intere e lo si scopre mesi dopo, nei report giornalieri. Documenta il fuso di origine di ogni colonna prima del caricamento, usa la precisione 6 per non perdere microsecondi e applica la conversione al fuso locale solo in lettura.
+
+**Insert riga per riga.** Il flusso continuo va raggruppato in lotti. Molti insert minuscoli creano troppe parti dati e ClickHouse può rifiutare nuovi insert finché i merge non recuperano. Le regole di dimensionamento dei lotti sono nella lezione sui [pattern di ingestione](/course/real-time-analytics/clickhouse-ottimizzazione/).
+
+## Checklist di fine migrazione
+
+- Le query da spostare sono elencate, con ritardo tollerato e consumatori.
+- La tabella di destinazione ha un ORDER BY derivato dalle query, con colonne immutabili.
+- Ogni colonna ha un tipo documentato, con scelta esplicita su NULL e fuso orario.
+- Il caricamento iniziale ha un istante di riferimento annotato.
+- Il flusso CDC trasporta versione e flag di cancellazione.
+- La riconciliazione per finestre gira in automatico e il suo esito è registrato.
+- Il rollback è stato provato prima del cutover.
+- Il criterio per dismettere le query analitiche in PostgreSQL è scritto.
+
+## Quando serve un aiuto esterno
+
+Una migrazione si può fare in autonomia quando il team conosce già entrambi i sistemi e il carico è circoscritto. Un supporto esterno aiuta nei punti in cui un errore costa di più: la scelta di ORDER BY e partizioni su dati reali, il disegno del flusso CDC, il piano di cutover e rollback. Se vuoi un parere su questi passaggi, trovi i dettagli su [consulenza ClickHouse](/consulenza/clickhouse/) e sul [servizio di migrazione](/clickhouse/migrazione/). Per approfondire da solo, parti dalla lezione su [ClickHouse come database colonnare](/course/data-warehousing/clickhouse/).
