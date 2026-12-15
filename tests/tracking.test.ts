@@ -189,6 +189,7 @@ describe('trackEvent (coda prima di GA)', () => {
   let win: {
     __ginnytechGaLoaded?: boolean;
     __ginnytechEventQueue?: Array<[string, Record<string, string | number | boolean>]>;
+    __ginnytechConsentRevoked?: boolean;
     gtag?: ReturnType<typeof vi.fn>;
   };
   let consent: string | null;
@@ -223,7 +224,15 @@ describe('trackEvent (coda prima di GA)', () => {
     consent = value;
     trackEvent('booking_clicked', { location: 'landing' }, { beacon: true });
     expect(win.gtag).not.toHaveBeenCalled();
-    expect(win.__ginnytechEventQueue).toEqual([['booking_clicked', { location: 'landing' }]]);
+    expect(win.__ginnytechEventQueue).toEqual([
+      ['booking_clicked', { location: 'landing', transport_type: 'beacon' }],
+    ]);
+  });
+
+  it('un evento accodato senza beacon non riceve transport_type', () => {
+    consent = 'analytics-granted';
+    trackEvent('email_prepared', { location: 'footer' });
+    expect(win.__ginnytechEventQueue).toEqual([['email_prepared', { location: 'footer' }]]);
   });
 
   it('con GA avviato chiama gtag con transport_type beacon se richiesto', () => {
@@ -250,6 +259,31 @@ describe('trackEvent (coda prima di GA)', () => {
     consent = null;
     trackEvent('email_prepared', { location: 'footer' });
     expect(win.gtag).toHaveBeenCalledWith('event', 'email_prepared', { location: 'footer' });
+  });
+
+  it('con GA avviato e consenso poi revocato non invia più nulla', () => {
+    win.__ginnytechGaLoaded = true;
+    win.__ginnytechConsentRevoked = true;
+    trackEvent('booking_clicked', { location: 'landing' }, { beacon: true });
+    trackEvent('quiz_submit', { quiz_id: 'q1' });
+    expect(win.gtag).not.toHaveBeenCalled();
+  });
+
+  it('con consenso revocato non accoda nemmeno se localStorage dice ancora "granted" (scrittura fallita)', () => {
+    consent = 'analytics-granted';
+    win.__ginnytechConsentRevoked = true;
+    trackEvent('booking_clicked', { location: 'landing' });
+    expect(win.__ginnytechEventQueue ?? []).toHaveLength(0);
+  });
+
+  it('il consenso dato di nuovo riabilita l\'invio', () => {
+    win.__ginnytechGaLoaded = true;
+    win.__ginnytechConsentRevoked = true;
+    trackEvent('booking_clicked', { location: 'landing' });
+    expect(win.gtag).not.toHaveBeenCalled();
+    win.__ginnytechConsentRevoked = false;
+    trackEvent('booking_clicked', { location: 'landing' });
+    expect(win.gtag).toHaveBeenCalledTimes(1);
   });
 
   it('la coda tiene al massimo 20 elementi', () => {

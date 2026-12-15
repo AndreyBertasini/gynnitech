@@ -462,7 +462,11 @@ const findingsSection = (title: string, findings: Finding[]) => {
   const lines = [`## ${title}`, ''];
   if (findings.length === 0) return [...lines, 'Nessuna.', ''];
   const byCode = new Map<string, Finding[]>();
-  for (const finding of findings) byCode.set(finding.code, [...(byCode.get(finding.code) ?? []), finding]);
+  for (const finding of findings) {
+    const group = byCode.get(finding.code);
+    if (group) group.push(finding);
+    else byCode.set(finding.code, [finding]);
+  }
   for (const [code, group] of byCode) {
     lines.push(`### \`${code}\` (${group.length})`, '');
     for (const finding of group.slice(0, EXAMPLES_PER_CODE)) lines.push(`- \`${finding.path}\`: ${finding.message}`);
