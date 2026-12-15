@@ -1,0 +1,214 @@
+---
+title: "Come ottimizzare le query ClickHouse: metodo e misure"
+seoTitle: "Ottimizzare le query ClickHouse: metodo e misure"
+description: "Come ottimizzare le query ClickHouse da rows_read e EXPLAIN: ORDER BY, PREWHERE, tipi di dato, proiezioni e JOIN, con misure su dati sintetici."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Da dove si comincia per ottimizzare una query lenta in ClickHouse?"
+    answer: "Si misura quante righe e quanti byte legge la query (rows_read e bytes_read) e si guarda EXPLAIN indexes = 1 per vedere quanti granuli l'indice primario scarta. Se la query legge quasi tutta la tabella per rispondere a una domanda selettiva, il problema è quasi sempre la chiave ORDER BY, non la potenza della macchina."
+  - question: "Quando serve PREWHERE in ClickHouse?"
+    answer: "Quando una condizione su una colonna fuori dalla chiave primaria scarta molte righe e la query legge anche colonne larghe. ClickHouse sposta di norma la condizione in PREWHERE da solo; scriverlo a mano serve quando l'ottimizzatore non lo fa o per forzare l'ordine di lettura delle colonne."
+  - question: "Una proiezione o una materialized view è meglio di un ORDER BY diverso?"
+    answer: "Sono l'ultima leva, non la prima. Vanno bene per una aggregazione ripetuta o per un secondo ordinamento di una sola query importante. Se la chiave ORDER BY della tabella è sbagliata per la maggior parte delle query, conviene ridisegnare la tabella."
+  - question: "SELECT * è davvero un problema in ClickHouse?"
+    answer: "Sì, perché ClickHouse è colonnare: ogni colonna richiesta è un file in più da leggere e decomprimere. Nel test dell'articolo la stessa query legge 120.318 byte con SELECT * e 53.788 byte chiedendo due colonne, su una tabella con una sola colonna di testo largo."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Una query ClickHouse lenta quasi mai si risolve con più CPU. Si risolve leggendo meno dati: meno righe, meno colonne, meno byte per valore. Il resto è dettaglio. Questo articolo mette in fila le leve in ordine di costo, dalla misura iniziale fino alle proiezioni, e per ciascuna mostra una query "prima" e una "dopo" con i numeri di lettura misurati.
+
+I dati sono sintetici e generati nello script: 2.000.000 di eventi su circa 70 giorni, 5.000 clienti, 8 paesi, una colonna `nota` di testo largo. Le misure sono state prese con chDB 4.5.1, che incorpora ClickHouse 26.11. Contano rows_read e bytes_read, cioè quanto la query ha letto. I tempi non sono riportati: dipendono dalla macchina, le righe lette no. Chi vuole ripetere le misure trova ogni blocco eseguibile in sequenza.
+
+## Qual è il primo passo per ottimizzare una query ClickHouse?
+
+Misurare quanto legge, prima di cambiare qualsiasi cosa. Nel client ClickHouse ogni query riporta righe e byte letti; in chDB e nell'interfaccia HTTP gli stessi valori sono nelle statistiche della risposta. In produzione la fonte è `system.query_log`, che qui non è disponibile e quindi non uso nei blocchi eseguibili.
+
+Lo schema di partenza ha la chiave `ORDER BY ts`, la scelta istintiva per una tabella di eventi.
+
+```sql
+CREATE TABLE eventi_a
+(
+    ts DateTime,
+    id_cliente UInt32,
+    paese String,
+    stato String,
+    importo Float64,
+    nota String
+)
+ENGINE = MergeTree
+ORDER BY ts;
+
+INSERT INTO eventi_a
+SELECT toDateTime('2026-01-01 00:00:00') + number * 3,
+       intHash32(number) % 5000,
+       ['IT','DE','FR','ES','NL','PL','SE','AT'][1 + intHash32(number + 1) % 8],
+       ['ok','ok','ok','ok','ok','ok','ok','errore','rimborso','attesa'][1 + intHash32(number + 2) % 10],
+       (intHash32(number + 3) % 10000) / 100,
+       concat('nota-', toString(intHash32(number + 4) % 100000), '-', repeat('x', 40))
+FROM numbers(2000000);
+
+OPTIMIZE TABLE eventi_a FINAL;
+
+SELECT count(), sum(importo) FROM eventi_a WHERE id_cliente = 42;
+```
+
+La query cerca un solo cliente e trova 417 righe. Per trovarle legge 2.000.000 di righe, cioè tutta la tabella (20.491.920 byte). `EXPLAIN indexes = 1` dice lo stesso in forma leggibile.
+
+```sql
+EXPLAIN indexes = 1 SELECT count() FROM eventi_a WHERE id_cliente = 42;
+```
+
+Nel piano compare `Granules: 245/245` nella sezione `PrimaryKey`: l'indice non ha scartato nulla. Un granulo è il blocco minimo di 8.192 righe che ClickHouse legge o salta. Il rapporto granuli letti su granuli totali è il numero da guardare per primo.
+
+Questo è il metodo, e ha un ordine preciso. Prima si legge il piano e si risponde a una domanda sola: l'indice primario sta scartando granuli oppure no? Se no, nessuna leva successiva (tipi, PREWHERE, proiezioni) risolve il problema alla radice, perché la query continua a percorrere l'intera tabella. Se sì, si passa a ridurre le colonne lette e il costo per valore. Cambiare una cosa alla volta e rimisurare è l'unico modo di sapere quale intervento ha funzionato. Il corso spiega perché l'indice è sparso e cosa sia un granulo nella lezione sui [fondamenti di ClickHouse](/course/real-time-analytics/clickhouse-fondamenti/).
+
+## Come si sceglie l'ordine delle colonne in ORDER BY?
+
+In base ai filtri che le query usano davvero. La chiave primaria di una tabella MergeTree è un indice sparso sull'ordinamento fisico dei dati: un filtro sul prefisso della chiave salta quasi tutto, un filtro su una colonna in coda salta poco o niente. La stessa tabella con chiave `(id_cliente, ts)` risponde alla stessa domanda in modo diverso.
+
+```sql
+CREATE TABLE eventi_b AS eventi_a ENGINE = MergeTree ORDER BY (id_cliente, ts);
+INSERT INTO eventi_b SELECT * FROM eventi_a;
+OPTIMIZE TABLE eventi_b FINAL;
+
+SELECT count(), sum(importo) FROM eventi_b WHERE id_cliente = 42;
+
+EXPLAIN indexes = 1 SELECT count() FROM eventi_b WHERE id_cliente = 42;
+
+SELECT count() FROM eventi_a WHERE id_cliente = 42 AND ts >= '2026-01-10' AND ts < '2026-01-17';
+SELECT count() FROM eventi_b WHERE id_cliente = 42 AND ts >= '2026-01-10' AND ts < '2026-01-17';
+```
+
+Stessa risposta (417 righe), ma rows_read passa da 2.000.000 a 8.192 e bytes_read da 20.491.920 a 41.176. Nel piano compare `Granules: 1/245`. Con un filtro combinato su cliente e una settimana di tempo, la tabella `eventi_a` legge 212.992 righe e `eventi_b` ne legge 8.192.
+
+Il costo esiste e va dichiarato. La nuova chiave penalizza le query che filtrano solo per tempo: su `eventi_b` un filtro su una settimana, senza cliente, legge 2.000.000 di righe, mentre su `eventi_a` ne legge 16.385 (le due query in fondo al blocco seguente). Non esiste una chiave ottima per tutte le query, e una tabella ha una sola chiave primaria. Si sceglie guardando i filtri più frequenti e costosi, e come regola pratica si mettono in testa le colonne usate più spesso in uguaglianza e quelle con meno valori distinti. Il [corso](/course/real-time-analytics/clickhouse-fondamenti/) approfondisce il ruolo della chiave primaria in MergeTree.
+
+```sql
+SELECT count() FROM eventi_a WHERE ts >= '2026-01-10' AND ts < '2026-01-17';
+SELECT count() FROM eventi_b WHERE ts >= '2026-01-10' AND ts < '2026-01-17';
+```
+
+## SELECT * costa davvero più di due colonne?
+
+Sì, perché ClickHouse è colonnare: ogni colonna nominata è uno stream da leggere e decomprimere. `SELECT *` le legge tutte, anche quelle che l'applicazione ignora. Con una colonna di testo largo come `nota` la differenza si vede subito.
+
+```sql
+SELECT * FROM eventi_b WHERE id_cliente = 42 ORDER BY ts DESC LIMIT 3;
+SELECT ts, importo FROM eventi_b WHERE id_cliente = 42 ORDER BY ts DESC LIMIT 3;
+```
+
+Le righe lette sono 16.384 in entrambi i casi, i byte letti sono 120.318 contro 53.788. Il guadagno cresce con la larghezza delle colonne scartate. Su una tabella con decine di colonne e qualche stringa lunga, elencare le colonne è la modifica più economica che esista.
+
+## Quando serve PREWHERE?
+
+Quando il filtro cade su una colonna fuori dalla chiave e la query legge anche colonne larghe. PREWHERE legge prima solo le colonne del filtro, individua le righe che passano e legge le altre colonne soltanto per quelle. Nel test il filtro `importo = 99.99` lascia 202 righe su 2.000.000, mentre la query legge anche `nota`.
+
+```sql
+SELECT count(), max(nota) FROM eventi_a WHERE importo = 99.99
+SETTINGS optimize_move_to_prewhere = 0;
+
+SELECT count(), max(nota) FROM eventi_a PREWHERE importo = 99.99
+SETTINGS optimize_move_to_prewhere = 0;
+
+SELECT count(), max(nota) FROM eventi_a WHERE importo = 99.99;
+```
+
+Con lo spostamento automatico disattivato, il `WHERE` legge 123.778.440 byte; il `PREWHERE` esplicito ne legge 54.339.881. La terza query, lasciata ai default, ne legge 54.330.665: ClickHouse ha spostato il filtro da solo. In pratica `PREWHERE` a mano serve poco; serve sapere che esiste e controllare, quando una query su colonne larghe legge troppo, che l'ottimizzatore lo abbia applicato.
+
+## I tipi di dato cambiano davvero la lettura?
+
+Cambiano lo spazio su disco e i byte letti da ogni query che tocca quelle colonne. Tre interventi sono quasi sempre sicuri: `LowCardinality(String)` per le stringhe con poche decine o centinaia di valori distinti, interi della larghezza giusta (`UInt16` per 5.000 clienti invece di `UInt32`), niente `Nullable` se non serve. La stessa tabella ridisegnata:
+
+```sql
+CREATE TABLE eventi_c
+(
+    ts DateTime,
+    id_cliente UInt16,
+    paese LowCardinality(String),
+    stato LowCardinality(String),
+    importo Float32,
+    nota String
+)
+ENGINE = MergeTree
+ORDER BY (id_cliente, ts);
+
+INSERT INTO eventi_c SELECT * FROM eventi_a;
+OPTIMIZE TABLE eventi_c FINAL;
+
+SELECT table, sum(data_compressed_bytes) AS compressi
+FROM system.columns
+WHERE database = currentDatabase() AND table IN ('eventi_b', 'eventi_c')
+GROUP BY table ORDER BY table;
+
+SELECT paese, stato, count(), sum(importo) FROM eventi_b GROUP BY paese, stato ORDER BY paese, stato LIMIT 2;
+SELECT paese, stato, count(), sum(importo) FROM eventi_c GROUP BY paese, stato ORDER BY paese, stato LIMIT 2;
+```
+
+Lo spazio compresso scende da 38.312.979 a 31.792.994 byte; la colonna `stato` da 5.060.739 a 990.436. L'aggregazione per paese e stato legge 38.803.442 byte su `eventi_b` e 12.000.000 su `eventi_c`. C'è un prezzo: `Float32` ha meno precisione di `Float64`, e nel test la somma di `importo` per paese e stato (AT, attesa) è 1225972.5997 invece di 1225972.6, con scarti nell'ordine del decimillesimo. Per importi monetari la scelta corretta è `Decimal`, non un float più stretto.
+
+## Quando conviene una proiezione o una materialized view?
+
+Per ultime. Una proiezione conserva dentro la stessa tabella una copia pre-aggregata o riordinata dei dati, e ClickHouse la usa da solo quando la query la può sfruttare ([proiezioni](https://clickhouse.com/docs/concepts/features/projections/projections)). Costa spazio e rallenta ogni insert, perché va mantenuta. Ha senso per una aggregazione ripetuta di continuo, tipicamente il totale di una dashboard.
+
+```sql
+SELECT paese, count(), sum(importo) FROM eventi_c GROUP BY paese ORDER BY paese;
+
+ALTER TABLE eventi_c ADD PROJECTION p_paese (SELECT paese, count(), sum(importo) GROUP BY paese);
+ALTER TABLE eventi_c MATERIALIZE PROJECTION p_paese SETTINGS mutations_sync = 2;
+
+SELECT paese, count(), sum(importo) FROM eventi_c GROUP BY paese ORDER BY paese;
+```
+
+Prima della proiezione la query legge 2.000.000 di righe (10.000.000 byte); dopo ne legge 8 (352 byte), una per paese. Una materialized view incrementale fa lo stesso lavoro scrivendo il risultato in una tabella a parte, con il vantaggio di poterla interrogare direttamente e il costo di gestirla a mano ([materialized view incrementali](https://clickhouse.com/docs/concepts/features/materialized-views/incremental-materialized-view)). Ne parla la lezione sulle [materialized view](/course/real-time-analytics/materialized-views/).
+
+```sql
+CREATE TABLE eventi_d AS eventi_c ENGINE = MergeTree ORDER BY (id_cliente, ts);
+CREATE TABLE per_paese (paese LowCardinality(String), n UInt64, tot Float64)
+ENGINE = SummingMergeTree ORDER BY paese;
+CREATE MATERIALIZED VIEW mv_paese TO per_paese AS
+SELECT paese, count() AS n, sum(importo) AS tot FROM eventi_d GROUP BY paese;
+
+INSERT INTO eventi_d SELECT * FROM eventi_a;
+
+SELECT paese, sum(n) AS eventi, round(sum(tot)) AS totale FROM per_paese GROUP BY paese ORDER BY paese;
+```
+
+Il ritorno a una chiave giusta resta più economico di entrambe: se la maggior parte delle query filtra per cliente, una proiezione sul tempo è un cerotto. La proiezione ha inoltre un limite di perimetro: vale solo per la tabella a cui appartiene, mentre la materialized view può unire più tabelle e riscrivere il dato in un'altra forma. Se la tabella si aggiorna di rado e le aggregazioni sono sempre le stesse, la proiezione è la via più semplice; se serve una tabella di sintesi interrogabile da sola, la vista.
+
+## Come si scrive un JOIN che non fa male?
+
+Tenendo piccolo il lato destro e riducendo le righe prima di unirle. Con l'algoritmo hash, il più comune, ClickHouse costruisce in memoria una tabella dal lato destro, quindi un lato destro da milioni di righe è il caso peggiore. Per un JOIN tra una tabella eventi e una dimensione, la dimensione sta a destra; e se serve solo un totale per cliente, si aggrega prima.
+
+```sql
+CREATE TABLE clienti (id_cliente UInt32, segmento LowCardinality(String), nome String)
+ENGINE = MergeTree ORDER BY id_cliente;
+INSERT INTO clienti
+SELECT number, ['base','plus','premium'][1 + number % 3], concat('cliente-', toString(number))
+FROM numbers(5000);
+
+SELECT c.segmento, count() AS eventi, round(sum(e.importo)) AS totale
+FROM eventi_a AS e INNER JOIN clienti AS c ON e.id_cliente = c.id_cliente
+GROUP BY c.segmento ORDER BY c.segmento;
+
+SELECT c.segmento, sum(t.n) AS eventi, round(sum(t.tot)) AS totale
+FROM (SELECT id_cliente, count() AS n, sum(importo) AS tot FROM eventi_a GROUP BY id_cliente) AS t
+INNER JOIN clienti AS c ON t.id_cliente = c.id_cliente
+GROUP BY c.segmento ORDER BY c.segmento;
+
+SELECT count() AS righe_nel_join FROM (SELECT id_cliente FROM eventi_a GROUP BY id_cliente);
+```
+
+Le due query danno lo stesso risultato. Nella prima il JOIN vede 2.000.000 di righe sul lato eventi; nella seconda ne vede 5.000, quante sono le righe del sottoquery aggregato. Le righe lette dalle tabelle sono le stesse (2.005.000 in entrambi i casi): il guadagno non sta nella lettura ma nel lavoro che entra nel JOIN, che con tabelle grandi diventa memoria e tempo. Non l'ho misurato qui e non lo quantifico. Per le dimensioni usate di frequente, un [dizionario](/course/real-time-analytics/dizionari/) evita del tutto il JOIN.
+
+## In che ordine applicare le leve?
+
+Dalla più economica alla più invasiva. Prima la misura con rows_read e `EXPLAIN indexes = 1`. Poi le colonne elencate al posto di `SELECT *`, che non costa nulla. Poi la chiave `ORDER BY`, se il piano mostra granuli non scartati e la tabella si può ricreare. Poi i tipi di dato, che riducono i byte letti senza toccare le query. Solo dopo proiezioni e materialized view, che aggiungono lavoro a ogni insert e un oggetto in più da mantenere. I JOIN si rivedono in parallelo, perché dipendono da come sono scritte le query e non dallo schema. Ogni passaggio ha un numero di partenza e uno di arrivo: se il numero non cambia, la modifica non serve e si torna indietro.
+
+## Quando serve un aiuto esterno
+
+Se dopo questi passaggi una query importante legge ancora troppo, il problema è di solito nel modello dei dati: chiave, partizionamento, granularità. Sono scelte che si pagano caro da cambiare a tabelle piene. Posso fare una revisione dello schema e delle query più costose del tuo cluster; i dettagli sono nella pagina [ottimizzazione ClickHouse](/clickhouse/ottimizzazione/) e nella [consulenza ClickHouse](/consulenza/clickhouse/).
+
+Per approfondire sul corso: [fondamenti di ClickHouse](/course/real-time-analytics/clickhouse-fondamenti/), [pattern di ingestion in tempo reale](/course/real-time-analytics/clickhouse-ottimizzazione/), [ClickHouse nel data warehouse](/course/data-warehousing/clickhouse/) e [materialized view](/course/real-time-analytics/materialized-views/).

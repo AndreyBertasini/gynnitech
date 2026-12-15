@@ -1,0 +1,226 @@
+/**
+ * Registro delle pagine del polo ClickHouse (consulenza, servizi, strumenti, FAQ).
+ * Una sola sorgente per: titoli, descrizioni, breadcrumb, navigazione interna, sitemap e FAQ
+ * (le FAQ visibili e il JSON-LD FAQPage sono generati dalla stessa lista, così non divergono).
+ * Il contenuto delle pagine è in src/pages/clickhouse/*.astro e src/pages/consulenza/clickhouse.astro.
+ */
+
+export type ChFaq = { q: string; a: string };
+
+export type ChPage = {
+  /** Percorso canonico con slash finale. */
+  path: string;
+  /** File sorgente, per il lastmod della sitemap. */
+  source: string;
+  /** Etichetta breve per navigazione e breadcrumb. */
+  label: string;
+  /** Tag <title>, ≤ 60 caratteri. */
+  title: string;
+  description: string;
+  h1: string;
+  /** Data di ultimo aggiornamento dei contenuti (ISO). */
+  dateModified: string;
+  kind: 'landing' | 'hub' | 'service' | 'tool' | 'faq';
+  faq?: ChFaq[];
+};
+
+export const CH_DATE_PUBLISHED = '2026-12-15';
+
+export const CH_HUB_PATH = '/clickhouse/';
+export const CH_LANDING_PATH = '/consulenza/clickhouse/';
+
+const faqLanding: ChFaq[] = [
+  {
+    q: 'Chi è Andrii Dyshkantiuk?',
+    a: 'Andrii Dyshkantiuk è un Analytics Engineer, ClickHouse Certified Developer (certificazione ottenuta il 7 novembre 2026) e fondatore di GinnyTech. Lavora su pipeline di eventi, data warehouse analitici e real-time analytics con ClickHouse, Kafka e dbt. Il certificato è pubblicato in PDF su questo sito.',
+  },
+  {
+    q: 'Di cosa si occupa la consulenza ClickHouse di GinnyTech?',
+    a: 'Di quattro cose: valutare se ClickHouse è adatto al tuo carico di lavoro, progettare e implementare lo schema (MergeTree, ORDER BY, materialized view), migrare dati e query da PostgreSQL o da un altro data warehouse, e ottimizzare un cluster già in produzione. Ogni incarico parte da un perimetro scritto prima di iniziare.',
+  },
+  {
+    q: 'Lavori solo in Italia?',
+    a: 'Il servizio è pensato per aziende italiane e si svolge da remoto, in italiano o in inglese. GinnyTech non dichiara sedi fisiche aperte al pubblico: gli incontri sono in videochiamata.',
+  },
+  {
+    q: 'Quanto costa una consulenza ClickHouse?',
+    a: 'Dipende dal perimetro: numero di tabelle, volume dei dati, presenza di una migrazione e tempi richiesti. Non esiste un listino pubblicato: dopo una prima call di 15 minuti ricevi una proposta scritta con ambito, deliverable e prezzo. La pagina Costi spiega da cosa dipende la spesa infrastrutturale, che è un\'altra voce.',
+  },
+  {
+    q: 'Avete accesso ai nostri dati?',
+    a: 'Di norma no. L\'analisi diagnostica usa un utente in sola lettura sulle tabelle system.* (metadati, parti, log delle query) e non legge le righe delle tabelle di business. Se serve lavorare su dati reali, si concorda caso per caso e per iscritto, nel rispetto del GDPR.',
+  },
+  {
+    q: 'Posso fare solo un audit tecnico senza migrare nulla?',
+    a: 'Sì. L\'health check è pensato proprio per chi ha già ClickHouse in produzione e vuole sapere dove perde spazio, memoria o tempo. Lo strumento gratuito di questo sito fa una prima diagnosi in locale; l\'audit professionale la approfondisce e la traduce in un piano di interventi.',
+  },
+];
+
+const faqGeneral: ChFaq[] = [
+  {
+    q: 'Quando conviene usare ClickHouse?',
+    a: 'Quando il carico è analitico: molti dati in append, query che aggregano milioni o miliardi di righe su poche colonne, latenza richiesta in secondi o sotto il secondo. Non conviene come database transazionale con aggiornamenti puntuali frequenti.',
+  },
+  {
+    q: 'ClickHouse sostituisce PostgreSQL?',
+    a: 'Quasi mai. Nelle architetture sane PostgreSQL resta il sistema transazionale e ClickHouse riceve una copia degli eventi per l\'analisi. Sostituirlo ha senso solo se il carico era già quasi tutto analitico.',
+  },
+  {
+    q: 'ClickHouse Cloud o self-hosted?',
+    a: 'Il managed riduce il lavoro operativo (aggiornamenti, backup, scalabilità); il self-hosted dà più controllo su hardware, rete e costo a regime ma richiede competenze interne. La scelta dipende da volumi, vincoli di residenza dei dati e dal team disponibile, non da una regola generale.',
+  },
+  {
+    q: 'Quanto tempo richiede una migrazione da PostgreSQL?',
+    a: 'Dipende dal numero di tabelle, dalla qualità dei dati e dal numero di query da riscrivere. Una prova di fattibilità su un caso d\'uso ristretto si misura in settimane; una migrazione completa con doppia scrittura e confronto dei risultati richiede più tempo. Una stima seria arriva solo dopo l\'analisi dello schema.',
+  },
+  {
+    q: 'Posso verificare le competenze prima di incaricarvi?',
+    a: 'Sì: il certificato ClickHouse Certified Developer è pubblico, gli articoli tecnici contengono SQL eseguibile e il corso GinnyTech è gratuito e consultabile. Gli strumenti gratuiti (health check, calcolatore costi, benchmark) mostrano metodo e limiti.',
+  },
+];
+
+export const CH_PAGES: ChPage[] = [
+  {
+    path: CH_LANDING_PATH,
+    source: 'src/pages/consulenza/clickhouse.astro',
+    label: 'Consulenza ClickHouse',
+    title: 'Consulenza ClickHouse in Italia | GinnyTech',
+    description:
+      'Consulenza ClickHouse in Italia con Andrii Dyshkantiuk, ClickHouse Certified Developer: valutazione, implementazione, migrazione e ottimizzazione. Prima call di 15 minuti.',
+    h1: 'Consulenza ClickHouse in Italia — ClickHouse Certified Developer',
+    dateModified: '2026-12-15',
+    kind: 'landing',
+    faq: faqLanding,
+  },
+  {
+    path: CH_HUB_PATH,
+    source: 'src/pages/clickhouse/index.astro',
+    label: 'ClickHouse',
+    title: 'ClickHouse: servizi, guide e strumenti | GinnyTech',
+    description:
+      'Polo ClickHouse di GinnyTech: servizi di consulenza, guide tecniche con SQL eseguibile, health check gratuito, calcolatore dei costi e benchmark riproducibili.',
+    h1: 'ClickHouse: servizi, guide e strumenti gratuiti',
+    dateModified: '2026-12-15',
+    kind: 'hub',
+  },
+  {
+    path: '/clickhouse/implementazione/',
+    source: 'src/pages/clickhouse/implementazione.astro',
+    label: 'Implementazione',
+    title: 'Implementazione ClickHouse in azienda | GinnyTech',
+    description:
+      'Come si implementa ClickHouse in azienda: scelta del caso d\'uso, modello dati MergeTree, ingestione, sicurezza e osservabilità. Percorso in tre fasi con criteri di uscita.',
+    h1: 'Implementazione ClickHouse in azienda',
+    dateModified: '2026-12-15',
+    kind: 'service',
+  },
+  {
+    path: '/clickhouse/migrazione/',
+    source: 'src/pages/clickhouse/migrazione.astro',
+    label: 'Migrazione',
+    title: 'Migrazione a ClickHouse da PostgreSQL | GinnyTech',
+    description:
+      'Migrazione a ClickHouse da PostgreSQL o da un altro data warehouse: doppia scrittura, riconciliazione dei risultati, cutover e rollback. Metodo e deliverable.',
+    h1: 'Migrazione a ClickHouse da PostgreSQL e altri data warehouse',
+    dateModified: '2026-12-15',
+    kind: 'service',
+  },
+  {
+    path: '/clickhouse/ottimizzazione/',
+    source: 'src/pages/clickhouse/ottimizzazione.astro',
+    label: 'Ottimizzazione',
+    title: 'Ottimizzazione performance ClickHouse | GinnyTech',
+    description:
+      'Performance tuning ClickHouse: ORDER BY, partizioni, tipi di dato, query lente e merge. Si parte da rows_read e system.parts, non dalle impressioni.',
+    h1: 'Ottimizzazione delle performance ClickHouse',
+    dateModified: '2026-12-15',
+    kind: 'service',
+  },
+  {
+    path: '/clickhouse/cloud/',
+    source: 'src/pages/clickhouse/cloud.astro',
+    label: 'ClickHouse Cloud',
+    title: 'ClickHouse Cloud o self-hosted: come scegliere',
+    description:
+      'ClickHouse Cloud o self-hosted? Criteri di scelta su carichi, team, vincoli di residenza dei dati e costi, con una checklist per il confronto tra le due opzioni.',
+    h1: 'ClickHouse Cloud o self-hosted: criteri di scelta',
+    dateModified: '2026-12-15',
+    kind: 'service',
+  },
+  {
+    path: '/clickhouse/formazione/',
+    source: 'src/pages/clickhouse/formazione.astro',
+    label: 'Formazione',
+    title: 'Formazione ClickHouse per team | GinnyTech',
+    description:
+      'Formazione ClickHouse in italiano per team di analisti e data engineer: corso gratuito GinnyTech con SQL eseguibile e workshop aziendali su misura.',
+    h1: 'Formazione ClickHouse per team di dati',
+    dateModified: '2026-12-15',
+    kind: 'service',
+  },
+  {
+    path: '/clickhouse/health-check/',
+    source: 'src/pages/clickhouse/health-check.astro',
+    label: 'Health check',
+    title: 'ClickHouse Health Check gratuito (locale)',
+    description:
+      'Script SQL read-only e analisi nel browser per diagnosticare un cluster ClickHouse: parti, merge, compressione, query lente. Nessun dato lascia il tuo computer.',
+    h1: 'ClickHouse Health Check gratuito',
+    dateModified: '2026-12-15',
+    kind: 'tool',
+  },
+  {
+    path: '/clickhouse/costi/',
+    source: 'src/pages/clickhouse/costi.astro',
+    label: 'Costi',
+    title: 'Costi ClickHouse: calcolatore con ipotesi esplicite',
+    description:
+      'Calcolatore dei costi ClickHouse con ipotesi esplicite e intervalli di incertezza: volume, compressione, repliche, storage e calcolo, scenari cloud e self-hosted.',
+    h1: 'Quanto costa ClickHouse: calcolatore con ipotesi esplicite',
+    dateModified: '2026-12-15',
+    kind: 'tool',
+  },
+  {
+    path: '/clickhouse/benchmark/',
+    source: 'src/pages/clickhouse/benchmark.astro',
+    label: 'Benchmark',
+    title: 'Benchmark ClickHouse riproducibili | GinnyTech',
+    description:
+      'Benchmark ClickHouse riproducibili: dati sintetici, SQL, versione e hardware dichiarati, risultati misurati. Cosa dimostra l\'ordinamento e cosa non dimostra.',
+    h1: 'Benchmark ClickHouse riproducibili',
+    dateModified: '2026-12-15',
+    kind: 'tool',
+  },
+  {
+    path: '/clickhouse/faq/',
+    source: 'src/pages/clickhouse/faq.astro',
+    label: 'FAQ',
+    title: 'FAQ ClickHouse: costi, migrazione, Cloud | GinnyTech',
+    description:
+      'Risposte dirette alle domande più frequenti su ClickHouse: quando usarlo, confronto con PostgreSQL, Cloud o self-hosted, migrazione, costi e consulenza.',
+    h1: 'ClickHouse: domande frequenti',
+    dateModified: '2026-12-15',
+    kind: 'faq',
+    faq: faqGeneral,
+  },
+];
+
+export const chPage = (path: string): ChPage => {
+  const page = CH_PAGES.find((p) => p.path === path);
+  if (!page) throw new Error(`[clickhouse-hub] pagina non registrata: ${path}`);
+  return page;
+};
+
+/** Articoli del blog che formano la «guida» ClickHouse (slug → titolo breve), in ordine di lettura. */
+export const CH_GUIDE_POSTS: Array<{ slug: string; label: string }> = [
+  { slug: 'cose-clickhouse-quando-usarlo', label: 'Cos\'è ClickHouse e quando usarlo' },
+  { slug: 'clickhouse-vs-postgresql', label: 'ClickHouse vs PostgreSQL per l\'analytics' },
+  { slug: 'mergetree-motori-tabelle-clickhouse', label: 'MergeTree e motori delle tabelle' },
+  { slug: 'order-by-primary-key-partizionamento-clickhouse', label: 'ORDER BY, primary key e partizionamento' },
+  { slug: 'materialized-views-clickhouse-real-time-analytics', label: 'Materialized Views e real-time analytics' },
+  { slug: 'ottimizzare-query-clickhouse', label: 'Come ottimizzare le query' },
+  { slug: 'errori-comuni-implementazioni-clickhouse', label: 'Errori comuni nelle implementazioni' },
+  { slug: 'migrare-da-postgresql-a-clickhouse', label: 'Migrare da PostgreSQL a ClickHouse' },
+  { slug: 'implementare-clickhouse-in-azienda', label: 'Implementare ClickHouse in azienda' },
+  { slug: 'clickhouse-marketing-analytics', label: 'ClickHouse per il marketing analytics' },
+];

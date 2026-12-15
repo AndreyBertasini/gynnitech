@@ -1,0 +1,150 @@
+---
+title: "ORDER BY, primary key e partizionamento in ClickHouse"
+seoTitle: "ORDER BY, primary key e partizioni in ClickHouse"
+description: "Differenza tra ORDER BY e PRIMARY KEY in ClickHouse, come funziona l'indice sparso, come ordinare le colonne e quando partizionare, con EXPLAIN e rows_read."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Qual è la differenza tra ORDER BY e PRIMARY KEY in ClickHouse?"
+    answer: "ORDER BY definisce l'ordine fisico delle righe in ogni parte; PRIMARY KEY definisce quali colonne entrano nell'indice sparso in memoria. Se non scrivi PRIMARY KEY, coincide con ORDER BY. Puoi dichiarare una PRIMARY KEY più corta, ma deve essere un prefisso della ORDER BY. A differenza di un database transazionale, non impone unicità."
+  - question: "Come si sceglie l'ordine delle colonne in ORDER BY?"
+    answer: "Parti dalle colonne che compaiono quasi sempre nel WHERE delle tue query più frequenti e mettile prima. Una colonna filtra bene l'indice solo se la precedono colonne filtrate con uguaglianza o se è la prima. Verifica la scelta con EXPLAIN indexes = 1 e confrontando rows_read."
+  - question: "Quando conviene partizionare una tabella ClickHouse?"
+    answer: "Quando devi gestire il ciclo di vita dei dati: eliminare o archiviare un mese intero con DROP PARTITION o con un TTL. Il partizionamento non è lo strumento principale per velocizzare le query: quello è compito di ORDER BY. Meglio poche partizioni, per esempio mensili, che molte."
+  - question: "Che cosa succede se partiziono per giorno o per un campo ad alta cardinalità?"
+    answer: "Ogni INSERT crea almeno una parte per ogni partizione toccata, quindi il numero di parti esplode. ClickHouse lo limita: nel mio test un solo INSERT su più di 100 partizioni è stato rifiutato con l'errore TOO_MANY_PARTS."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Quando una query ClickHouse legge cinque milioni di righe per restituirne ottomila, quasi sempre la causa è nello schema, non nell'hardware. Le due decisioni che pesano di più si prendono alla `CREATE TABLE` e sono le più difficili da cambiare dopo: l'ordine delle colonne in `ORDER BY` e la scelta, spesso sbagliata, di aggiungere un `PARTITION BY`.
+
+Qui trovi la differenza tra `ORDER BY` e `PRIMARY KEY`, il modo in cui l'indice sparso decide quanti granuli leggere, un criterio per ordinare le colonne e una misura concreta di quando il partizionamento serve e quando no. Ogni numero viene da un'esecuzione su dati sintetici generati con `numbers()`: non sono dati di clienti né benchmark generali.
+
+## Che differenza c'è tra ORDER BY e PRIMARY KEY in ClickHouse?
+
+`ORDER BY` stabilisce come sono ordinate fisicamente le righe all'interno di ogni parte. `PRIMARY KEY` stabilisce quali colonne finiscono nell'indice primario. Se scrivi solo `ORDER BY`, la primary key è identica. Se le dichiari entrambe, la `PRIMARY KEY` deve essere un prefisso della `ORDER BY`: le colonne in più restano ordinate ma non entrano nell'indice, risparmiando memoria.
+
+Non è una chiave primaria nel senso di un database transazionale: non impone unicità e righe con lo stesso valore possono coesistere. Per verificare come ClickHouse classifica le colonne, basta `system.columns`:
+
+```sql
+DROP TABLE IF EXISTS ev_pk;
+CREATE TABLE ev_pk (tenant UInt16, utente UInt32, ts DateTime, evento LowCardinality(String))
+ENGINE = MergeTree ORDER BY (tenant, ts, utente) PRIMARY KEY (tenant, ts);
+SELECT name, is_in_sorting_key, is_in_primary_key FROM system.columns WHERE database = currentDatabase() AND table = 'ev_pk' ORDER BY position;
+```
+
+La risposta è che `tenant` e `ts` sono sia nella chiave di ordinamento sia nella primary key, `utente` è solo nella chiave di ordinamento e `evento` in nessuna delle due. La colonna `utente` viene quindi ordinata dentro ogni coppia `(tenant, ts)`, il che aiuta la compressione, ma non pesa sulla memoria dell'indice.
+
+## Come funziona l'indice sparso e che cosa sono i granuli?
+
+ClickHouse non indicizza ogni riga. Divide la parte in granuli, blocchi consecutivi di righe che di default sono 8192, e tiene in memoria un solo valore della primary key per ogni granulo, detto marchio (mark). Quando arriva una query con un filtro sulla chiave, ClickHouse confronta il filtro con i marchi, scarta i granuli che non possono contenere righe utili e legge soltanto gli altri.
+
+Le conseguenze pratiche sono due. La prima: leggere "poco" significa leggere pochi granuli, e il numero minimo di righe lette è circa 8192 anche per un singolo risultato; lo vedrai nei numeri sotto, dove `rows_read` è spesso 16.384, due granuli. La seconda: l'indice funziona perché i dati sono ordinati, quindi serve il filtro giusto sulla colonna giusta, nella posizione giusta della chiave.
+
+## Quanto cambia davvero l'ordine delle colonne?
+
+Costruisco due tabelle identiche con 5 milioni di righe sintetiche: 50 tenant, utenti, un timestamp che avanza di un secondo ogni 20 righe, un tipo di evento. L'unica differenza è l'ordine: `(ts, tenant)` nella prima, `(tenant, ts)` nella seconda. Poi lancio la stessa query, che filtra un tenant e sei ore.
+
+```sql
+DROP TABLE IF EXISTS ev_ts;
+CREATE TABLE ev_ts (tenant UInt16, utente UInt32, ts DateTime, evento LowCardinality(String))
+ENGINE = MergeTree ORDER BY (ts, tenant);
+INSERT INTO ev_ts SELECT number % 50, intHash32(number) % 100000, toDateTime('2026-01-01 00:00:00') + intDiv(number, 20), ['view','click','buy','scroll'][number % 4 + 1] FROM numbers(5000000);
+
+DROP TABLE IF EXISTS ev_tenant;
+CREATE TABLE ev_tenant (tenant UInt16, utente UInt32, ts DateTime, evento LowCardinality(String))
+ENGINE = MergeTree ORDER BY (tenant, ts);
+INSERT INTO ev_tenant SELECT * FROM ev_ts;
+OPTIMIZE TABLE ev_ts FINAL;
+OPTIMIZE TABLE ev_tenant FINAL;
+
+SELECT count() FROM ev_ts WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+SELECT count() FROM ev_tenant WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+EXPLAIN indexes = 1 SELECT count() FROM ev_ts WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+EXPLAIN indexes = 1 SELECT count() FROM ev_tenant WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+```
+
+Entrambe le query restituiscono lo stesso risultato, 8.640 righe, ma leggono quantità molto diverse. Con `ORDER BY (ts, tenant)` il piano dice `Granules: 54/611` e `rows_read` è 442.368, con algoritmo di ricerca `generic exclusion search`. Con `ORDER BY (tenant, ts)` dice `Granules: 2/611` e `rows_read` è 16.384, con `binary search`. Stessi dati, stessa query: 27 volte meno righe lette, solo perché il filtro di uguaglianza sul tenant restringe prima l'intervallo e poi il filtro sul tempo lo affina.
+
+### E se la query filtra solo una colonna?
+
+Qui il compromesso diventa visibile. Filtro solo sul tenant, poi solo sulle sei ore, su entrambe le tabelle.
+
+```sql
+SELECT count() FROM ev_ts WHERE tenant = 7;
+SELECT count() FROM ev_tenant WHERE tenant = 7;
+SELECT count() FROM ev_tenant WHERE ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+SELECT count() FROM ev_ts WHERE ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+```
+
+Filtrando solo `tenant = 7`, la tabella ordinata per `(ts, tenant)` legge tutte le 5.000.000 righe, mentre quella ordinata per `(tenant, ts)` ne legge 16.385. Filtrando solo il tempo accade l'inverso, in misura più contenuta: 1.220.609 righe lette con `(tenant, ts)` contro 16.385 con `(ts, tenant)`. Una colonna in seconda posizione filtra bene solo se la prima è già fissata, o se ha pochi valori distinti rispetto al numero di granuli; altrimenti l'indice la sfrutta poco.
+
+## Come scegliere l'ordine delle colonne?
+
+Ricavalo dalle query, non dal modello dei dati. Un procedimento che funziona:
+
+1. Elenca le query più frequenti e più costose, e le colonne che compaiono nel loro `WHERE`.
+2. Metti per prime le colonne filtrate quasi sempre, in particolare quelle filtrate con uguaglianza (`tenant = 7`).
+3. Dopo di loro metti le colonne filtrate a intervallo, di solito il tempo.
+4. Aggiungi infine colonne che aiutano la compressione o l'ordinamento dei risultati, anche fuori dalla primary key.
+5. Evita come prima colonna un identificatore quasi univoco, per esempio un id riga o un UUID, che non restringe nulla per i filtri su altre dimensioni.
+
+Se due query dominanti hanno filtri incompatibili, un solo `ORDER BY` non basta: le strade sono una projection, una seconda tabella alimentata da una materialized view o un indice di salto. La lezione [ClickHouse: database colonnare e MergeTree](/course/real-time-analytics/clickhouse-fondamenti/) misura queste alternative con lo stesso `EXPLAIN indexes = 1`. Per capire come la scelta dell'ordine si inserisce in un modello più ampio, c'è anche [ClickHouse nel data warehouse moderno](/course/data-warehousing/clickhouse/).
+
+Controllare lo stato fisico della tabella aiuta a leggere i numeri: dopo l'ottimizzazione, `ev_tenant` ha una parte sola con 5.000.000 righe e 612 marchi.
+
+```sql
+SELECT count() AS parti, sum(rows) AS righe, sum(marks) AS marchi FROM system.parts WHERE database = currentDatabase() AND table = 'ev_tenant' AND active;
+```
+
+## Quando ha senso partizionare e quando no?
+
+Il partizionamento divide la tabella in gruppi fisicamente separati secondo un'espressione, per esempio il mese. Serve a gestire i dati: eliminare un mese intero con `DROP PARTITION`, spostare o far scadere dati vecchi. Non è il meccanismo primario di velocizzazione delle query, ruolo che spetta alla `ORDER BY`. Può aiutare quando il filtro coincide con l'espressione di partizione, ma l'effetto va misurato.
+
+Lo misuro su 4 milioni di righe sintetiche distribuite su poco più di 4 mesi (dal 1 gennaio al 1 maggio 2026), con due tabelle uguali per `ORDER BY (tenant, ts)`: una senza partizioni, una con `PARTITION BY toYYYYMM(ts)`. La query cerca tre giorni di marzo, senza filtro sul tenant.
+
+```sql
+DROP TABLE IF EXISTS pa;
+CREATE TABLE pa (tenant UInt16, ts DateTime, valore UInt32) ENGINE = MergeTree ORDER BY (tenant, ts);
+INSERT INTO pa SELECT number % 50, toDateTime('2026-01-01 00:00:00') + intDiv(number * 13, 5), number % 1000 FROM numbers(4000000);
+DROP TABLE IF EXISTS pm;
+CREATE TABLE pm (tenant UInt16, ts DateTime, valore UInt32) ENGINE = MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (tenant, ts);
+INSERT INTO pm SELECT * FROM pa;
+OPTIMIZE TABLE pa FINAL;
+OPTIMIZE TABLE pm FINAL;
+SELECT count(), min(ts), max(ts) FROM pa;
+SELECT count() FROM pa WHERE ts >= '2026-03-10 00:00:00' AND ts < '2026-03-13 00:00:00';
+SELECT count() FROM pm WHERE ts >= '2026-03-10 00:00:00' AND ts < '2026-03-13 00:00:00';
+EXPLAIN indexes = 1 SELECT count() FROM pm WHERE ts >= '2026-03-10 00:00:00' AND ts < '2026-03-13 00:00:00';
+SELECT count() FROM pa WHERE tenant = 7;
+SELECT count() FROM pm WHERE tenant = 7;
+```
+
+Il risultato è lo stesso (99.692 righe), con `rows_read` di 901.120 sulla tabella non partizionata e di circa 800.000 su quella partizionata (tra 797.000 e 812.000 nelle mie esecuzioni). Il piano della seconda mostra che il filtro sul tempo ha ridotto la lettura a `Parts: 1/5` e `Granules: 126/490` (il numero esatto oscilla di poco da un'esecuzione all'altra): la partizione ha eliminato quattro mesi su cinque. Ma il guadagno è modesto, circa il 10 per cento di righe in meno, perché dentro marzo la `ORDER BY (tenant, ts)` non sa usare il tempo come prima colonna. Se questa fosse la query dominante, il rimedio sarebbe mettere `ts` per primo nell'ordinamento, non aggiungere partizioni.
+
+Con il filtro sul tenant il partizionamento peggiora la situazione: 16.385 righe lette senza partizioni, 73.729 con cinque partizioni. Ogni partizione ha le sue parti e i suoi granuli, e la ricerca del tenant va ripetuta in ciascuna.
+
+### Che cosa succede con troppe partizioni?
+
+Provo a partizionare per giorno, quindi con circa 120 partizioni in un solo `INSERT`.
+
+```sql
+DROP TABLE IF EXISTS pg;
+CREATE TABLE pg (tenant UInt16, ts DateTime, valore UInt32) ENGINE = MergeTree PARTITION BY toDate(ts) ORDER BY (tenant, ts);
+-- errore atteso: TOO_MANY_PARTS
+INSERT INTO pg SELECT * FROM pa;
+```
+
+ClickHouse rifiuta l'inserimento con l'errore `TOO_MANY_PARTS`: il messaggio cita il limite di 100 partizioni per blocco inserito, controllato dall'impostazione `max_partitions_per_insert_block`, e osserva che il partizionamento non serve a velocizzare le `SELECT`. Anche senza raggiungere il limite, ogni inserimento produce almeno una parte per partizione toccata, e troppe parti piccole rallentano insert, merge e avvio. La regola che ne ricavo: partiziona per mese o per un periodo più largo, solo se hai un'esigenza di retention da gestire, e mai su colonne ad alta cardinalità.
+
+## Come verifico la mia scelta prima di metterla in produzione?
+
+Usa sempre lo stesso ciclo: due varianti della tabella con dati sintetici simili ai tuoi, la query dominante, `EXPLAIN indexes = 1` per leggere granuli e algoritmo di ricerca, e `rows_read` per confrontare le varianti. Se una query usa `generic exclusion search` e legge migliaia di granuli, la colonna filtrata sta nella posizione sbagliata. Se `Granules` è già basso e la query resta lenta, il problema è altrove, per esempio nei join o nelle aggregazioni. Per i lotti di insert e il numero di parti che questi producono, c'è la lezione [Pattern di ingestion in tempo reale](/course/real-time-analytics/clickhouse-ottimizzazione/). Per il ruolo dei motori della famiglia, vedi [MergeTree e motori delle tabelle ClickHouse](/blog/mergetree-motori-tabelle-clickhouse/).
+
+## Quando serve un aiuto esterno
+
+Un `ORDER BY` sbagliato non dà errori: la tabella funziona, ma ogni query legge più del necessario e il costo si vede solo quando i dati crescono. Se stai valutando ClickHouse e vuoi far rivedere schema, chiavi e partizioni sulle tue query reali prima di andare in produzione, la pagina [consulenza ClickHouse](/consulenza/clickhouse/) spiega come lavoro; una panoramica dei temi è su [ClickHouse](/clickhouse/).
+
+Per studiare per conto tuo, le lezioni del corso citate sopra seguono lo stesso metodo, con esercizi e verifiche. La documentazione di riferimento è su [clickhouse.com/docs](https://clickhouse.com/docs).

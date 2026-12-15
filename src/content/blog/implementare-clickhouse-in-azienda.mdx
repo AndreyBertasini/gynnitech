@@ -1,0 +1,150 @@
+---
+title: "Come implementare ClickHouse in azienda"
+seoTitle: "Implementare ClickHouse in azienda: piano a fasi"
+description: "Piano per portare ClickHouse in azienda: self-hosted o Cloud, sizing come ipotesi, ruoli e quote, osservabilità con le tabelle di sistema, PoC, pilota e produzione."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-15"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Meglio ClickHouse self-hosted o ClickHouse Cloud?"
+    answer: "Dipende da chi può gestire il servizio. Il Cloud sposta sul fornitore installazione, aggiornamenti e parte delle operazioni, il self-hosted dà controllo su rete, hardware e versioni ma richiede competenze interne di esercizio. Se il team non ha qualcuno che possa essere reperibile per un database, il Cloud riduce il rischio operativo."
+  - question: "Come si dimensiona un cluster ClickHouse prima di avere dati reali?"
+    answer: "Si scrivono ipotesi esplicite su righe al giorno, dimensione media di una riga, retention, numero di query concorrenti e latenza attesa, e le si verifica in un proof of concept con dati sintetici o un campione. Ogni stima va rivista con i dati misurati nel pilota, perché la compressione e il carico reale cambiano molto da un dataset all'altro."
+  - question: "Quali tabelle di sistema servono per monitorare ClickHouse?"
+    answer: "Tre sono il punto di partenza: system.parts per il numero e la dimensione delle parti dati, system.merges per i merge in corso e system.query_log per durata, righe lette e utente di ogni query. Si aggiungono system.mutations per le mutation e system.errors per gli errori."
+  - question: "Come si limitano le risorse che un utente può consumare in ClickHouse?"
+    answer: "Con SETTINGS PROFILE, che fissano limiti come memoria o tempo massimo di esecuzione per una query, e con QUOTA, che limitano il consumo in un intervallo di tempo. Si assegnano a ruoli, e i ruoli agli utenti, così le regole seguono le persone e non le singole sessioni."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Un team installa ClickHouse su una macchina, carica una tabella, vede una query tornare in una frazione di secondo e conclude che il lavoro è fatto. Tre mesi dopo, qualcuno ha dato a tutti l'utente `default`, nessuno sa quanti dati entrano al giorno, e una dashboard lancia query senza limiti nell'ora di punta. Il motore non ha colpa: è mancato un piano di introduzione.
+
+Questo articolo propone quel piano. Parte dalla scelta tra self-hosted e ClickHouse Cloud, passa per il sizing, i ruoli e l'osservabilità, e si chiude con tre fasi (proof of concept, pilota, produzione) ciascuna con un criterio di uscita. Non contiene prezzi né risultati di casi reali: le cifre di sizing sono ipotesi da sostituire con le tue.
+
+## Self-hosted o ClickHouse Cloud: quali criteri decidono?
+
+ClickHouse è lo stesso motore nei due casi. Cambia chi si occupa di installazione, aggiornamenti, backup, replica e scalabilità. I criteri che uso, in ordine di peso:
+
+| Criterio | Orienta verso self-hosted | Orienta verso Cloud |
+|---|---|---|
+| Competenze di esercizio | Un team con esperienza di database in produzione e reperibilità | Un team piccolo o senza reperibilità sui database |
+| Vincoli di residenza dei dati | Dati che non possono lasciare la tua infrastruttura | Regioni del fornitore compatibili con i vincoli |
+| Controllo su versioni e configurazione | Servono versioni fissate, configurazioni su misura | Va bene la gestione del fornitore |
+| Variabilità del carico | Carico stabile e prevedibile | Carico a picchi, con richiesta di scalare in fretta |
+| Integrazione con la rete aziendale | Reti private, connettività già esistente | Collegamento tramite le opzioni del fornitore |
+| Tempo disponibile per partire | C'è tempo per costruire e collaudare | Serve un ambiente in fretta |
+
+Nessuna riga è decisiva da sola. Prima del confronto economico, che qui non affronto, rispondi a una domanda: chi riceve la chiamata alle tre di notte quando un nodo non risponde? Se la risposta è "nessuno", il Cloud toglie una classe di rischi. Se la risposta è un team di infrastruttura già strutturato, il self-hosted è una scelta praticabile. Le opzioni di distribuzione e i dettagli aggiornati sono nella [documentazione ufficiale](https://clickhouse.com/docs).
+
+## Come si dimensiona ClickHouse senza dati reali?
+
+Si dichiarano ipotesi, non certezze. Prima del pilota non esiste un numero giusto, esiste un numero scritto che qualcuno ha il compito di smentire. Un foglio di ipotesi minimo contiene:
+
+- righe inserite al giorno, con il valore di picco;
+- dimensione media di una riga prima della compressione;
+- retention: per quanto tempo si conservano i dati e se esistono livelli (recenti veloci, vecchi su storage più economico);
+- numero di query concorrenti e latenza accettabile per ciascun tipo;
+- cardinalità delle colonne usate nei filtri;
+- crescita attesa a dodici mesi.
+
+Da queste voci si ricava una stima di spazio, memoria e CPU, ma ogni passaggio contiene un'incognita. La più grande è la compressione: dipende dai tipi di colonna, dall'ordinamento e dalla regolarità dei dati, e si misura solo caricando un campione realistico. Per questo il proof of concept serve prima di tutto a trasformare le ipotesi in misure. Quando comunichi il sizing a chi decide, presenta il foglio con le ipotesi in evidenza, non una cifra isolata. Sul disegno delle tabelle che influisce sulla compressione e sulle letture, vedi la lezione su [MergeTree e tipi di colonna](/course/real-time-analytics/clickhouse-fondamenti/).
+
+## Come si organizzano utenti, ruoli e quote?
+
+La regola di base è che nessuna applicazione usa l'utente amministratore. ClickHouse prevede controllo degli accessi tramite SQL: utenti, ruoli, privilegi `GRANT`, profili di impostazioni (`SETTINGS PROFILE`) e quote (`QUOTA`). Un profilo fissa limiti per singola query, come memoria massima o tempo massimo di esecuzione; una quota limita il consumo in un intervallo, per esempio il numero di query o di righe lette. Le due cose si completano.
+
+Lo schema minimo ha tre ruoli: uno per i processi di caricamento (può scrivere nelle tabelle di ingresso, non legge altro), uno per l'analisi (solo lettura sulle tabelle curate, con profilo restrittivo) e uno per l'amministrazione, usato da poche persone e mai da un'applicazione. Questo blocco crea ruoli, un profilo e una quota e li assegna. Va eseguito sul tuo server con un utente amministratore: il motore embedded usato per verificare gli altri esempi non ha il controllo accessi, quindi il blocco è in formato testo e non è stato eseguito qui.
+
+```text
+-- Database e tabella di esempio.
+CREATE DATABASE IF NOT EXISTS vendite;
+CREATE TABLE vendite.ordini
+(
+    id_ordine UInt64,
+    creato_il DateTime,
+    importo Decimal(12, 2)
+)
+ENGINE = MergeTree
+ORDER BY (toDate(creato_il), id_ordine);
+
+-- Ruoli: caricamento scrive, analisi legge.
+CREATE ROLE IF NOT EXISTS ruolo_caricamento;
+CREATE ROLE IF NOT EXISTS ruolo_analisi;
+GRANT INSERT ON vendite.ordini TO ruolo_caricamento;
+GRANT SELECT ON vendite.ordini TO ruolo_analisi;
+
+-- Profilo con limiti per query e quota per intervallo di un'ora.
+CREATE SETTINGS PROFILE IF NOT EXISTS profilo_analisi
+    SETTINGS max_memory_usage = 2000000000, max_execution_time = 60 READONLY;
+CREATE QUOTA IF NOT EXISTS quota_analisi
+    FOR INTERVAL 1 hour MAX queries = 1000, read_rows = 5000000000
+    TO ruolo_analisi;
+
+-- Un utente per ogni servizio, con il ruolo e il profilo che gli spettano.
+CREATE USER IF NOT EXISTS utente_dashboard IDENTIFIED WITH sha256_password BY 'sostituisci-con-un-segreto'
+    DEFAULT ROLE ruolo_analisi SETTINGS PROFILE 'profilo_analisi';
+GRANT ruolo_analisi TO utente_dashboard;
+
+-- Verifica: i privilegi concessi.
+SHOW GRANTS FOR ruolo_analisi;
+```
+
+I valori numerici sono segnaposto: i limiti reali si fissano dopo aver misurato le query nel proof of concept. La password mostrata è un testo di esempio, va sostituita e gestita da un sistema di segreti. L'abilitazione del controllo accessi via SQL dipende dalla configurazione dell'utente amministratore e, sul Cloud, dalle opzioni del servizio: controlla la [documentazione](https://clickhouse.com/docs) della tua versione.
+
+## Quali tabelle di sistema controllare ogni giorno?
+
+L'osservabilità di ClickHouse è dentro ClickHouse. Tre tabelle di sistema coprono i problemi più comuni di una prima messa in produzione. La prima query gira su dati sintetici; le altre due vanno eseguite sul tuo server, dove le tabelle sono popolate dal carico reale, e per questo sono in blocchi di testo. Sul server la prima query si lancia senza il filtro sulla tabella di prova.
+
+`system.parts` descrive le parti dati. Un numero di parti attive che cresce senza fermarsi indica insert troppo piccoli o merge che non tengono il passo.
+
+```sql
+-- Tabella sintetica con tre insert separati: tre parti attive, visibili in system.parts.
+CREATE TABLE eventi_prova (id UInt64, giorno Date) ENGINE = MergeTree ORDER BY id;
+INSERT INTO eventi_prova SELECT number, toDate('2026-01-01') FROM numbers(1000) SETTINGS async_insert = 0;
+INSERT INTO eventi_prova SELECT number + 1000, toDate('2026-01-01') FROM numbers(1000) SETTINGS async_insert = 0;
+INSERT INTO eventi_prova SELECT number + 2000, toDate('2026-01-01') FROM numbers(1000) SETTINGS async_insert = 0;
+
+SELECT database, table, count() AS parti_attive, sum(rows) AS righe
+FROM system.parts
+WHERE active AND table = 'eventi_prova'
+GROUP BY database, table
+ORDER BY parti_attive DESC;
+```
+
+`system.merges` mostra i merge in corso. Un merge che dura a lungo o una coda sempre piena segnala che i dischi o la CPU sono al limite.
+
+```text
+SELECT database, table, elapsed, progress, num_parts, formatReadableSize(total_size_bytes_compressed) AS dimensione
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+`system.query_log` registra ogni query terminata. È la tabella su cui si costruisce il controllo per utente: durata, righe e byte letti, memoria usata, errori.
+
+```text
+SELECT user, count() AS query, round(quantile(0.95)(query_duration_ms)) AS durata_p95_ms,
+       sum(read_rows) AS righe_lette
+FROM system.query_log
+WHERE type = 'QueryFinish' AND event_date >= today() - 7
+GROUP BY user
+ORDER BY righe_lette DESC;
+```
+
+Due annotazioni. Primo, sui cluster queste tabelle sono locali al nodo: per vedere l'insieme si interroga ogni nodo, per esempio con `clusterAllReplicas`. Secondo, il rapporto tra righe lette e righe restituite è l'indicatore più utile di una query scritta male: la lezione su [fondamenti del data warehouse con ClickHouse](/course/data-warehousing/fondamenti/) mostra come leggerlo, e la lezione sul [monitoraggio](/course/infrastructure-ops/monitoring/) spiega come trasformare questi controlli in avvisi.
+
+## Come si procede: proof of concept, pilota, produzione?
+
+Tre fasi, e per ognuna un criterio di uscita scritto prima di cominciare. Un criterio non soddisfatto non significa fallimento, ma una decisione esplicita: ripetere la fase, cambiare approccio, fermarsi.
+
+**Fase 1, proof of concept.** Si carica un campione realistico (o dati sintetici dichiarati come tali) e si eseguono le cinque o dieci query che motivano il progetto. Scopo: smentire o confermare le ipotesi di sizing e la scelta tra self-hosted e Cloud. Uscita: le query scelte girano con la latenza concordata sul campione; la compressione misurata sostituisce quella ipotizzata nel foglio di sizing; è chiaro quali tabelle e quale ORDER BY servono; qualcuno ha firmato la scelta di distribuzione.
+
+**Fase 2, pilota.** Un caso d'uso reale, un team di consumatori, ingestione continua dalla sorgente vera, ruoli e quote attivi, i controlli di sistema visibili su una dashboard. Scopo: scoprire i problemi di esercizio con un rischio contenuto. Uscita: l'ingestione regge il carico di picco senza accumulo di parti; esiste una riconciliazione ripetibile con la sorgente; i backup sono stati ripristinati almeno una volta in prova; gli avvisi sono configurati e qualcuno sa cosa fare quando scattano; gli utenti del pilota confermano che le risposte servono alla loro decisione.
+
+**Fase 3, produzione.** Più casi d'uso, più team, regole di accesso uniformi. Scopo: rendere il servizio ordinario. Uscita: processo di richiesta di nuovi utenti e tabelle; responsabile del servizio identificato; revisione periodica di quote e limiti; piano di aggiornamento delle versioni; procedura di rollback o di ripiego verso la sorgente per i casi d'uso critici.
+
+Ogni fase si chiude con un breve documento: ipotesi iniziali, misure, decisione. Quel documento è ciò che permette a qualcuno che non c'era di capire perché il sistema è fatto così.
+
+## Quando serve un aiuto esterno
+
+Un'implementazione procede bene quando qualcuno in azienda ha già gestito ClickHouse o un database analogo. Se non è il tuo caso, il supporto più utile arriva nei tre punti in cui le scelte sono costose da rifare: la decisione tra self-hosted e Cloud, il disegno di tabelle e ORDER BY sui dati reali, e il passaggio dal pilota alla produzione. Per un confronto su questi temi trovi i dettagli su [consulenza ClickHouse](/consulenza/clickhouse/) e sul [servizio di implementazione](/clickhouse/implementazione/). Se preferisci partire da solo, la lezione su [ClickHouse come database colonnare](/course/data-warehousing/clickhouse/) è il punto di ingresso.
