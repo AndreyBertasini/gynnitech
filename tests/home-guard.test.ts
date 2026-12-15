@@ -106,6 +106,17 @@ describe('home a doppio percorso', () => {
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(90);
   });
 
+  it('credenziali: sotto i 768 px le voci vanno in colonna e il separatore «·» è nascosto', () => {
+    // Misurato in Chromium: la riga «autore · ClickHouse … certificato PDF» è larga 606 px, il contenitore
+    // misura 592 px tra 640 e 767 px (720 px da 768): lì il «·» restava appeso a fine riga.
+    const index = read(INDEX);
+    const stacked = index.match(
+      /@media \(max-width: (\d+)px\)\s*\{\s*\.home-hero-credentials\s*\{[^}]*flex-direction:\s*column;[^}]*\}\s*\.home-hero-credentials__sep\s*\{[^}]*display:\s*none;[^}]*\}/,
+    );
+    expect(stacked).not.toBeNull();
+    expect(Number(stacked![1])).toBeGreaterThanOrEqual(767);
+  });
+
   it('nessun superlativo o testo vago nei link, nessun evento su prenotazione o email', () => {
     for (const file of [INDEX, BUSINESS]) {
       const text = read(file).toLowerCase();
