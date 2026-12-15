@@ -59,6 +59,37 @@ describe('aggancio degli eventi alle pagine', () => {
     expect(denied).toMatch(/window\.__ginnytechEventQueue\s*=\s*\[\];/);
   });
 
+  it('GoogleAnalytics.astro: il consenso negato si ricorda in pagina e blocca invio, flush e caricamento', () => {
+    // Revoca a metà pagina: trackEvent smette di inviare e di accodare (anche se localStorage non si aggiorna),
+    // la coda già programmata non si svuota verso GA e il caricamento di gtag.js non parte.
+    const source = read('src/components/GoogleAnalytics.astro');
+    const block = (event: string) =>
+      source.match(new RegExp(`addEventListener\\('ginnytech:analytics-consent-${event}',\\s*\\(\\)\\s*=>\\s*\\{([\\s\\S]*?)\\n  \\}\\);`))?.[1];
+    expect(block('denied'), 'listener denied non trovato').toMatch(/window\.__ginnytechConsentRevoked\s*=\s*true;/);
+    expect(block('granted'), 'listener granted non trovato').toMatch(/window\.__ginnytechConsentRevoked\s*=\s*false;/);
+    const load = source.match(/const loadGoogleAnalytics = \(\) => \{([\s\S]*?)\n  \};/)?.[1];
+    expect(load, 'loadGoogleAnalytics non trovato').toBeDefined();
+    // Prima di creare lo <script> e prima del flush della coda si ricontrolla la revoca.
+    expect(load).toMatch(/if \([^)]*window\.__ginnytechConsentRevoked[^)]*\) return;/);
+    const guard = load!.indexOf('__ginnytechConsentRevoked');
+    expect(guard).toBeGreaterThanOrEqual(0);
+    expect(guard).toBeLessThan(load!.indexOf("createElement('script')"));
+  });
+
+  it('head-tags.mjs (pagine Starlight): stessa gestione della revoca del consenso', () => {
+    const source = read('src/lib/config/head-tags.mjs');
+    expect(source).toMatch(/consent-denied'[\s\S]{0,120}window\.__ginnytechConsentRevoked\s*=\s*true;/);
+    expect(source).toMatch(/consent-granted'[\s\S]{0,120}window\.__ginnytechConsentRevoked\s*=\s*false;/);
+    expect(source).toMatch(/if \(window\.__ginnytechGaLoaded \|\| window\.__ginnytechConsentRevoked\) return;/);
+  });
+
+  it('ChContactForm.astro accorcia la nota per punti di codice, non per unità UTF-16', () => {
+    const source = read('src/components/clickhouse/ChContactForm.astro');
+    expect(source).toContain("import { shortenNoteToFit } from '../../lib/shorten-note';");
+    expect(source).toMatch(/shortenNoteToFit\(/);
+    expect(source).not.toMatch(/note\.slice\(/);
+  });
+
   it('health-check.astro marca il download dello script SQL', () => {
     const source = read('src/pages/clickhouse/health-check.astro');
     expect(source).toContain('data-track-event="report_downloaded"');

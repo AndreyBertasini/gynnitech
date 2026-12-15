@@ -44,7 +44,7 @@ const starlightHeadTags = [
       gtag('consent', 'default', deniedConsent);
 
       function loadGoogleAnalytics() {
-        if (window.__ginnytechGaLoaded) return;
+        if (window.__ginnytechGaLoaded || window.__ginnytechConsentRevoked) return;
         window.__ginnytechGaLoaded = true;
         var script = document.createElement('script');
         script.async = true;
@@ -71,11 +71,13 @@ const starlightHeadTags = [
       } catch (_) {}
 
       window.addEventListener('ginnytech:analytics-consent-granted', function() {
+        window.__ginnytechConsentRevoked = false;
         gtag('consent', 'update', analyticsConsent);
         scheduleAnalyticsLoad();
       });
 
       window.addEventListener('ginnytech:analytics-consent-denied', function() {
+        window.__ginnytechConsentRevoked = true;
         gtag('consent', 'update', deniedConsent);
       });
     `,

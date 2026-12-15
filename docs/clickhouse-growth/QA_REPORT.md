@@ -8,7 +8,7 @@ Gli script di QA stanno fuori dal repository e non sono versionati (`qa-layout.j
 
 - Layout, tocco, focus, contrasto e percorsi: tutto passato dopo una correzione (un difetto trovato e risolto, sotto).
 - Eventi con consenso simulato: 43 controlli su 43 passati; percorsi e 22 lezioni: 8 su 8.
-- Una fragilità reale, non corretta e documentata: un clic su un link nella stessa scheda, fatto prima che GA parta, perde l'evento. Finestra misurata in `ANALYTICS_PLAN.md`.
+- Una fragilità reale, documentata: un clic su un link nella stessa scheda, fatto prima che GA parta, perde l'evento. Finestra misurata in `ANALYTICS_PLAN.md`. Per i link di prenotazione è stata chiusa dopo il merge, aprendoli in una scheda nuova (vedi «Aggiornamento dopo il merge»); resta per i link interni.
 - Non verificato: accessibilità con strumenti automatici, Core Web Vitals reali, consegna reale degli eventi a GA4, browser diversi da Chromium, screen reader (elenco completo in fondo).
 
 ## Difetto trovato e corretto
@@ -147,3 +147,26 @@ Gli altri sei PNG sono stati riguardati uno a uno: sono catture della finestra a
 - **Rete reale**: la rete lenta è simulata dal protocollo di Chromium su `localhost`.
 - **Apertura del client di posta** dal form: non osservabile nel container; si è controllato solo l'evento prima del passaggio a `mailto:`.
 - **Il resto del sito**: oltre alle pagine citate sopra (le 5 del controllo di layout, le 22 lezioni mappate e le 8 destinazioni dei link) nessuna pagina è stata aperta nel browser; per le altre valgono i gate di build e il report di audit.
+
+## Aggiornamento dopo il merge
+
+Dopo il merge della PR della fetta 1 (15 dicembre 2026) il revisore automatico della PR ha segnalato sei punti; sono stati verificati nel codice uno per uno. Il registro è nel `CHANGELOG.md` (voce «Correzioni dopo il merge»). Questa sezione descrive solo ciò che è stato provato e come.
+
+| Controllo | Comando o prova | Esito |
+|---|---|---|
+| Quattro link `BOOKING_URL` si aprono in una scheda nuova, con `rel` sicuro | `npx vitest run tests/booking-links.test.ts` (legge ogni `<a>` con `href={BOOKING_URL}` in `src/`) | passato |
+| Coda e consenso revocato (nessun invio dopo la revoca, nessuna coda con `localStorage` ancora «granted», `beacon` conservato nella coda) | `npx vitest run tests/tracking.test.ts` | passato |
+| Gestione della revoca in `GoogleAnalytics.astro` e `head-tags.mjs` | `npx vitest run tests/tracking-wiring.test.ts` (verifica del testo sorgente, non del comportamento nel browser) | passato |
+| Nota del form tagliata a metà di un'emoji | `npx vitest run tests/shorten-note.test.ts`; con il vecchio `slice` per unità UTF-16 `encodeURIComponent` lanciava `URIError` con un numero dispari di caratteri semplici dopo le emoji (provato con uno script) | passato |
+
+Prova nel browser sul build di produzione (Chromium, script fuori dal repo `qa-followup.js`, consenso simulato in `localStorage`, rete verso Google e verso `tidycal.com` bloccata o simulata): 12 controlli su 12 passati, su `/consulenza/clickhouse/`.
+
+| Prova | Esito |
+|---|---|
+| Tutti e tre i link di prenotazione della landing hanno `target="_blank"` e `rel="noopener"`; il clic apre una scheda nuova, la landing resta sulla stessa URL e produce 1 `booking_clicked` (`location: landing`, `transport_type: beacon`) | passato |
+| Dopo `ginnytech:analytics-consent-denied` un clic su prenotazione non aggiunge eventi; dopo `ginnytech:analytics-consent-granted` torna 1 evento | passato |
+| Senza `requestIdleCallback` (GA parte dopo 1800 ms), clic prima dell'avvio: coda con 1 `booking_clicked` che ha già `transport_type: beacon`; dopo l'avvio di GA la coda è svuotata e l'evento nel `dataLayer` lo ha | passato |
+| Come sopra, ma consenso negato prima dell'avvio: nessuna richiesta a `gtag.js`, GA non si carica, coda vuota, nessun evento | passato |
+| Invio del form con una nota di 400 emoji più un carattere semplice (caso che con il vecchio taglio lanciava `URIError` nel test): nessun errore di pagina, 1 `email_prepared` con `location: form` | passato |
+
+Non verificato: la consegna a GA4 (host Google non raggiungibili), altri browser oltre Chromium, e l'apertura del client di posta dal form (la prova controlla l'assenza di errori, non il `mailto:`).

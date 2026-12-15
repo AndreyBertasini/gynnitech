@@ -1,3 +1,24 @@
+# Changelog — Correzioni dopo il merge della fetta 1 (15 dicembre 2026)
+
+Origine: la scelta del titolare («Scheda nuova») sui link di prenotazione e la revisione automatica della PR della fetta 1, verificata punto per punto nel codice.
+
+## Modificato
+- **Link di prenotazione in una scheda nuova** (`target="_blank" rel="noopener"`) in `ChLayout.astro`, `ChHero.astro`, `ChContactForm.astro` e `src/pages/clickhouse/index.astro`; `contact.astro` lo faceva già. La pagina resta aperta, quindi `booking_clicked` non si perde se il clic arriva prima che GA parta. Test: `tests/booking-links.test.ts`.
+- **Consenso revocato a metà pagina** (`src/utils/analytics.ts`, `src/components/GoogleAnalytics.astro`, `src/lib/config/head-tags.mjs`, `src/env.d.ts`): lo stato `window.__ginnytechConsentRevoked` ferma invio e accodamento, la coda già accumulata non viene inviata e il caricamento di `gtag.js` già programmato non parte. Prima, con GA già avviato, un clic dopo la revoca arrivava comunque a `gtag`.
+- **La coda conserva `transport_type: 'beacon'`**: un evento accodato è identico a uno inviato subito.
+- **Form di contatto**: la nota si accorcia per punti di codice (`src/lib/shorten-note.ts`, `tests/shorten-note.test.ts`). Prima un taglio a metà di un'emoji faceva lanciare `encodeURIComponent` e l'email non si apriva; il difetto era già nel codice precedente alla fetta 1.
+- `scripts/lib/site-audit-report.ts`: raggruppamento dei risultati senza copiare l'array a ogni elemento (stesso output).
+- `docs/clickhouse-growth/ANALYTICS_PLAN.md`, `QA_REPORT.md`: limiti aggiornati.
+
+## Non modificato, per scelta
+- `health_check_completed` porta il `source` al momento dell'analisi, non quello di `health_check_started` (già documentato in `ANALYTICS_PLAN.md`): descrive da dove arrivano i dati analizzati.
+- `report_downloaded` resta un solo evento per download `.sql` e copia Markdown, distinti dal parametro `file` (ora scritto nei limiti).
+
+## Rollback
+`git revert` del merge di questa PR. Per tornare ai link nella stessa scheda basta togliere `target="_blank"` dai quattro link; nessun dato, servizio o dipendenza coinvolti.
+
+---
+
 # Changelog — Fetta 1, conversione P0 (branch `claude/fetta-1-conversione-p0-179732831328454`, 15 dicembre 2026)
 
 ## Aggiunto
