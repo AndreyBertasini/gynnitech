@@ -13,7 +13,8 @@ describe('shortenNoteToFit', () => {
   it('accorcia una nota di solo ASCII fino a farla stare', () => {
     const out = shortenNoteToFit('a'.repeat(5000), fits);
     expect(fits(out)).toBe(true);
-    expect(out.length).toBeGreaterThan(0);
+    // Si toglie il minimo: con 1800 caratteri di link restano circa 1750 caratteri di nota (a passi di 50).
+    expect(out.length).toBeGreaterThan(1700);
     expect(out.length).toBeLessThan(5000);
   });
 
@@ -26,6 +27,9 @@ describe('shortenNoteToFit', () => {
       expect(() => encodeURIComponent(out), `suffisso ${suffix}`).not.toThrow();
       expect(fits(out)).toBe(true);
       expect(Array.from(out).every((c) => c === 'x' || c === '😀')).toBe(true);
+      // Non basta che il risultato sia valido: deve restare la parte utile della nota, non una stringa vuota.
+      // Ogni emoji occupa 12 caratteri nel link: con il limite di 1800 ne restano circa 100.
+      expect(Array.from(out).length, `suffisso ${suffix}`).toBeGreaterThanOrEqual(90);
     }
   });
 
@@ -34,6 +38,7 @@ describe('shortenNoteToFit', () => {
     const out = shortenNoteToFit(note, fits);
     expect(() => encodeURIComponent(out)).not.toThrow();
     expect(fits(out)).toBe(true);
+    expect(Array.from(out).length).toBeGreaterThanOrEqual(400);
   });
 
   it('se nemmeno la nota vuota sta nel limite restituisce la nota vuota senza ciclare', () => {
