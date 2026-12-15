@@ -11,12 +11,18 @@ const walk = (dir: string): string[] =>
     return statSync(path).isDirectory() ? walk(path) : [path];
   });
 
-const sources = walk('src').filter((file) => /\.(astro|tsx|jsx)$/.test(file));
+const allFiles = walk('src');
+const markup = allFiles.filter((file) => /\.(astro|tsx|jsx|mdx)$/.test(file));
 
-const anchors = sources.flatMap((file) => {
+// Un tag <a ...> intero: attributi tra virgolette, espressioni {…} (anche con `>` dentro, come `() => x`) o altro.
+const anchorTag = /<a\b(?:"[^"]*"|'[^']*'|\{(?:[^{}]|\{[^{}]*\})*\}|[^>])*>/g;
+
+const anchors = markup.flatMap((file) => {
   const text = readFileSync(file, 'utf8');
-  // Ogni <a ...> con href={BOOKING_URL} (anche su più righe).
-  return [...text.matchAll(/<a\b[^>]*href=\{BOOKING_URL\}[^>]*>/g)].map((match) => ({ file, tag: match[0] }));
+  return [...text.matchAll(anchorTag)]
+    .map((match) => match[0])
+    .filter((tag) => tag.includes('BOOKING_URL'))
+    .map((tag) => ({ file, tag }));
 });
 
 describe('link di prenotazione', () => {
@@ -27,5 +33,16 @@ describe('link di prenotazione', () => {
   it.each(anchors.map((a) => [a.file, a.tag]))('%s apre in una scheda nuova e con rel sicuro', (_file, tag) => {
     expect(tag).toMatch(/target="_blank"/);
     expect(tag).toMatch(/rel="[^"]*\b(noopener|noreferrer)\b[^"]*"/);
+  });
+
+  it('nessun link scrive a mano l\'indirizzo del calendario: passa sempre da BOOKING_URL', () => {
+    const offenders = allFiles.filter(
+      (file) => !file.endsWith('src/consts.ts') && /tidycal\.com/.test(readFileSync(file, 'utf8')),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  it('il riconoscimento del clic (tracking.ts) usa lo stesso BOOKING_URL', () => {
+    expect(readFileSync('src/lib/tracking.ts', 'utf8')).toMatch(/href\.startsWith\(BOOKING_URL\)/);
   });
 });

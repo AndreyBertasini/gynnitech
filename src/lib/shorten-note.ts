@@ -7,10 +7,11 @@
  * l'invio non aprirebbe nessuna email.
  */
 export function shortenNoteToFit(note: string, fits: (note: string) => boolean, step = 50): string {
+  const cut = Math.max(1, Math.floor(step) || 1); // un passo nullo o negativo non deve far ciclare
   let chars = Array.from(note);
   let current = note;
   while (chars.length > 0 && !fits(current)) {
-    chars = chars.slice(0, Math.max(0, chars.length - step));
+    chars = chars.slice(0, Math.max(0, chars.length - cut));
     current = chars.join('');
   }
   return current;

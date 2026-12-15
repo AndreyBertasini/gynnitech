@@ -278,6 +278,9 @@ describe('trackEvent (coda prima di GA)', () => {
 
   it('il consenso dato di nuovo riabilita l\'invio', () => {
     win.__ginnytechGaLoaded = true;
+    win.__ginnytechConsentRevoked = true;
+    trackEvent('booking_clicked', { location: 'landing' });
+    expect(win.gtag).not.toHaveBeenCalled();
     win.__ginnytechConsentRevoked = false;
     trackEvent('booking_clicked', { location: 'landing' });
     expect(win.gtag).toHaveBeenCalledTimes(1);

@@ -40,6 +40,13 @@ describe('shortenNoteToFit', () => {
     expect(shortenNoteToFit('abc', () => false)).toBe('');
   });
 
+  it('un passo nullo, negativo o non numerico non fa ciclare', () => {
+    for (const step of [0, -5, Number.NaN]) {
+      const out = shortenNoteToFit('a'.repeat(3000), fits, step);
+      expect(fits(out)).toBe(true);
+    }
+  });
+
   it('la stringa vuota resta vuota', () => {
     expect(shortenNoteToFit('', fits)).toBe('');
   });

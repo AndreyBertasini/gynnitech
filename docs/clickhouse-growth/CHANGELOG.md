@@ -3,7 +3,7 @@
 Origine: la scelta del titolare («Scheda nuova») sui link di prenotazione e la revisione automatica della PR della fetta 1, verificata punto per punto nel codice.
 
 ## Modificato
-- **Link di prenotazione in una scheda nuova** (`target="_blank" rel="noopener"`) in `ChLayout.astro`, `ChHero.astro`, `ChContactForm.astro` e `src/pages/clickhouse/index.astro`; `contact.astro` lo faceva già. La pagina resta aperta, quindi `booking_clicked` non si perde se il clic arriva prima che GA parta. Test: `tests/booking-links.test.ts`.
+- **Link di prenotazione in una scheda nuova** (`target="_blank" rel="noopener"`) in `ChLayout.astro`, `ChHero.astro`, `ChContactForm.astro` e `src/pages/clickhouse/index.astro`; `contact.astro` lo faceva già. La pagina resta aperta, quindi la navigazione non scarta più `booking_clicked` se il clic arriva prima che GA parta (con la scheda di origine messa in secondo piano o chiusa subito il comportamento non è verificato). Test: `tests/booking-links.test.ts`.
 - **Consenso revocato a metà pagina** (`src/utils/analytics.ts`, `src/components/GoogleAnalytics.astro`, `src/lib/config/head-tags.mjs`, `src/env.d.ts`): lo stato `window.__ginnytechConsentRevoked` ferma invio e accodamento, la coda già accumulata non viene inviata e il caricamento di `gtag.js` già programmato non parte. Prima, con GA già avviato, un clic dopo la revoca arrivava comunque a `gtag`.
 - **La coda conserva `transport_type: 'beacon'`**: un evento accodato è identico a uno inviato subito.
 - **Form di contatto**: la nota si accorcia per punti di codice (`src/lib/shorten-note.ts`, `tests/shorten-note.test.ts`). Prima un taglio a metà di un'emoji faceva lanciare `encodeURIComponent` e l'email non si apriva; il difetto era già nel codice precedente alla fetta 1.
@@ -15,7 +15,7 @@ Origine: la scelta del titolare («Scheda nuova») sui link di prenotazione e la
 - `report_downloaded` resta un solo evento per download `.sql` e copia Markdown, distinti dal parametro `file` (ora scritto nei limiti).
 
 ## Rollback
-`git revert` del merge di questa PR. Per tornare ai link nella stessa scheda basta togliere `target="_blank"` dai quattro link; nessun dato, servizio o dipendenza coinvolti.
+`git revert` del merge di questa PR. Per tornare ai link nella stessa scheda basta togliere `target="_blank"` dai quattro link cambiati (e aggiornare `tests/booking-links.test.ts`, che li richiede in scheda nuova anche in `contact.astro`); nessun dato, servizio o dipendenza coinvolti.
 
 ---
 

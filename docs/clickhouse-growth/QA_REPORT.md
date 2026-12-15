@@ -2,13 +2,13 @@
 
 Data: 15 dicembre 2026. Sito: build di produzione (`npm run build`, exit 0) servito da `npm run preview` su `http://localhost:4321`, codice a `99b893c`. Browser: Chromium 158.0.8127.88 headless con Playwright 1.63.0 (preinstallati, niente da installare). Le larghezze sono finestre di Chromium desktop ridimensionate (360, 390, 700, 768, 1024, 1440 px), non emulazione di un telefono: niente touch, niente interfaccia mobile reale.
 
-Gli script di QA stanno fuori dal repository e non sono versionati (`qa-layout.js`, `qa-layout2.js`, `qa-events.js`, `qa-journeys.js`, `qa-timing.js`, `qa-clicks.js`, `qa-shots.js` e `qa-shots-fix1.js` (rifacimento di due screenshot), lanciati con `node <script>.js` contro `localhost:4321`). Dove sotto compare «Esito» c'è il numero misurato; dove compare un controllo «passato» è un'asserzione dello script.
+Gli script di QA stanno fuori dal repository e non sono versionati (`qa-layout.js`, `qa-layout2.js`, `qa-events.js`, `qa-journeys.js`, `qa-timing.js`, `qa-clicks.js`, `qa-shots.js` e `qa-shots-fix1.js` (rifacimento di due screenshot) e, per l'aggiornamento dopo il merge, `qa-followup.js`, lanciati con `node <script>.js` contro `localhost:4321`). Dove sotto compare «Esito» c'è il numero misurato; dove compare un controllo «passato» è un'asserzione dello script.
 
 ## Sintesi
 
 - Layout, tocco, focus, contrasto e percorsi: tutto passato dopo una correzione (un difetto trovato e risolto, sotto).
 - Eventi con consenso simulato: 43 controlli su 43 passati; percorsi e 22 lezioni: 8 su 8.
-- Una fragilità reale, documentata: un clic su un link nella stessa scheda, fatto prima che GA parta, perde l'evento. Finestra misurata in `ANALYTICS_PLAN.md`. Per i link di prenotazione è stata chiusa dopo il merge, aprendoli in una scheda nuova (vedi «Aggiornamento dopo il merge»); resta per i link interni.
+- Una fragilità reale, documentata: un clic su un link nella stessa scheda, fatto prima che GA parta, perde l'evento. Finestra misurata in `ANALYTICS_PLAN.md`. Per i link di prenotazione la navigazione non scarta più l'evento dopo il merge, perché si aprono in una scheda nuova (vedi «Aggiornamento dopo il merge»; il comportamento con la scheda di origine in secondo piano non è verificato); resta per i link interni.
 - Non verificato: accessibilità con strumenti automatici, Core Web Vitals reali, consegna reale degli eventi a GA4, browser diversi da Chromium, screen reader (elenco completo in fondo).
 
 ## Difetto trovato e corretto
@@ -65,7 +65,7 @@ Comando: `node qa-events.js` → **43 controlli, 0 falliti**. In sintesi:
 | E1 | Un clic sulla CTA «Consulenza ClickHouse» = esattamente 1 `home_path_click` (`path: azienda`, `target: /consulenza/clickhouse/`): nessun doppio conteggio | passato |
 | E1b/c | Altri 5 link della home: 1 evento ciascuno con i parametri attesi (`studio` per la CTA primaria con `target: /#corsi`); i 2 link delle credenziali: 0 eventi | passato |
 | E2 | Link del blocco in `clickhouse-fondamenti`: 1 `course_to_service_click` ciascuno con 4 parametri (`lesson`, `module`, `kind`, `target`) | passato |
-| E3 | Landing: 3 link `BOOKING_URL` (stessa scheda), ciascuno 1 `booking_clicked` con `transport_type: 'beacon'` e `location` `landing`, `form`, `landing`; link `mailto:` 1 `email_prepared` (`landing`); invio del form 1 `email_prepared` con `location: form` e nulla della nota | passato |
+| E3 | (prima del cambio a scheda nuova, build a `99b893c`) Landing: 3 link `BOOKING_URL` (stessa scheda), ciascuno 1 `booking_clicked` con `transport_type: 'beacon'` e `location` `landing`, `form`, `landing`; link `mailto:` 1 `email_prepared` (`landing`); invio del form 1 `email_prepared` con `location: form` e nulla della nota | passato |
 | E4 | Health check: campo vuoto e «Analizza» nessun evento; testo con email e SQL: solo `health_check_started` (`source: input`); testo non riconosciuto: nessun `completed`; «Prova con un esempio»: `completed` (`source: esempio`) senza secondo `started`; ulteriori analisi riuscite: nessun nuovo evento (1 `started` e 1 `completed` per visita); `started` prima di `completed`; copia del report e download `.sql`: `report_downloaded` con `health-check-md` e `health-check-sql`; seconda visita con dati riconosciuti che contengono email e SQL nel campo `sample`: `started` e `completed` con il solo `source` | passato |
 | E5 | Costi: nessun evento al caricamento; input validi ripetuti: 1 solo `cost_calculator_completed` senza parametri | passato |
 | E6 | Senza consenso, dopo avere usato home, landing, form, health check e costi: 0 eventi, coda assente, GA non parte (attesa di 3,6 s) | passato |
@@ -79,7 +79,7 @@ Coda e svuotamento in linea di `GoogleAnalytics.astro` (non coperti dai test uni
 | A1 | Prima che GA parta: `__ginnytechGaLoaded` falso, 3 eventi in `__ginnytechEventQueue` (`booking_clicked`, `email_prepared`, `email_prepared`), nessun evento in `dataLayer` (contiene solo `consent default` e `consent update`) | passato |
 | A2 | Dopo l'avvio di GA: coda svuotata (`[]`), `dataLayer` nell'ordine `consent default`, `consent update`, `js`, `config`, poi i 3 eventi nell'ordine dei clic | passato |
 | A3 | L'evento accodato arriva senza `transport_type`: il flag `beacon` non sopravvive alla coda | confermato |
-| C1 | Clic su un link `BOOKING_URL` nella stessa scheda a 400 ms, prima che GA parta (calendario simulato da una risposta locale, nulla esce dal container): al `pagehide` `gaLoaded` falso, coda con `booking_clicked`, nessun evento in `dataLayer`; sulla pagina successiva la coda è vuota. L'evento è perso | confermato |
+| C1 | (prima del cambio a scheda nuova, build a `99b893c`) Clic su un link `BOOKING_URL` nella stessa scheda a 400 ms, prima che GA parta (calendario simulato da una risposta locale, nulla esce dal container): al `pagehide` `gaLoaded` falso, coda con `booking_clicked`, nessun evento in `dataLayer`; sulla pagina successiva la coda è vuota. L'evento è perso | confermato |
 | C2 | Stesso clic con GA già partito: al `pagehide` `dataLayer` contiene `booking_clicked` con `location: landing` e `transport_type: beacon` | passato (consegna reale a Google non verificata) |
 | C3 | Clic con modificatori sulla CTA «Consulenza ClickHouse» (`node qa-clicks.js`) | Ctrl+clic 1 evento, tasto Invio 1, clic centrale 0, clic destro 0 |
 
@@ -154,12 +154,12 @@ Dopo il merge della PR della fetta 1 (15 dicembre 2026) il revisore automatico d
 
 | Controllo | Comando o prova | Esito |
 |---|---|---|
-| Quattro link `BOOKING_URL` si aprono in una scheda nuova, con `rel` sicuro | `npx vitest run tests/booking-links.test.ts` (legge ogni `<a>` con `href={BOOKING_URL}` in `src/`) | passato |
+| Cinque link `BOOKING_URL` (i quattro cambiati più `contact.astro`) si aprono in una scheda nuova, con `rel` sicuro; nessun indirizzo del calendario scritto a mano fuori da `src/consts.ts` | `npx vitest run tests/booking-links.test.ts` (legge ogni `<a>` che nomina `BOOKING_URL` in `src/`) | passato |
 | Coda e consenso revocato (nessun invio dopo la revoca, nessuna coda con `localStorage` ancora «granted», `beacon` conservato nella coda) | `npx vitest run tests/tracking.test.ts` | passato |
 | Gestione della revoca in `GoogleAnalytics.astro` e `head-tags.mjs` | `npx vitest run tests/tracking-wiring.test.ts` (verifica del testo sorgente, non del comportamento nel browser) | passato |
 | Nota del form tagliata a metà di un'emoji | `npx vitest run tests/shorten-note.test.ts`; con il vecchio `slice` per unità UTF-16 `encodeURIComponent` lanciava `URIError` con un numero dispari di caratteri semplici dopo le emoji (provato con uno script) | passato |
 
-Prova nel browser sul build di produzione (Chromium, script fuori dal repo `qa-followup.js`, consenso simulato in `localStorage`, rete verso Google e verso `tidycal.com` bloccata o simulata): 12 controlli su 12 passati, su `/consulenza/clickhouse/`.
+Prova nel browser sul build di produzione del branch di questa correzione, a un passo dal commit finale (dopo la prova si è aggiunta solo una guardia a `shortenNoteToFit` per un passo nullo, che il form non usa, più test e documenti) (Chromium, script fuori dal repo `qa-followup.js`, consenso simulato in `localStorage`, rete verso Google e verso `tidycal.com` bloccata o simulata): 12 controlli su 12 passati, su `/consulenza/clickhouse/`.
 
 | Prova | Esito |
 |---|---|
@@ -169,4 +169,4 @@ Prova nel browser sul build di produzione (Chromium, script fuori dal repo `qa-f
 | Come sopra, ma consenso negato prima dell'avvio: nessuna richiesta a `gtag.js`, GA non si carica, coda vuota, nessun evento | passato |
 | Invio del form con una nota di 400 emoji più un carattere semplice (caso che con il vecchio taglio lanciava `URIError` nel test): nessun errore di pagina, 1 `email_prepared` con `location: form` | passato |
 
-Non verificato: la consegna a GA4 (host Google non raggiungibili), altri browser oltre Chromium, e l'apertura del client di posta dal form (la prova controlla l'assenza di errori, non il `mailto:`).
+Non verificato: la consegna a GA4 (host Google non raggiungibili), altri browser oltre Chromium, l'apertura del client di posta dal form (la prova controlla l'assenza di errori, non il `mailto:`) e il comportamento con la scheda di origine in secondo piano o chiusa subito (in Chromium sotto Playwright le schede risultano visibili; timer rallentati e sospensione sui telefoni non osservati).
