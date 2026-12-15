@@ -60,6 +60,20 @@ describe('aggancio degli eventi alle pagine', () => {
     expect(source).toContain("source = 'input'");
     expect(source).toContain("file: 'health-check-md'");
   });
+
+  it('health-check.astro: health_check_completed solo se i dati sono riconosciuti e una volta per visita', () => {
+    const source = read('src/pages/clickhouse/health-check.astro');
+    expect(source).toContain('hasRecognisedData(');
+    expect(source).not.toMatch(/last\.length\s*>\s*0/);
+    // Un solo punto emette health_check_completed e sta dietro al flag «una volta» e al controllo dei dati.
+    expect(source.match(/track\('health_check_completed'/g)).toHaveLength(1);
+    expect(source).toMatch(/let completed = false;/);
+    expect(source).toMatch(/if \(completed\) return;/);
+    // Mai prima di health_check_started: il completamento passa da start().
+    const completeBlock = source.match(/const complete = \(\) => \{([\s\S]*?)\n  \};/)?.[1] ?? '';
+    expect(completeBlock.indexOf('start()')).toBeGreaterThanOrEqual(0);
+    expect(completeBlock.indexOf('start()')).toBeLessThan(completeBlock.indexOf("track('health_check_completed'"));
+  });
 });
 
 describe.each([
