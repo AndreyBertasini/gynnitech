@@ -27,7 +27,7 @@ Controllato nel browser: i tre link `BOOKING_URL` della landing producono `booki
 
 ## Viste: filtri su `page_view`, non eventi
 
-GA4 registra già `page_view` con il percorso. Non si duplicano come eventi; si definiscono come filtri (Esplora → forma libera, evento `page_view`, dimensione «Percorso pagina», con il `/` finale dell'URL canonico):
+GA4 registra già `page_view` con il percorso. Non si duplicano come eventi; si definiscono come filtri (in Esplora, «forma libera», evento `page_view`, dimensione «Percorso pagina», con il `/` finale dell'URL canonico). I nomi delle voci sono quelli dell'interfaccia di GA4 come li conosco al momento della scrittura: non verificati qui, perché gli host Google non sono raggiungibili, e da confermare dal titolare.
 
 | Vista | Filtro sul percorso |
 |---|---|
@@ -57,9 +57,9 @@ Il canarino indicato nel design è il rapporto `course_to_service_click` / viste
 - **Solo utenti con consenso.** I numeri sono un minimo: chi rifiuta o non risponde al banner non compare mai.
 - **`booking_confirmed` e `contact_submitted` non sono osservabili** (vedi sopra).
 - **Consegna reale non verificata.** Gli host Google non sono raggiungibili da qui: nel QA le richieste a `googletagmanager.com` e `google-analytics.com` sono state bloccate e si è osservato solo ciò che il sito mette in `dataLayer` e in coda. Né il caricamento di `gtag.js` né l'invio con `transport_type: 'beacon'` sono verificati: va fatto in DebugView sull'anteprima.
-- **Un clic su un link nella stessa scheda può perdere l'evento se parte prima di GA.** I link `BOOKING_URL` della landing, delle pagine servizio e strumento e del form aprono il calendario nella stessa scheda (solo `src/pages/contact.astro` apre una scheda nuova). Se il consenso è già salvato ma GA non è ancora partito, `booking_clicked` finisce solo nella coda in memoria e la pagina si scarica prima che venga svuotata. Mostrato nel browser: allo scaricamento la coda conteneva `booking_clicked` e `dataLayer` non conteneva alcun evento. Quanto è larga la finestra, misurato (Chromium, 10 caricamenti per pagina e condizione su quattro pagine, tempi da inizio navigazione):
+- **Un clic su un link nella stessa scheda può perdere l'evento se parte prima di GA.** I link `BOOKING_URL` della landing, dell'hub `/clickhouse/`, delle pagine servizio e strumento e del form aprono il calendario nella stessa scheda (solo `src/pages/contact.astro` apre una scheda nuova). Se il consenso è già salvato ma GA non è ancora partito, `booking_clicked` finisce solo nella coda in memoria e la pagina si scarica prima che venga svuotata. Mostrato nel browser: allo scaricamento la coda conteneva `booking_clicked` e `dataLayer` non conteneva alcun evento. Quanto è larga la finestra, misurato (Chromium, 10 caricamenti per pagina e condizione su quattro pagine, tempi da inizio navigazione):
   - GA parte con `requestIdleCallback`, con timeout massimo di 3000 ms dal codice. Nessuna limitazione: tra −51 e +119 ms rispetto al primo paint (in 10 caricamenti su 38 con primo paint misurato, GA parte prima del primo paint); mediane di GA 113–213 ms.
-  - CPU rallentata 4×: tra −5 e +1616 ms dopo il primo paint; mediane per pagina 120–1120 ms (la lezione, più pesante, è la più lenta); GA parte tra 256 e 1824 ms.
+  - CPU rallentata 4×: tra −5 e +1616 ms dopo il primo paint; mediane per pagina 120, 129, 371 e 1120 ms, la più alta sulla pagina della lezione (1120 ms); non si è indagato perché; GA parte tra 256 e 1824 ms.
   - CPU 4× e rete lenta (latenza 150 ms, 1,6 Mbit/s): tra +2 e +626 ms dopo il primo paint; GA parte tra 1094 e 1714 ms.
   - Senza `requestIdleCallback` (percorso previsto dal codice per i browser che non lo hanno, `setTimeout` a 1800 ms; ottenuto qui togliendo la funzione in Chromium, non provato su Safari reale): GA parte a 1812–1831 ms, cioè 1631–1745 ms dopo il primo paint, ogni volta.
   - Si somma un tratto che qui non si può misurare: `__ginnytechGaLoaded` diventa vero appena si inserisce lo script, ma `gtag.js` va ancora scaricato prima di inviare qualunque cosa.

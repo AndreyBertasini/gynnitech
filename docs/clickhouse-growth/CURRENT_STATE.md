@@ -1,6 +1,6 @@
 # Stato attuale — fetta 1, conversione P0 (15 dicembre 2026)
 
-Branch `claude/fetta-1-conversione-p0-179732831328454`, partito da `main` a `7fa9d3c`. Ogni cifra qui sotto viene da un comando eseguito in questa sessione o dal report del task che l'ha prodotta; il comando è scritto accanto. Ciò che non è stato verificato è in `QA_REPORT.md`.
+Branch `claude/fetta-1-conversione-p0-179732831328454`, partito da `main` a `7fa9d3c`. Ogni cifra qui sotto viene da un comando eseguito durante il lavoro su questo branch; il comando è scritto accanto. La colonna «Prima» della tabella degli altri numeri viene dallo stesso comando eseguito su `7fa9d3c` non modificato, all'inizio della fetta (piano: `docs/superpowers/plans/2026-12-15-fetta-1-conversione-p0.md`, Task 1): quei numeri non sono conservati in un file del repo, si riottengono rieseguendo il comando su quel commit. Ciò che non è stato verificato è in `QA_REPORT.md`.
 
 ## Stato verificato
 
@@ -22,7 +22,7 @@ Comandi:
 - Baseline, sul build non modificato di `7fa9d3c` (copia di `dist/` fatta prima di toccare il codice): `DIST_DIR=<copia di dist> npm run audit:report -- --out reports/baseline`. Esce con codice 1, atteso: le invarianti commerciali non erano ancora soddisfatte.
 - Dopo: `npm run build && npm run audit:report`. Esce con codice 0.
 
-Entrambi sono stati rieseguiti nel Task 7 e riproducono i numeri del Task 6.
+Entrambi i comandi sono stati eseguiti due volte, alla creazione del report e a fine QA, con gli stessi numeri.
 
 | `summary` | Baseline | Dopo |
 | --- | ---: | ---: |
@@ -52,13 +52,13 @@ Entrambi sono stati rieseguiti nel Task 7 e riproducono i numeri del Task 6.
 | URL indicizzabili in sitemap | 487 | 487 | `check:i18n-seo` nel build |
 | CSS+JS iniziale massimo per rotta | 213 KB | 214 KB (`clickhouse/health-check/`) | `audit:site` nel build |
 
-Il JS iniziale (senza CSS) non viene stampato dal gate: per questo il Task 5 l'ha ricalcolato con la stessa regola (script modulo e `modulepreload`): la home è circa 9,1 KB e la rotta più pesante, `clickhouse/health-check/`, circa 18,0 KB, contro il limite di 60 KB (`MAX_ROUTE_INITIAL_JS_BYTES`). Quella misura viene dal report del Task 5, non è stata rieseguita nel Task 7.
+Il JS iniziale (senza CSS) non viene stampato dal gate. L'ho ricalcolato sul `dist/` del build finale con la stessa regola di `collectRoutePerformance` in `scripts/site-quality-audit.ts` (somma dei byte non compressi dei `<script src>` e dei `<link rel="modulepreload">` o `as="script"` locali) con uno script temporaneo, non committato: la home pesa 9.135 byte (circa 9,1 KB) e la rotta più pesante, `clickhouse/health-check/`, 17.960 byte (circa 18,0 KB), contro il limite di 60 KB (`MAX_ROUTE_INITIAL_JS_BYTES`).
 
 ## Decisione CI
 
 Il passo è `npm run audit:report -- --strict`, perché la baseline ha 0 errori: `--strict` fa fallire la PR solo per errori meccanici (canonical, sitemap, `alt`, link rotti, landing o lezione commerciale orfana) e per le invarianti commerciali, non per le segnalazioni «da rivedere». Conseguenza voluta: un futuro link a una pagina rinominata o a un file statico mancante rompe la CI.
 
-Quale controllo si accorge di una lezione mappata rinominata o cancellata: `npm run check` (un test per voce di `tests/commercial-paths.test.ts`, che nomina il file mancante), non `npm run build`: nel build il blocco sparisce in silenzio, perché `commercialPathFor` non trova più la voce. Il passo CI dopo il build lo intercetta a sua volta: su una copia di `dist/` senza la pagina `/course/real-time-analytics/dashboards/`, `npm run audit:report` ha segnalato `invariante-pagina-assente` ed è uscito con codice 1 (prova fatta nel Task 7, copia cancellata).
+Quale controllo si accorge di una lezione mappata rinominata o cancellata: `npm run check` (un test per voce di `tests/commercial-paths.test.ts`, che nomina il file mancante), non `npm run build`: nel build il blocco sparisce in silenzio, perché `commercialPathFor` non trova più la voce. Il passo CI dopo il build lo intercetta a sua volta: su una copia di `dist/` senza la cartella `course/real-time-analytics/dashboards/`, `DIST_DIR=<copia> npm run audit:report -- --strict` ha segnalato `invariante-pagina-assente` per quella lezione (con 28 errori nel report) ed è uscito con codice 1; la copia è stata poi cancellata.
 
 ## Resta uguale
 
@@ -69,6 +69,6 @@ Quale controllo si accorge di una lezione mappata rinominata o cancellata: `npm 
 ## Aperto
 
 - Passi a carico del titolare in GA4 e verifica in DebugView: `ANALYTICS_PLAN.md`.
-- Revisione editoriale dei testi dei 22 blocchi e della copia della home (sono affermazioni sui suoi servizi): elenco completo nel corpo della PR.
+- Revisione editoriale dei testi dei 22 blocchi e della copia della home (sono affermazioni sui suoi servizi): elenco in `INTERNAL_LINKING_MAP.csv` (lezione, modulo, problema, strumento, servizio) e testo dei blocchi in `src/lib/commercial-paths.ts`.
 - Il merge richiede l'approvazione esplicita del titolare.
 - Fuori da questa fetta, osservato: `rows_read` (registro `src/lib/clickhouse-hub.ts:134`, `src/pages/consulenza/clickhouse.astro:66`) contro `read_rows` (pagina Ottimizzazione e card della home, che è il nome reale della colonna di `system.query_log`).

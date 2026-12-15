@@ -2,7 +2,7 @@
 
 Data: 15 dicembre 2026. Sito: build di produzione (`npm run build`, exit 0) servito da `npm run preview` su `http://localhost:4321`, codice a `99b893c`. Browser: Chromium 158.0.8127.88 headless con Playwright 1.63.0 (preinstallati, niente da installare). Le larghezze sono finestre di Chromium desktop ridimensionate (360, 390, 700, 768, 1024, 1440 px), non emulazione di un telefono: niente touch, niente interfaccia mobile reale.
 
-Gli script di QA stanno fuori dal repository e non sono versionati (`qa-layout.js`, `qa-layout2.js`, `qa-events.js`, `qa-journeys.js`, `qa-timing.js`, `qa-clicks.js`, `qa-shots.js`, lanciati con `node <script>.js` contro `localhost:4321`). Dove sotto compare «Esito» c'è il numero misurato; dove compare un controllo «passato» è un'asserzione dello script.
+Gli script di QA stanno fuori dal repository e non sono versionati (`qa-layout.js`, `qa-layout2.js`, `qa-events.js`, `qa-journeys.js`, `qa-timing.js`, `qa-clicks.js`, `qa-shots.js` e `qa-shots-fix1.js` (rifacimento di due screenshot), lanciati con `node <script>.js` contro `localhost:4321`). Dove sotto compare «Esito» c'è il numero misurato; dove compare un controllo «passato» è un'asserzione dello script.
 
 ## Sintesi
 
@@ -15,7 +15,7 @@ Gli script di QA stanno fuori dal repository e non sono versionati (`qa-layout.j
 
 **Separatore «·» delle credenziali appeso a fine riga tra 640 e 767 px** (commit `99b893c`).
 
-- Prima, `node qa-layout2.js` sulla home, una misura ogni 10 px da 320 a 1500 (119 larghezze): il separatore resta in fondo alla prima riga e la voce «ClickHouse Certified Developer…» va a capo a 640, 650, …, 760 px (13 larghezze su 119). Causa misurata: la riga è larga 606 px, il contenitore 592 px (720 px da 768 px). Visibile in uno screenshot a 700 px: «Andrii Dyshkantiuk ·» seguito dalla riga ClickHouse.
+- Prima, `node qa-layout2.js` sulla home, una misura ogni 10 px da 320 a 1500 (119 larghezze): il separatore resta in fondo alla prima riga e la voce «ClickHouse Certified Developer…» va a capo a 640, 650, …, 760 px (13 larghezze su 119). Causa misurata: la riga è larga 606 px, il contenitore 592 px (720 px da 768 px). Come si riconosce: lo script dichiara il separatore appeso quando il centro verticale della voce successiva sta più di 6 px sotto il suo (`getBoundingClientRect`), cioè il «·» chiude la prima riga («Andrii Dyshkantiuk ·») e la voce ClickHouse va a capo. Non c'è uno screenshot del difetto nel repo: l'evidenza è questa misura.
 - Correzione: il layout in colonna, con separatore nascosto, vale fino a 767 px (prima 639 px). Una riga di CSS e un test di guardia in `tests/home-guard.test.ts` (rosso prima: «expected 639 to be greater than or equal to 767»).
 - Dopo, stessa misura dopo un nuovo build: nessuna delle 119 larghezze ha il separatore appeso; da 770 px la riga sta su una riga sola con 114 px di margine.
 
@@ -108,10 +108,24 @@ Comando: `npm run check && npm run build && npm run audit:report`, tutto con cod
 
 `docs/clickhouse-growth/qa/`, `deviceScaleFactor: 2`, finestra 1440×900 e 390×844, movimento ridotto attivo, consenso «rifiutato» per non mostrare il banner dei cookie. Catture della finestra o di un elemento, non pagine intere; i PNG sono ridotti a tavolozza di 256 colori per pesare poco, quindi non sono identici pixel per pixel al rendering.
 
-- `home-hero-1440.png`, `home-hero-390.png`: prima schermata della home.
-- `home-aziende-1440.png`, `home-aziende-390.png`: sezione «Per le aziende» (elemento `#aziende`).
-- `lezione-blocco-1440.png`, `lezione-blocco-390.png`: `/course/real-time-analytics/dashboards/` con il blocco al centro della finestra.
-- `landing-1440.png`, `landing-390.png`: `/consulenza/clickhouse/`.
+| File | Cattura | Byte |
+|---|---|---:|
+| `home-hero-1440.png` | finestra, prima schermata della home | 282.855 |
+| `home-hero-390.png` | finestra, prima schermata della home | 105.755 |
+| `home-aziende-1440.png` | elemento `#aziende` (più basso della finestra) | 72.270 |
+| `home-aziende-390.png` | elemento `#aziende` (1379 px, più alto della finestra), barra superiore fissa nascosta | 75.366 |
+| `lezione-blocco-1440.png` | finestra, `/course/real-time-analytics/dashboards/` con il blocco al centro | 139.703 |
+| `lezione-blocco-390.png` | finestra, stessa pagina, pulsante fisso del menu del corso nascosto | 36.462 |
+| `landing-1440.png` | finestra, `/consulenza/clickhouse/` | 176.710 |
+| `landing-390.png` | finestra, `/consulenza/clickhouse/` | 98.870 |
+| Totale | | 987.991 |
+
+Controlli fissi che si sovrappongono alle catture. Il sito ha due controlli a posizione fissa che non fanno parte di questa fetta: la barra superiore (`Navbar.tsx`, 65 px di altezza a 390 px) e, nelle lezioni a 390 px, il pulsante del menu del corso (`#mobile-menu-btn`, in alto a sinistra sotto la barra). In una cattura della finestra restano dove sono e possono coprire un po' di contenuto, come per chi legge; in una cattura di un elemento più alto della finestra compaiono invece a metà immagine, perché la cattura è composta oltre la finestra. Il primo giro di screenshot aveva due casi:
+
+- `home-aziende-390.png` mostrava la barra a metà immagine (circa 280 px dall'alto), sopra la prima card («Implementazione» senza titolo e con il testo tagliato): artefatto della cattura, non difetto della pagina. Rifatta con la barra nascosta (`visibility: hidden` iniettato nella pagina durante la cattura): ora l'intera sezione si legge.
+- `lezione-blocco-390.png` mostrava il pulsante del menu del corso sopra l'angolo in alto a sinistra della prima scheda «Articolo». Rifatta con quel pulsante nascosto. La barra superiore resta in cima alla finestra, come in un uso reale; la scheda «Articolo» sotto la barra appartiene alla sezione precedente («Approfondisci sul blog»), il blocco «Per le aziende» è interamente visibile.
+
+Gli altri sei PNG sono stati riguardati uno a uno: sono catture della finestra a scorrimento zero o con il blocco al centro (nessun controllo fisso copre contenuto oltre alla barra in cima) oppure di un elemento che sta nella finestra (`home-aziende-1440.png`). La barra in cima alle catture di finestra è la barra vera del sito.
 
 ## Osservazioni (non difetti, non corretti)
 
@@ -119,6 +133,7 @@ Comando: `npm run check && npm run build && npm run audit:report`, tutto con cod
 - A 390 px la data nelle credenziali va a capo dopo «(7» («… Developer (7 / novembre 2026) certificato PDF», visibile in `home-hero-390.png`). Un'etichetta con spazi non separabili lo eviterebbe, ma i test di guardia cercano l'etichetta esatta con spazi normali.
 - A 390 px la prima riga dell'`<h1>` («Data Engineering,») riempie la scatola quasi per intero (testo da 25 a 365 px su una scatola da 24 a 366): non taglia, ma non ha margine.
 - Il blocco delle lezioni eredita la sillabazione automatica del corso: «Otti-mizzazione», «ri-ghe» a 390 px.
+- Nelle lezioni a 390 px il pulsante fisso del menu del corso (`#mobile-menu-btn`, preesistente) resta sopra il contenuto che scorre sotto la barra, come si vede nel primo giro di screenshot sull'angolo della scheda «Articolo». Non è del blocco commerciale e non è stato toccato.
 - Fuori da questa fetta: `rows_read` (registro `src/lib/clickhouse-hub.ts:134` e `src/pages/consulenza/clickhouse.astro:66`) e `read_rows` (pagina Ottimizzazione e card della home, nome reale della colonna di `system.query_log`) sono incoerenti.
 
 ## Non verificato
