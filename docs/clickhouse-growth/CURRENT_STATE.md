@@ -22,7 +22,7 @@ Comandi:
 - Baseline, sul build non modificato di `7fa9d3c` (copia di `dist/` fatta prima di toccare il codice): `DIST_DIR=<copia di dist> npm run audit:report -- --out reports/baseline`. Esce con codice 1, atteso: le invarianti commerciali non erano ancora soddisfatte.
 - Dopo: `npm run build && npm run audit:report`. Esce con codice 0.
 
-Entrambi i comandi sono stati eseguiti due volte, alla creazione del report e a fine QA, con gli stessi numeri.
+Entrambi i comandi sono stati eseguiti due volte, la prima alla generazione del report di audit e la seconda a fine QA, con gli stessi numeri.
 
 | `summary` | Baseline | Dopo |
 | --- | ---: | ---: |

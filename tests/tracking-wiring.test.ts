@@ -47,6 +47,18 @@ describe('aggancio degli eventi alle pagine', () => {
     );
   });
 
+  it('GoogleAnalytics.astro: negando il consenso la coda degli eventi viene svuotata', () => {
+    // Evento accodato dopo il consenso, poi consenso negato prima che GA parta (idle ≤ 3 s):
+    // il caricamento già programmato non deve inviare gli eventi in coda.
+    const source = read('src/components/GoogleAnalytics.astro');
+    const denied = source.match(
+      /addEventListener\('ginnytech:analytics-consent-denied',\s*\(\)\s*=>\s*\{([\s\S]*?)\n  \}\);/,
+    )?.[1];
+    expect(denied, 'listener di ginnytech:analytics-consent-denied non trovato').toBeDefined();
+    expect(denied).toContain("gtag('consent', 'update', deniedConsent)");
+    expect(denied).toMatch(/window\.__ginnytechEventQueue\s*=\s*\[\];/);
+  });
+
   it('health-check.astro marca il download dello script SQL', () => {
     const source = read('src/pages/clickhouse/health-check.astro');
     expect(source).toContain('data-track-event="report_downloaded"');
