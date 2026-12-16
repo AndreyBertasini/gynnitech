@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { buildI18nRedirects, formatRedirects, readEnBlog, movedUrlRules } from './lib/i18n-redirects';
+import { buildI18nRedirects, formatRedirects, readEnBlog, movedUrlRules, orderStaticFirst } from './lib/i18n-redirects';
 
 const cwd = process.cwd();
 const distDir = path.resolve(process.env.DIST_DIR ?? path.join(cwd, 'dist'));
@@ -27,5 +27,6 @@ const rules = [...buildI18nRedirects(await readEnBlog(contentDir), topLevel.sort
 
 const redirectsPath = path.join(distDir, '_redirects');
 const current = (await fs.readFile(redirectsPath, 'utf8')).split(MARKER)[0].trimEnd();
-await fs.writeFile(redirectsPath, `${current}\n\n${MARKER}\n${formatRedirects(rules)}\n`, 'utf8');
+const next = `${current}\n\n${MARKER}\n${formatRedirects(rules)}\n`;
+await fs.writeFile(redirectsPath, orderStaticFirst(next), 'utf8');
 console.log(`[i18n:redirects] (i18n + ${Object.keys(moved).length} URL spostati) ${rules.length} regole 301 scritte in ${path.relative(cwd, redirectsPath)}`);

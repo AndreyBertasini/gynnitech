@@ -6,6 +6,8 @@
  * quando il frontmatter ha `translationReviewed: true`. Tutto il resto sotto /en/ risponde
  * 301 verso la versione italiana (vedi scripts/write-i18n-redirects.ts).
  */
+import { GLOSSARY_EN_PAIRS, GLOSSARY_EN_INDEX, GLOSSARY_IT_INDEX, glossaryEnPath, glossaryItPath } from './glossary-en-slugs';
+
 export type EnBlogData = { enSlug?: string; translationReviewed?: boolean };
 
 export const stripExtension = (id: string) => id.replace(/\.[^/.]+$/, '');
@@ -19,3 +21,33 @@ export const itBlogPath = (itSlug: string) => `/blog/${itSlug}/`;
 export const enBlogPath = (itSlug: string, data: EnBlogData) => `/en/blog/${enBlogSlug(itSlug, data)}/`;
 
 export type Alternates = { it: string; en: string };
+
+/**
+ * Pagine statiche con una vera traduzione inglese scritta a mano: pagina IT -> pagina EN.
+ * Una pagina entra qui solo insieme al suo file in src/pages/en/. Sitemap, selettore lingua e
+ * 301 (che non devono coprirla) leggono questa lista.
+ */
+export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: string }> = [
+  { it: '/', en: '/en/', source: 'src/pages/en/index.astro' },
+  { it: '/about/', en: '/en/about/', source: 'src/pages/en/about.astro' },
+  { it: '/contact/', en: '/en/contact/', source: 'src/pages/en/contact.astro' },
+  { it: '/consulenza/clickhouse/', en: '/en/clickhouse-consulting/', source: 'src/pages/en/clickhouse-consulting.astro' },
+  { it: '/clickhouse/', en: '/en/clickhouse/', source: 'src/pages/en/clickhouse/index.astro' },
+  { it: '/clickhouse/implementazione/', en: '/en/clickhouse/implementation/', source: 'src/pages/en/clickhouse/implementation.astro' },
+  { it: '/clickhouse/migrazione/', en: '/en/clickhouse/migration/', source: 'src/pages/en/clickhouse/migration.astro' },
+  { it: '/clickhouse/ottimizzazione/', en: '/en/clickhouse/tuning/', source: 'src/pages/en/clickhouse/tuning.astro' },
+  { it: '/clickhouse/cloud/', en: '/en/clickhouse/cloud/', source: 'src/pages/en/clickhouse/cloud.astro' },
+  { it: '/clickhouse/formazione/', en: '/en/clickhouse/training/', source: 'src/pages/en/clickhouse/training.astro' },
+  { it: '/clickhouse/health-check/', en: '/en/clickhouse/health-check/', source: 'src/pages/en/clickhouse/health-check.astro' },
+  { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/', source: 'src/pages/en/clickhouse/cost-calculator.astro' },
+  { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/', source: 'src/pages/en/clickhouse/benchmark.astro' },
+  { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/', source: 'src/pages/en/clickhouse/faq.astro' },
+  { it: '/privacy/', en: '/en/privacy/', source: 'src/pages/en/privacy.astro' },
+  { it: '/cookie-policy/', en: '/en/cookie-policy/', source: 'src/pages/en/cookie-policy.astro' },
+  { it: '/gdpr/', en: '/en/gdpr/', source: 'src/pages/en/gdpr.astro' },
+  { it: '/course/learning-path/', en: '/en/learning-path/', source: 'src/pages/en/learning-path.astro' },
+  { it: '/perche-questo-corso/', en: '/en/why-this-course/', source: 'src/pages/en/why-this-course.astro' },
+  // Glossary: only the terms that have an English text (src/data/glossary-en/).
+  { it: GLOSSARY_IT_INDEX, en: GLOSSARY_EN_INDEX, source: 'src/pages/en/glossary/index.astro' },
+  ...GLOSSARY_EN_PAIRS.map((p) => ({ it: glossaryItPath(p.itSlug), en: glossaryEnPath(p.slug), source: 'src/data/glossary-en/terms.en.json' })),
+];

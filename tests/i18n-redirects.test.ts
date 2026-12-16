@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildI18nRedirects } from '../scripts/lib/i18n-redirects';
+import { buildI18nRedirects, orderStaticFirst } from '../scripts/lib/i18n-redirects';
 import { italianSignals } from '../scripts/lib/italian-detector';
 
 const it_ = new Set(['sql-per-marketing', 'affinity-index']);
@@ -24,8 +24,9 @@ describe('buildI18nRedirects', () => {
   it('reindirizza corso e pagine statiche EN verso l’italiano', () => {
     const rules = buildI18nRedirects([], ['about', 'glossario', 'blog', 'course'], it_);
     expect(find(rules, '/en/course/*')).toBe('/course/:splat');
-    expect(find(rules, '/en/about/')).toBe('/about/');
-    expect(find(rules, '/en/')).toBe('/');
+    expect(find(rules, '/en/about/')).toBeUndefined(); // ora esiste la pagina inglese vera
+    expect(find(rules, '/en/glossario/')).toBe('/glossario/');
+    expect(find(rules, '/en/')).toBeUndefined(); // ora esiste la home inglese vera
     expect(find(rules, '/en/blog/')).toBe('/blog/');
   });
 });
@@ -34,5 +35,23 @@ describe('italianSignals', () => {
   it('riconosce l’italiano e ignora l’inglese tecnico', () => {
     expect(italianSignals('Questo è il modello della pipeline dei dati').strong.length).toBeGreaterThan(2);
     expect(italianSignals('The pipeline writes rows to ClickHouse per batch, not per event').strong).toEqual([]);
+  });
+});
+
+describe('orderStaticFirst', () => {
+  it('mette le regole dinamiche dopo tutte le statiche, senza perdere righe né cambiare l\'ordine relativo', () => {
+    const out = orderStaticFirst('/a /x 301\n/c/* /y/:splat 301\n# nota\n/b /z 301\n/p/:id /q 301\n');
+    const rules = out.split('\n').filter((l) => l && !l.startsWith('#'));
+    expect(rules).toEqual(['/a /x 301', '/b /z 301', '/c/* /y/:splat 301', '/p/:id /q 301']);
+    expect(out).toContain('# nota');
+  });
+});
+
+describe('pagine inglesi vere', () => {
+  it('non genera il 301 per /en/about/ (esiste la traduzione) ma lo genera per le altre pagine', () => {
+    const rules = buildI18nRedirects([], ['about', 'contact', 'glossario'], new Set());
+    expect(rules.some((r) => r.from.startsWith('/en/about'))).toBe(false);
+    expect(rules.some((r) => r.from.startsWith('/en/contact'))).toBe(false);
+    expect(rules.some((r) => r.from === '/en/glossario')).toBe(true);
   });
 });

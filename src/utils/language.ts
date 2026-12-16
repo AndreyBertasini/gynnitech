@@ -1,3 +1,5 @@
+import { EN_STATIC_PAGES } from '../lib/i18n-rules';
+
 export type SiteLanguage = 'it' | 'en';
 
 const EN_PREFIX = '/en';
@@ -18,10 +20,22 @@ export const withEnglishPrefix = (pathname: string) => {
 
 // Solo il blog ha una versione inglese (articoli con traduzione rivista): il resto del sito
 // è italiano e i link /en/<altro> risponderebbero 301. Dalle pagine EN puntiamo all'italiano.
-const hasEnglishSection = (pathname: string) => /^\/blog(\/|$)/.test(stripEnglishPrefix(pathname));
+const hasEnglishSection = (pathname: string) => {
+  const path = stripEnglishPrefix(pathname);
+  return /^\/blog(\/|$)/.test(path) || EN_STATIC_PAGES.some((page) => page.it === (path.endsWith('/') ? path : `${path}/`));
+};
+
+/** Pagina EN registrata il cui URL non è semplicemente /en + percorso italiano (es. /perche-questo-corso → /en/why-this-course/). */
+const registeredEnglishPath = (pathname: string) => {
+  const path = stripEnglishPrefix(pathname);
+  const itPath = path.endsWith('/') ? path : `${path}/`;
+  return EN_STATIC_PAGES.find((page) => page.it === itPath)?.en;
+};
 
 export const localizedPath = (pathname: string, language: SiteLanguage) =>
-  language === 'en' && hasEnglishSection(pathname) ? withEnglishPrefix(pathname) : stripEnglishPrefix(pathname);
+  language === 'en' && hasEnglishSection(pathname)
+    ? (registeredEnglishPath(pathname) ?? withEnglishPrefix(pathname))
+    : stripEnglishPrefix(pathname);
 
 /** Alternativa linguistica dichiarata nell'head (hreflang): unica fonte per il selettore lingua. */
 export const declaredAlternateHref = (language: SiteLanguage): string | undefined => {

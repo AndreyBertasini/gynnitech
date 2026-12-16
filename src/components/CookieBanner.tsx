@@ -17,6 +17,48 @@ const analyticsConsent = {
   analytics_storage: 'granted',
 } as const;
 
+type BannerLang = 'it' | 'en';
+
+// Testi del banner: la lingua segue quella della pagina. I valori di consenso e gli eventi non cambiano.
+const copy = {
+  it: {
+    label: 'Privacy e cookie:',
+    intro: 'usiamo dati tecnici necessari per far funzionare il sito. Google Analytics viene caricato solo se dai consenso.',
+    policyHref: '/cookie-policy',
+    policyLink: 'Leggi la Cookie Policy.',
+    reject: 'Rifiuta analytics',
+    manage: 'Gestisci',
+    accept: 'Accetta analytics',
+    techTitle: 'Cookie tecnici',
+    techText: 'Necessari per tema, preferenze, progresso corso e sicurezza. Non richiedono consenso.',
+    techBadge: 'Sempre attivi',
+    analyticsTitle: 'Analytics aggregati',
+    analyticsText: 'Aiutano a capire quali contenuti funzionano. Restano disattivati finché non li abiliti.',
+    privacyHref: '/privacy',
+    privacyLink: 'Privacy Policy',
+    rejectAll: 'Rifiuta tutto',
+    save: 'Salva preferenze',
+  },
+  en: {
+    label: 'Privacy and cookies:',
+    intro: 'we use the technical data needed to make the site work. Google Analytics is loaded only if you give consent.',
+    policyHref: '/en/cookie-policy/',
+    policyLink: 'Read the Cookie Policy.',
+    reject: 'Reject analytics',
+    manage: 'Manage',
+    accept: 'Accept analytics',
+    techTitle: 'Technical cookies',
+    techText: 'Needed for theme, preferences, course progress and security. They do not require consent.',
+    techBadge: 'Always on',
+    analyticsTitle: 'Aggregate analytics',
+    analyticsText: 'They help us understand which content works. They stay off until you enable them.',
+    privacyHref: '/en/privacy/',
+    privacyLink: 'Privacy Policy',
+    rejectAll: 'Reject all',
+    save: 'Save preferences',
+  },
+} as const;
+
 const isAnalyticsGranted = (value: string | null) => value === CONSENT_GRANTED || value === LEGACY_GRANTED;
 
 const updateGoogleConsent = (analyticsEnabled: boolean) => {
@@ -32,7 +74,8 @@ const readSavedConsent = () => {
   }
 };
 
-export const CookieBanner = () => {
+export const CookieBanner = ({ lang = 'it' }: { lang?: BannerLang }) => {
+  const t = copy[lang];
   const [showBanner, setShowBanner] = useState(false);
   const [showPreferences, setShowPreferences] = useState(false);
   const [analyticsEnabled, setAnalyticsEnabled] = useState(false);
@@ -93,10 +136,9 @@ export const CookieBanner = () => {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="max-w-3xl flex-1 text-sm leading-relaxed text-slate-300">
             <p>
-              <strong className="font-semibold text-white">Privacy e cookie:</strong> usiamo dati tecnici necessari
-              per far funzionare il sito. Google Analytics viene caricato solo se dai consenso.
-              <a href="/cookie-policy" className="ml-1 text-[#ccff00] underline transition-colors hover:text-[#e6ff66]">
-                Leggi la Cookie Policy.
+              <strong className="font-semibold text-white">{t.label}</strong> {t.intro}
+              <a href={t.policyHref} className="ml-1 text-[#ccff00] underline transition-colors hover:text-[#e6ff66]">
+                {t.policyLink}
               </a>
             </p>
           </div>
@@ -107,19 +149,19 @@ export const CookieBanner = () => {
                 onClick={() => saveConsent(false)}
                 className="min-h-10 rounded-md border border-white/10 px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-white/5 sm:min-w-32"
               >
-                Rifiuta analytics
+                {t.reject}
               </button>
               <button
                 onClick={() => setShowPreferences(true)}
                 className="min-h-10 rounded-md border border-white/10 px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-white/5 sm:min-w-32"
               >
-                Gestisci
+                {t.manage}
               </button>
               <button
                 onClick={() => saveConsent(true)}
                 className="min-h-10 rounded-md bg-[#ccff00] px-4 py-2 text-sm font-bold text-[#08090d] shadow-[0_0_15px_rgba(204,255,0,0.25)] transition hover:bg-[#b3e600] hover:shadow-[0_0_20px_rgba(204,255,0,0.4)] sm:min-w-36"
               >
-                Accetta analytics
+                {t.accept}
               </button>
             </div>
           )}
@@ -131,13 +173,13 @@ export const CookieBanner = () => {
               <div className="rounded-md border border-white/10 bg-black/10 p-4">
                 <div className="flex items-start justify-between gap-4">
                   <div>
-                    <h2 className="text-sm font-bold text-white">Cookie tecnici</h2>
+                    <h2 className="text-sm font-bold text-white">{t.techTitle}</h2>
                     <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                      Necessari per tema, preferenze, progresso corso e sicurezza. Non richiedono consenso.
+                      {t.techText}
                     </p>
                   </div>
                   <span className="rounded-full border border-[#ccff00]/30 px-3 py-1 text-xs font-semibold text-[#ccff00]">
-                    Sempre attivi
+                    {t.techBadge}
                   </span>
                 </div>
               </div>
@@ -145,9 +187,9 @@ export const CookieBanner = () => {
               <label className="cursor-pointer rounded-md border border-white/10 bg-black/10 p-4 transition-colors hover:border-[#ccff00]/30">
                 <div className="flex items-start justify-between gap-4">
                   <div>
-                    <span className="text-sm font-bold text-white">Analytics aggregati</span>
+                    <span className="text-sm font-bold text-white">{t.analyticsTitle}</span>
                     <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                      Aiutano a capire quali contenuti funzionano. Restano disattivati finché non li abiliti.
+                      {t.analyticsText}
                     </p>
                   </div>
                   <input
@@ -161,20 +203,20 @@ export const CookieBanner = () => {
             </div>
 
             <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-end">
-              <a href="/privacy" className="text-xs text-slate-400 underline underline-offset-4 hover:text-white sm:mr-auto">
-                Privacy Policy
+              <a href={t.privacyHref} className="text-xs text-slate-400 underline underline-offset-4 hover:text-white sm:mr-auto">
+                {t.privacyLink}
               </a>
               <button
                 onClick={() => saveConsent(false)}
                 className="min-h-10 rounded-md border border-white/10 px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-white/5"
               >
-                Rifiuta tutto
+                {t.rejectAll}
               </button>
               <button
                 onClick={() => saveConsent(analyticsEnabled)}
                 className="min-h-10 rounded-md bg-[#ccff00] px-5 py-2 text-sm font-bold text-[#08090d] transition hover:bg-[#b3e600]"
               >
-                Salva preferenze
+                {t.save}
               </button>
             </div>
           </div>

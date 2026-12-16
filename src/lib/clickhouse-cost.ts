@@ -64,7 +64,8 @@ const SCENARIOS: Scenario[] = ['prudent', 'base', 'optimistic'];
 
 const nn = (v: number) => (Number.isFinite(v) && v > 0 ? v : 0);
 
-export const estimate = (raw: CostInputs): CostResult => {
+export const estimate = (raw: CostInputs, lang: 'it' | 'en' = 'it'): CostResult => {
+  const en = lang === 'en';
   const i: CostInputs = {
     ...raw,
     rawGbPerDay: nn(raw.rawGbPerDay),
@@ -117,14 +118,23 @@ export const estimate = (raw: CostInputs): CostResult => {
     selfHostedYear1: sum(selfMonth),
     selfNodesMonth12: Object.fromEntries(SCENARIOS.map((s) => [s, nodesFor(last, s)])) as Record<Scenario, number>,
     migrationOneOff: nn(i.migrationPersonDays) * nn(i.migrationDayRate),
-    assumptions: [
-      `Crescita dell'ingestione: ${i.monthlyGrowthPct}% al mese, composta; retention di ${i.retentionDays} giorni limita il volume mantenuto.`,
-      `Compressione: ${i.compression.prudent}x (prudente), ${i.compression.base}x (base), ${i.compression.optimistic}x (ottimistico). Il rapporto reale dipende dai dati: misuralo su un campione.`,
-      `Copie dei dati: ${i.storageCopies}. Lo storage cloud è calcolato sul volume compresso moltiplicato per le copie.`,
-      `Calcolo cloud: ${i.computeUnits} unità × ${i.computePricePerUnitHour} €/ora × ${HOURS_PER_MONTH} ore × quota attiva ${i.computeActiveShare}.`,
-      `Self-hosted: nodi = max(${i.selfNodes}, volume compresso / ${i.selfNodeCapacityTb} TB per nodo), più ore di gestione. Lo storage è incluso nel costo del nodo.`,
-      'Non sono inclusi: traffico di rete in uscita, backup esterni, licenze di strumenti BI, costo di ingestione (Kafka, connettori).',
-    ],
+    assumptions: en
+      ? [
+          `Ingestion growth: ${i.monthlyGrowthPct}% per month, compounded; a retention of ${i.retentionDays} days caps the volume kept.`,
+          `Compression: ${i.compression.prudent}x (prudent), ${i.compression.base}x (base), ${i.compression.optimistic}x (optimistic). The real ratio depends on the data: measure it on a sample.`,
+          `Data copies: ${i.storageCopies}. Cloud storage is computed on the compressed volume multiplied by the copies.`,
+          `Cloud compute: ${i.computeUnits} units × ${i.computePricePerUnitHour} €/hour × ${HOURS_PER_MONTH} hours × active share ${i.computeActiveShare}.`,
+          `Self-hosted: nodes = max(${i.selfNodes}, compressed volume / ${i.selfNodeCapacityTb} TB per node), plus management hours. Storage is included in the node cost.`,
+          'Not included: outbound network traffic, external backups, BI tool licences, ingestion cost (Kafka, connectors).',
+        ]
+      : [
+        `Crescita dell'ingestione: ${i.monthlyGrowthPct}% al mese, composta; retention di ${i.retentionDays} giorni limita il volume mantenuto.`,
+        `Compressione: ${i.compression.prudent}x (prudente), ${i.compression.base}x (base), ${i.compression.optimistic}x (ottimistico). Il rapporto reale dipende dai dati: misuralo su un campione.`,
+        `Copie dei dati: ${i.storageCopies}. Lo storage cloud è calcolato sul volume compresso moltiplicato per le copie.`,
+        `Calcolo cloud: ${i.computeUnits} unità × ${i.computePricePerUnitHour} €/ora × ${HOURS_PER_MONTH} ore × quota attiva ${i.computeActiveShare}.`,
+        `Self-hosted: nodi = max(${i.selfNodes}, volume compresso / ${i.selfNodeCapacityTb} TB per nodo), più ore di gestione. Lo storage è incluso nel costo del nodo.`,
+        'Non sono inclusi: traffico di rete in uscita, backup esterni, licenze di strumenti BI, costo di ingestione (Kafka, connettori).',
+        ],
   };
 };
 
