@@ -6,6 +6,8 @@
  * quando il frontmatter ha `translationReviewed: true`. Tutto il resto sotto /en/ risponde
  * 301 verso la versione italiana (vedi scripts/write-i18n-redirects.ts).
  */
+import { GLOSSARY_EN_PAIRS, GLOSSARY_EN_INDEX, GLOSSARY_IT_INDEX, glossaryEnPath, glossaryItPath } from './glossary-en-slugs';
+
 export type EnBlogData = { enSlug?: string; translationReviewed?: boolean };
 
 export const stripExtension = (id: string) => id.replace(/\.[^/.]+$/, '');
@@ -43,4 +45,7 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/privacy/', en: '/en/privacy/', source: 'src/pages/en/privacy.astro' },
   { it: '/cookie-policy/', en: '/en/cookie-policy/', source: 'src/pages/en/cookie-policy.astro' },
   { it: '/gdpr/', en: '/en/gdpr/', source: 'src/pages/en/gdpr.astro' },
+  // Glossary: only the terms that have an English text (src/data/glossary-en/).
+  { it: GLOSSARY_IT_INDEX, en: GLOSSARY_EN_INDEX, source: 'src/pages/en/glossary/index.astro' },
+  ...GLOSSARY_EN_PAIRS.map((p) => ({ it: glossaryItPath(p.itSlug), en: glossaryEnPath(p.slug), source: 'src/data/glossary-en/terms.en.json' })),
 ];
