@@ -1,0 +1,185 @@
+---
+enSlug: "kafka-clickpipes-clickhouse-can-you-trust-the-ai-total"
+translationReviewed: true
+title: "From Kafka to ClickHouse with ClickPipes: when can I trust the total the AI reads?"
+description: "With 25 simulated orders, one duplicate copy and an order that becomes visible only after 122 seconds, a case to understand when a 1,200-euro total is correct and how to make the assistant say the figure is provisional."
+module: "Module 20: AI-assisted data work"
+order: 18
+category: AI Data Work
+difficulty: advanced
+duration: 30 min
+prerequisites:
+  - ai-data-workflows/classificare-mille-ticket-con-ai-in-clickhouse-costo
+learningObjectives:
+  - Distinguish the identifier of a purchase from the position of a message in Kafka, and deduplicate by order
+  - Check that copies of the same order agree before summing the amounts
+  - Measure the delay between order confirmation and external visibility, and have the assistant declare a provisional figure
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+At 09:25:15 Ada says we have received 25 orders worth 1,200 euros. At the end of the day the official total will be exactly that.
+
+And yet, at that moment, one order is missing from the database.
+
+Another order of the same amount arrived twice. The total matches to the cent, and so does the number of rows. If we only reconciled those two figures, our system would pass every check. But try to imagine what would happen if the warehouse prepared shipments from that list.
+
+**A total that matches the row count can be wrong in two ways at once: one copy too many and one order too few. Deduplicate by order, and state the time up to which the figure is valid.**
+
+Constructed scenario: the 25 orders, the copy of `O24`, the 122 seconds and the durations in this lesson are simulated for the test and do not describe ClickPipes' performance.
+
+## Let's send the last two orders on their way
+
+Bottega 17 is the imaginary shop with which we are building a KPI assistant. The test day contains 25 orders. The first twenty are worth 40 euros each, the last five 80.
+
+In the experiment I use a simulated clock, in UTC, and do two things that can also happen in a real system. The message for order `O24` is published a second time. Order `O25`, completed at 09:25:00, becomes visible in the table at 09:27:02.
+
+Meanwhile Ada refreshes the figure every fifteen seconds. Between one refresh and the next she keeps serving the latest available snapshot.
+
+| UTC time  | Rows arrived | Sum of rows | Distinct orders | Deduplicated total |
+| -------- | -------------: | ----------------: | --------------: | -----------------: |
+| 09:24:52 |             24 |           €1,120 |              24 |            €1,120 |
+| 09:25:15 |             25 |           €1,200 |              24 |            €1,120 |
+| 09:27:02 |             26 |           €1,280 |              25 |            €1,200 |
+| 09:27:15 |             26 |           €1,280 |              25 |            €1,200 |
+
+The third moment is a direct read of the table. Ada will only see the order at the fourth. The four snapshots are rebuilt with ClickHouse queries over an events file. The durations are chosen for the experiment. They don't describe ClickPipes' performance.
+
+## The path from payment to answer
+
+In the system we want to test, the application publishes a message to a Kafka topic when an order is confirmed. A [Kafka ClickPipe](https://clickhouse.com/docs/integrations/clickpipes/kafka) reads the topic and brings the data into a ClickHouse Cloud table. Ada queries a view that applies the shop's rules.
+
+In the message I would include at least the event identifier, the order identifier, the amount in cents and the time the order was confirmed. In the ClickPipes configuration I would also add the [Kafka virtual columns](https://clickhouse.com/docs/integrations/clickpipes/kafka/reference) for topic, partition, offset and timestamp, where relevant.
+
+Why two identifiers? `O24` identifies a purchase. The offset together with topic and partition identifies a position in the stream. If the application sends two separate messages for the same purchase, Kafka can keep them in two perfectly legitimate positions.
+
+Even with [exactly-once](https://clickhouse.com/blog/a-deep-dive-into-exactly-once-ingestion-in-kafka-clickpipes) delivery, receiving each of the two messages once leaves two rows. Establishing that they represent the same purchase requires a domain rule.
+
+## The temptation to sum only the distinct amounts
+
+Someone seeing the repeated 80 euros might try `sumDistinct(cents)`. On our data they would get 120 euros. The only distinct amounts are 40 and 80. It would be like deciding that two people who buy the same pair of shoes share the receipt.
+
+Here every order is immutable. First I check that copies of the same order have the same amount.
+
+```sql
+SELECT order_id, groupUniqArray(cents) AS amounts
+FROM arrivals
+GROUP BY order_id
+HAVING uniqExact(cents) > 1;
+```
+
+On the test batch, which is now static, the check returns no rows. I can take one amount per order and sum it. On a live stream I would run both calculations on the same snapshot of the data, to avoid changes between the two reads.
+
+```sql
+SELECT count() AS orders, sum(c) / 100 AS euros
+FROM (
+    SELECT order_id, min(cents) AS c
+    FROM arrivals
+    GROUP BY order_id
+);
+```
+
+I use `min` because the copies agree. If the same order went from 80 to 60 euros because of a change, choosing the minimum would be arbitrary. In that case you need an order version, a rule for updates and explicit handling of reversals and refunds. And the correct name for our 1,200 euros remains "gross order value".
+
+## How I would measure the time the customer cares about
+
+For the last purchase, **122 seconds** pass from confirmation to first visibility in the database. The assistant's refresh adds another 13 seconds. Total: 135 seconds. Optimising a query from 40 to 15 milliseconds would change little for someone waiting to see their order.
+
+To repeat the test on Cloud I would publish a test order with a unique identifier. From a process with a synchronised clock I would query both the table and the assistant at regular intervals. I would save the last negative check and the first positive one for each. With a check every second I can pin down the moment the order became visible. In the simulation, visibility is a value written in advance. On the real service it has to be measured from the outside.
+
+I would repeat the test during a traffic peak and during a quiet period. And I would keep apart the delay with which the application publishes the event, the transport delay and the time spent in the cache.
+
+## How Ada should speak at 09:25:15
+
+> So far there are 24 distinct orders worth 1,120 euros gross. The last update was at 09:25:15 UTC. I found a copy of the same order. The figure is provisional.
+
+At that time Ada doesn't know that it is precisely `O25` that is missing. If we had her say so, we would be handing her information we only know because we built the simulation.
+
+To close the figure, I would ask the order system for a check against the expected identifiers for the interval. A recent event proves that something is arriving. The customer who paid at 09:25 wants to know whether theirs has arrived.
+
+## The four snapshots in a single query
+
+The four-moment table can be reproduced without simulating Kafka. All you need is an `arrivals` table with the order, the amount in cents and the instant the row became visible. In the test I inserted 26 rows: twenty-four orders visible before 09:24:52, the second copy of `O24` at 09:25:10 and `O25` at 09:27:02. The times of the other orders are invented and don't affect the result, as long as they come before the first read.
+
+```sql
+SELECT t AS utc_time,
+       countIf(visible_at <= t) AS row_count,
+       sumIf(cents, visible_at <= t) / 100 AS row_sum,
+       uniqExactIf(order_id, visible_at <= t) AS distinct_orders,
+       (SELECT sum(c) FROM (
+            SELECT order_id, min(cents) AS c
+            FROM arrivals WHERE visible_at <= t GROUP BY order_id
+       )) / 100 AS dedup_total
+FROM arrivals
+ARRAY JOIN [toDateTime('2026-12-16 09:24:52'),
+            toDateTime('2026-12-16 09:25:15'),
+            toDateTime('2026-12-16 09:27:02'),
+            toDateTime('2026-12-16 09:27:15')] AS t
+GROUP BY t ORDER BY t;
+```
+
+Running it in chDB returns exactly the four rows of the table: 24 rows and 1,120 euros; 25 rows and 1,200 euros with 24 distinct orders and 1,120 euros deduplicated; then 26 rows with 1,280 euros and 25 distinct orders with 1,200 euros. The condition `visible_at <= t` is the way of saying "what I knew at that time", and it must always be written, because without it every read would show the future.
+
+The second moment is the deceptive one. There are 25 rows, like the expected orders, and the sum is 1,200 euros, like the final total. A check that compared only rows and sum with the closed day's values would say everything is fine. The distinct orders, 24, and the deduplicated total, 1,120 euros, say that 80 euros are missing: a copy of `O24` is taking the place of `O25`.
+
+## How wrong the gross total is, and how long the customer waits
+
+The third moment shows the opposite error. With the copy still present and `O25` finally visible, the sum of rows is 1,280 euros and the correct total 1,200. The difference is 80 euros, that is 80 / 1,200 = 6.7% too much. A dashboard that summed rows without deduplicating would inflate revenue by almost seven percentage points.
+
+The same breakdown applies to the delay. From confirmation at 09:25:00 to visibility at 09:27:02, 122 seconds pass. The assistant rereads every 15 seconds, so it adds 7.5 seconds on average and 15 at most. In the test it adds 13, because visibility falls 2 seconds after a refresh and the next one comes at 09:27:15. The total delay is 122 + 13 = 135 seconds.
+
+This breakdown tells you where to look. Of 135 seconds, 122 are upstream of the database and 13 in the assistant's cache, so cutting the refresh interval from 15 to 5 seconds would save at most 10 seconds, less than 7.5% of the total. To shorten the wait you need to understand what happens between confirmation and write, not make the answer faster.
+
+## What Ada should say when the figure is provisional
+
+An honest answer contains four pieces of information: the deduplicated total, the number of distinct orders, the time of the last update and a note that recent data may be missing. At 09:25:15 the correct answer is the one we have already seen: 24 distinct orders, 1,120 euros gross, update at 09:25:15 UTC, provisional figure.
+
+Two things are missing that Ada cannot know. She doesn't know that `O25` exists, and she doesn't know how long it will take to become visible. That's why the sentence must not promise that the total is complete or estimate a number. It can say how many orders it has seen so far, and that orders confirmed in the last few minutes may not appear.
+
+If the order system can provide the list of identifiers confirmed in the interval, reconciliation becomes a comparison between sets. Expected identifiers minus present ones give the missing orders. At 09:25:15 the comparison would say that `O25` is expected and absent, and the answer would go from "provisional" to "one 80-euro order is missing".
+
+In practice the assistant must know two things besides the total: the instant the figure refers to, and the rule used to compute it. Without the first you can't tell whether the order just paid is missing or simply hasn't arrived yet; without the second you can't tell whether 1,200 euros is a gross value, a value net of refunds or a deduplicated total.
+
+The figure becomes final only when the set of present identifiers matches the expected one, and that moment is recorded, because the gap between confirmation and closing is the measure you need to decide how long to wait before closing a day.
+
+## Review questions
+
+1. Why do `O24` and the message offset not identify the same thing, and why doesn't exactly-once remove the copy?
+
+<details>
+<summary>Answer</summary>
+
+`O24` identifies a purchase; the offset with topic and partition identifies a position in the stream. If the application publishes two messages for the same purchase, Kafka keeps them in two legitimate positions and exactly-once delivery brings both into the table. Establishing that they are the same purchase requires a domain rule, that is, deduplication by order identifier.
+
+</details>
+
+2. Why does `sumDistinct(cents)` give 120 euros instead of 1,200?
+
+<details>
+<summary>Answer</summary>
+
+Because it sums the distinct values of the amounts, and the only distinct amounts are 40 euros and 80 euros. The result is 40 + 80 = 120 euros, while 20 orders of 40 and 5 of 80 make 1,200 euros. You must deduplicate by order and then sum.
+
+</details>
+
+3. What would you measure from the outside to know how much time passes between an order's confirmation and the assistant's answer?
+
+<details>
+<summary>Answer</summary>
+
+I would publish a test order with a unique identifier and query both the table and the assistant at regular intervals, saving the last negative check and the first positive one for each. That way I separate the delay upstream of the database, 122 seconds in the test, from the assistant's cache delay, 13 seconds.
+
+</details>
+
+4. At 09:25:15 rows and sum match the final values. Which check reveals the problem, and what should Ada say?
+
+<details>
+<summary>Answer</summary>
+
+The count of distinct orders, 24 against 25 rows, and the deduplicated total of 1,120 euros. Ada should say that so far there are 24 distinct orders worth 1,120 euros gross, give the time of the last update and declare the figure provisional, without saying which order is missing.
+
+</details>
+
+On GinnyTech you can also [go deeper into Kafka and late events](/course/kafka-streaming/) (in Italian).
