@@ -40,4 +40,7 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/', source: 'src/pages/en/clickhouse/cost-calculator.astro' },
   { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/', source: 'src/pages/en/clickhouse/benchmark.astro' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/', source: 'src/pages/en/clickhouse/faq.astro' },
+  { it: '/privacy/', en: '/en/privacy/', source: 'src/pages/en/privacy.astro' },
+  { it: '/cookie-policy/', en: '/en/cookie-policy/', source: 'src/pages/en/cookie-policy.astro' },
+  { it: '/gdpr/', en: '/en/gdpr/', source: 'src/pages/en/gdpr.astro' },
 ];
