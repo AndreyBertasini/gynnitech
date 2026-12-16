@@ -1,0 +1,255 @@
+---
+enSlug: "migrate-from-postgresql-to-clickhouse"
+translationReviewed: true
+title: "How to migrate from PostgreSQL to ClickHouse"
+seoTitle: "PostgreSQL to ClickHouse migration: phases and checklist"
+description: "How to move analytical workloads from PostgreSQL to ClickHouse: phases, denormalised model, ORDER BY, CDC, dual writes, cutover, rollback and reconciliation."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Can ClickHouse replace PostgreSQL?"
+    answer: "Usually not. ClickHouse is a columnar analytical database, designed for scans and aggregations over many rows and for batch inserts. PostgreSQL remains the choice for transactions, constraints and point updates. The migration moves only the analytical read workloads, while PostgreSQL stays the source of truth."
+  - question: "How do you bring PostgreSQL UPDATEs and DELETEs into ClickHouse?"
+    answer: "They become new rows with an increasing version and a deletion flag, loaded into a ReplacingMergeTree table. Reads use FINAL or argMax to get the latest version of each key. ALTER TABLE UPDATE and DELETE mutations exist, but they rewrite whole data parts and are not suited to a continuous stream of changes."
+  - question: "How do you check that the migrated data is correct?"
+    answer: "With a repeatable reconciliation: for each time interval, compare the number of rows, the sum of the measures and a checksum computed on the key columns, in the source and in the target. Windows that don't match are analysed row by row. The same query is repeated during dual writes and before the cutover."
+  - question: "Which ClickHouse type matches PostgreSQL timestamptz?"
+    answer: "DateTime64(6, 'UTC'). PostgreSQL stores timestamptz as an absolute instant with microsecond resolution, so precision 6 avoids losses. The time zone is applied at read time or in the column type, without turning the instant into local time before loading."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+An application grows, dashboards start scanning tens of millions of rows on the same PostgreSQL instance that serves users, and someone proposes ClickHouse. The proposal makes sense, but the most common mistake is to read it as a replacement. A well-run migration doesn't remove PostgreSQL from the system: it moves analytical read workloads to an engine built for that job and leaves the transactional database to do what it does best.
+
+This article describes the phases in order, a checklist, the data type mapping and the mistakes that come up most often. The SQL example runs on ClickHouse with synthetic data, declared as such: it describes no real customer and contains no performance measurements.
+
+## Which PostgreSQL workloads are worth moving to ClickHouse?
+
+You move a query when it reads many rows to return few: aggregations by day, country or product, event counts, time series. ClickHouse stores data by column and reads only the requested ones, which is why these workloads suit it. Transactional writes, integrity constraints, primary key lookups and anything that needs to change a single row and read it back immediately stay in PostgreSQL.
+
+A practical criterion: list the ten most expensive queries on your instance (in PostgreSQL the pg_stat_statements extension is made for this, see the [official documentation](https://www.postgresql.org/docs/)) and for each one ask whether it is an aggregated read, whether it tolerates data a few seconds or minutes behind, and whether its table is mostly append-only. Three yeses mean a good candidate. Start with a single fact table, typically events or orders, not the whole schema.
+
+## How do you design the data model in ClickHouse?
+
+In PostgreSQL the model is normalised and queries use joins. In ClickHouse it pays to denormalise the most used dimensions into the fact table, because a scan over a wide table is cheaper than a join repeated on every request. Small, stable dimensions can also stay separate and be read through dictionaries.
+
+The decision that weighs the most is the `ORDER BY`. It defines the physical order of rows and the sparse primary index: queries that filter on the key prefix read few blocks, the others scan much more. You choose it by looking at the filters of the dominant queries, putting first the low-cardinality columns or those that are almost always filtered, usually the date. It is not the same as the PostgreSQL primary key and does not enforce uniqueness.
+
+There is a second effect, which concerns anyone replicating changes. In the ReplacingMergeTree family, rows with the same sort key are treated as versions of the same entity. So the key must contain only columns that never change during a row's life, for example the identifier and the creation date, and not the status or denormalised attributes. If a key column changes, the old and new versions don't recognise each other and coexist. More detail in the lessons on [MergeTree and choosing ORDER BY](/course/real-time-analytics/clickhouse-fondamenti/) and on the [CDC pattern](/course/real-time-analytics/cdc-pattern/) (in Italian).
+
+## How do PostgreSQL types map to ClickHouse?
+
+The table sums up the most frequently used mappings. Always check edge cases in the official documentation of both systems ([ClickHouse](https://clickhouse.com/docs), [PostgreSQL](https://www.postgresql.org/docs/)).
+
+| PostgreSQL | ClickHouse | Note |
+|---|---|---|
+| smallint, integer, bigint | Int16, Int32, Int64 | Use the narrowest type that holds the values. UInt only if the value is never negative. |
+| numeric(p, s) | Decimal(p, s) | Never Float for monetary amounts. |
+| real, double precision | Float32, Float64 | Floating-point sums depend on the order of computation. |
+| boolean | Bool | |
+| text, varchar | String | For columns with few distinct values use LowCardinality(String). |
+| enum | LowCardinality(String) or Enum8/Enum16 | Enum needs an ALTER when a new value appears. |
+| date | Date32 | Date covers a narrower range and starts in 1970. |
+| timestamp without time zone | DateTime64(6) | Decide and document which time zone the times were written in. |
+| timestamptz | DateTime64(6, 'UTC') | Absolute instant, see below. |
+| uuid | UUID | |
+| json, jsonb | String, or the JSON type | Keys used in filters should be extracted into their own columns. |
+| array | Array(T) | |
+| serial, identity | plain integer | ClickHouse doesn't generate sequences: the identifier comes from the source. |
+
+## Which phases to follow, from the first copy to cutover?
+
+The sequence I recommend has eight steps, each with a verifiable output.
+
+1. **Choosing the workloads.** A list of queries to move, each with the maximum tolerable delay and who consumes it.
+2. **Model and ORDER BY.** The target table in ClickHouse, written from the dominant queries, not from the source schema.
+3. **Initial load.** Copy the history in batches, by time interval. ClickHouse can read directly from PostgreSQL with the `postgresql()` table function, or you go through files (CSV, Parquet) exported from the source. Record the reference instant of the copy.
+4. **Continuous ingestion.** Changes after that instant arrive through a CDC stream (for example Debezium on Kafka, or ClickPipes in ClickHouse Cloud) and are inserted in batches, not row by row.
+5. **Dual writes and comparison.** For an agreed period the application keeps reading from PostgreSQL while ClickHouse receives the same data; the reconciliation query below runs at regular intervals.
+6. **Cutover.** Analytical reads move to ClickHouse gradually: a single report, then a dashboard, then the rest. You choose the switch-over criterion and write it down before, not after.
+7. **Rollback.** As long as PostgreSQL still receives the writes, going back means pointing the reads at the source again. Test it before the cutover; don't just describe it.
+8. **Decommissioning.** Only after a period of stability do you remove the analytical indexes and queries from PostgreSQL.
+
+The stream of modified and deleted rows is handled with a ReplacingMergeTree table, as explained in the lesson on [DELETE and UPDATE](/course/real-time-analytics/delete-e-update/) and in the lesson on [ingestion patterns](/course/real-time-analytics/clickhouse-ottimizzazione/) (in Italian).
+
+## How do you create the target table and reconcile the data?
+
+The following example uses synthetic data generated by `numbers()`. Two tables, `pg_customers` and `pg_orders`, stand in for the PostgreSQL snapshot (in production they would be the source or the exported files). The `orders_ch` table is the denormalised target: the customer's country is copied into the row, and the key contains only immutable columns.
+
+```sql
+-- Synthetic data: two tables representing the PostgreSQL snapshot.
+CREATE TABLE pg_customers
+(
+    customer_id Int32,
+    country String
+)
+ENGINE = MergeTree
+ORDER BY customer_id;
+
+INSERT INTO pg_customers
+SELECT toInt32(number + 1), ['IT', 'DE', 'FR', 'ES'][number % 4 + 1]
+FROM numbers(1000);
+
+CREATE TABLE pg_orders
+(
+    order_id Int64,
+    customer_id Int32,
+    status String,
+    amount Decimal(12, 2),
+    created_at DateTime64(6, 'UTC'),
+    updated_at DateTime64(6, 'UTC'),
+    note Nullable(String)
+)
+ENGINE = MergeTree
+ORDER BY order_id;
+
+INSERT INTO pg_orders
+SELECT
+    toInt64(number + 1),
+    toInt32(number % 1000 + 1),
+    ['new', 'paid', 'shipped'][number % 3 + 1],
+    toDecimal64(cityHash64(number) % 100000, 2) / 100,
+    toDateTime64('2026-01-01 00:00:00', 6, 'UTC') + toIntervalHour(number),
+    toDateTime64('2026-01-01 00:00:00', 6, 'UTC') + toIntervalHour(number),
+    if(number % 7 = 0, NULL, concat('note-', toString(number)))
+FROM numbers(50000);
+```
+
+The target table and the initial load:
+
+```sql
+-- Target: denormalised dimension, key made of immutable columns,
+-- version and deletion flag to receive the CDC changes.
+CREATE TABLE orders_ch
+(
+    order_id Int64,
+    customer_id Int32,
+    customer_country LowCardinality(String),
+    status LowCardinality(String),
+    amount Decimal(12, 2),
+    created_at DateTime64(6, 'UTC'),
+    note Nullable(String),
+    _version UInt64,
+    _deleted UInt8
+)
+ENGINE = ReplacingMergeTree(_version, _deleted)
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (toDate(created_at), order_id);
+
+-- Initial load: the join with the dimension is done once, on the way in.
+-- The version is the last-modified instant in microseconds.
+INSERT INTO orders_ch
+SELECT
+    o.order_id,
+    o.customer_id,
+    c.country,
+    o.status,
+    o.amount,
+    o.created_at,
+    o.note,
+    toUInt64(toUnixTimestamp64Micro(o.updated_at)),
+    0
+FROM pg_orders AS o
+LEFT JOIN pg_customers AS c ON c.customer_id = o.customer_id
+SETTINGS async_insert = 0;
+```
+
+Now we simulate what happens after the copy: the source changes and the CDC stream delivers the changes. Three orders change status, one is deleted, and a new order is born in PostgreSQL but has not yet reached ClickHouse. That is the discrepancy the reconciliation must find.
+
+```sql
+-- The source changes: three orders move to 'shipped', one is deleted, a new one is born.
+INSERT INTO pg_orders
+SELECT order_id, customer_id, 'shipped', amount, created_at,
+       toDateTime64('2026-03-01 00:00:00', 6, 'UTC'), note
+FROM pg_orders WHERE order_id IN (10, 20, 30);
+
+CREATE TABLE pg_orders_current ENGINE = MergeTree ORDER BY order_id AS
+SELECT order_id, argMax(customer_id, updated_at) AS customer_id,
+       argMax(status, updated_at) AS status, argMax(amount, updated_at) AS amount,
+       argMax(created_at, updated_at) AS created_at, argMax(note, updated_at) AS note
+FROM pg_orders
+WHERE order_id NOT IN (40)
+GROUP BY order_id;
+
+INSERT INTO pg_orders_current VALUES
+    (50001, 7, 'new', 19.90, toDateTime64('2026-03-02 10:00:00', 6, 'UTC'), NULL);
+
+-- The CDC stream delivers the changes (higher version) and the deletion, but not order 50001.
+INSERT INTO orders_ch
+SELECT o.order_id, o.customer_id, c.country, 'shipped', o.amount, o.created_at, o.note,
+       toUInt64(toUnixTimestamp64Micro(toDateTime64('2026-03-01 00:00:00', 6, 'UTC'))), 0
+FROM pg_orders AS o
+LEFT JOIN pg_customers AS c ON c.customer_id = o.customer_id
+WHERE o.order_id IN (10, 20, 30) AND o.updated_at < toDateTime64('2026-03-01', 6, 'UTC')
+SETTINGS async_insert = 0;
+
+INSERT INTO orders_ch
+SELECT o.order_id, o.customer_id, c.country, o.status, o.amount, o.created_at, o.note,
+       toUInt64(toUnixTimestamp64Micro(toDateTime64('2026-03-01 00:00:00', 6, 'UTC'))), 1
+FROM pg_orders AS o
+LEFT JOIN pg_customers AS c ON c.customer_id = o.customer_id
+WHERE o.order_id = 40
+SETTINGS async_insert = 0;
+```
+
+The reconciliation query compares three quantities per month: rows, sum of amounts and a checksum (XOR of a hash of the key columns). An equal count is not enough: two different sets of rows can have the same number of elements.
+
+```sql
+-- Reconciliation by month: rows, sum and checksum, source against target.
+-- Only the windows that don't match are returned.
+WITH
+source AS
+(
+    SELECT toYYYYMM(created_at) AS month, count() AS row_count, sum(amount) AS total,
+           groupBitXor(cityHash64(order_id, status, toString(amount))) AS checksum
+    FROM pg_orders_current
+    GROUP BY month
+),
+target AS
+(
+    SELECT toYYYYMM(created_at) AS month, count() AS row_count, sum(amount) AS total,
+           groupBitXor(cityHash64(order_id, status, toString(amount))) AS checksum
+    FROM orders_ch FINAL
+    WHERE _deleted = 0
+    GROUP BY month
+)
+SELECT
+    month,
+    s.row_count AS rows_pg, t.row_count AS rows_ch,
+    s.total AS total_pg, t.total AS total_ch,
+    s.checksum != t.checksum AS checksum_differs
+FROM source AS s
+FULL JOIN target AS t USING (month)
+WHERE s.row_count != t.row_count OR s.total != t.total OR s.checksum != t.checksum
+ORDER BY month;
+```
+
+The only window in the output is the one containing order 50001, missing from the target. The modified orders and the deleted one produce no differences, because `FINAL` applies the latest version and the `_deleted` flag. From here the work is narrow: drill down from the month to the day and then to the row, until you find the record and the cause.
+
+## Which mistakes come up most often in a migration?
+
+**UPDATE as in PostgreSQL.** Writing `ALTER TABLE ... UPDATE` for every change in the source rewrites whole data parts. For a continuous stream you use versions and ReplacingMergeTree, and mutations stay for rare corrections.
+
+**Wrong keys.** Two variants: using the PostgreSQL primary key as ORDER BY without looking at the filters, or putting a column that changes into the key and ending up with duplicate versions. ClickHouse doesn't enforce uniqueness: a `PRIMARY KEY` doesn't reject duplicates.
+
+**NULL.** A `Nullable` column costs space and speed, because it carries a mask. If the source uses NULL with a precise meaning, keep it. If it only means "missing value" and you have a sensible default, a non-nullable column is cheaper. Decide per column, not per table, and check that the reconciliation comparison treats NULLs the same way on both sides.
+
+**Timestamps and time zones.** PostgreSQL's `timestamptz` represents an absolute instant, while `timestamp` without time zone is a "wall clock" time with no reference ([PostgreSQL documentation on date and time types](https://www.postgresql.org/docs/current/datatype-datetime.html)). Loading the second as if it were the first shifts times by whole hours, and you discover it months later in the daily reports. Document the source time zone of every column before loading, use precision 6 so you don't lose microseconds, and apply the conversion to local time only at read time.
+
+**Row-by-row inserts.** The continuous stream must be grouped into batches. Many tiny inserts create too many data parts, and ClickHouse may reject new inserts until the merges catch up. The batch sizing rules are in the lesson on [ingestion patterns](/course/real-time-analytics/clickhouse-ottimizzazione/) (in Italian).
+
+## End-of-migration checklist
+
+- The queries to move are listed, with tolerated delay and consumers.
+- The target table has an ORDER BY derived from the queries, with immutable columns.
+- Every column has a documented type, with an explicit choice on NULL and time zone.
+- The initial load has a recorded reference instant.
+- The CDC stream carries a version and a deletion flag.
+- Reconciliation by window runs automatically and its outcome is logged.
+- Rollback was tested before the cutover.
+- The criterion for retiring analytical queries in PostgreSQL is written down.
+
+## When outside help makes sense
+
+A migration can be done in-house when the team already knows both systems and the workload is well bounded. Outside support helps at the points where a mistake costs the most: choosing ORDER BY and partitions on real data, designing the CDC stream, the cutover and rollback plan. If you want an opinion on these steps, see the details on [ClickHouse consulting](/en/clickhouse-consulting/) and on the [migration service](/en/clickhouse/migration/). To go further on your own, start from the lesson on [ClickHouse as a columnar database](/course/data-warehousing/clickhouse/) (in Italian).

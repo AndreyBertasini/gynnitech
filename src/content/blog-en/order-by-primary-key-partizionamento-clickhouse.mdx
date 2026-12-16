@@ -1,0 +1,152 @@
+---
+enSlug: "order-by-primary-key-partitioning-clickhouse"
+translationReviewed: true
+title: "ORDER BY, primary key and partitioning in ClickHouse"
+seoTitle: "ORDER BY, primary key and partitions in ClickHouse"
+description: "The difference between ORDER BY and PRIMARY KEY in ClickHouse, how the sparse index works, how to order columns and when to partition, with EXPLAIN and rows_read."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "What is the difference between ORDER BY and PRIMARY KEY in ClickHouse?"
+    answer: "ORDER BY defines the physical order of rows in each part; PRIMARY KEY defines which columns go into the in-memory sparse index. If you don't write PRIMARY KEY, it is the same as ORDER BY. You can declare a shorter PRIMARY KEY, but it must be a prefix of ORDER BY. Unlike in a transactional database, it does not enforce uniqueness."
+  - question: "How do you choose the column order in ORDER BY?"
+    answer: "Start from the columns that almost always appear in the WHERE clause of your most frequent queries and put them first. A column filters well through the index only if it is first or is preceded by columns filtered with equality. Check the choice with EXPLAIN indexes = 1 and by comparing rows_read."
+  - question: "When should you partition a ClickHouse table?"
+    answer: "When you need to manage the data lifecycle: dropping or archiving a whole month with DROP PARTITION or a TTL. Partitioning is not the main tool for speeding up queries: that is the job of ORDER BY. A few partitions, for example monthly, are better than many."
+  - question: "What happens if I partition by day or by a high-cardinality field?"
+    answer: "Every INSERT creates at least one part for each partition it touches, so the number of parts explodes. ClickHouse limits this: in my test a single INSERT spanning more than 100 partitions was rejected with the TOO_MANY_PARTS error."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+When a ClickHouse query reads five million rows to return eight thousand, the cause is almost always the schema, not the hardware. The two decisions that weigh the most are made at `CREATE TABLE` time and are the hardest to change later: the column order in `ORDER BY`, and the choice, often wrong, to add a `PARTITION BY`.
+
+Here you'll find the difference between `ORDER BY` and `PRIMARY KEY`, how the sparse index decides how many granules to read, a criterion for ordering columns and a concrete measurement of when partitioning helps and when it doesn't. Every number comes from a run on synthetic data generated with `numbers()`: they are neither customer data nor general benchmarks.
+
+## What is the difference between ORDER BY and PRIMARY KEY in ClickHouse?
+
+`ORDER BY` sets how rows are physically sorted inside each part. `PRIMARY KEY` sets which columns go into the primary index. If you only write `ORDER BY`, the primary key is identical. If you declare both, the `PRIMARY KEY` must be a prefix of the `ORDER BY`: the extra columns stay sorted but don't enter the index, which saves memory.
+
+It is not a primary key in the transactional database sense: it doesn't enforce uniqueness, and rows with the same value can coexist. To check how ClickHouse classifies the columns, `system.columns` is enough:
+
+```sql
+DROP TABLE IF EXISTS ev_pk;
+CREATE TABLE ev_pk (tenant UInt16, user_id UInt32, ts DateTime, event LowCardinality(String))
+ENGINE = MergeTree ORDER BY (tenant, ts, user_id) PRIMARY KEY (tenant, ts);
+SELECT name, is_in_sorting_key, is_in_primary_key FROM system.columns WHERE database = currentDatabase() AND table = 'ev_pk' ORDER BY position;
+```
+
+The answer is that `tenant` and `ts` are in both the sorting key and the primary key, `user_id` is only in the sorting key and `event` is in neither. The `user_id` column is therefore sorted within each `(tenant, ts)` pair, which helps compression, but it doesn't add to the index's memory.
+
+## How does the sparse index work and what are granules?
+
+ClickHouse doesn't index every row. It splits the part into granules, consecutive blocks of rows that are 8192 by default, and keeps in memory a single primary key value per granule, called a mark. When a query arrives with a filter on the key, ClickHouse compares the filter with the marks, discards the granules that cannot contain useful rows and reads only the others.
+
+There are two practical consequences. First: reading "little" means reading few granules, and the minimum number of rows read is about 8192 even for a single result; you'll see this in the numbers below, where `rows_read` is often 16,384, two granules. Second: the index works because the data is sorted, so you need the right filter on the right column, in the right position of the key.
+
+## How much does column order really change?
+
+I build two identical tables with 5 million synthetic rows: 50 tenants, users, a timestamp that advances by one second every 20 rows, and an event type. The only difference is the order: `(ts, tenant)` in the first, `(tenant, ts)` in the second. Then I run the same query, which filters one tenant and six hours.
+
+```sql
+DROP TABLE IF EXISTS ev_ts;
+CREATE TABLE ev_ts (tenant UInt16, user_id UInt32, ts DateTime, event LowCardinality(String))
+ENGINE = MergeTree ORDER BY (ts, tenant);
+INSERT INTO ev_ts SELECT number % 50, intHash32(number) % 100000, toDateTime('2026-01-01 00:00:00') + intDiv(number, 20), ['view','click','buy','scroll'][number % 4 + 1] FROM numbers(5000000);
+
+DROP TABLE IF EXISTS ev_tenant;
+CREATE TABLE ev_tenant (tenant UInt16, user_id UInt32, ts DateTime, event LowCardinality(String))
+ENGINE = MergeTree ORDER BY (tenant, ts);
+INSERT INTO ev_tenant SELECT * FROM ev_ts;
+OPTIMIZE TABLE ev_ts FINAL;
+OPTIMIZE TABLE ev_tenant FINAL;
+
+SELECT count() FROM ev_ts WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+SELECT count() FROM ev_tenant WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+EXPLAIN indexes = 1 SELECT count() FROM ev_ts WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+EXPLAIN indexes = 1 SELECT count() FROM ev_tenant WHERE tenant = 7 AND ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+```
+
+Both queries return the same result, 8,640 rows, but they read very different amounts. With `ORDER BY (ts, tenant)` the plan says `Granules: 54/611` and `rows_read` is 442,368, with the `generic exclusion search` algorithm. With `ORDER BY (tenant, ts)` it says `Granules: 2/611` and `rows_read` is 16,384, with `binary search`. Same data, same query: 27 times fewer rows read, only because the equality filter on the tenant narrows the range first and then the time filter refines it.
+
+### What if the query filters only one column?
+
+Here the trade-off becomes visible. I filter only on the tenant, then only on the six hours, on both tables.
+
+```sql
+SELECT count() FROM ev_ts WHERE tenant = 7;
+SELECT count() FROM ev_tenant WHERE tenant = 7;
+SELECT count() FROM ev_tenant WHERE ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+SELECT count() FROM ev_ts WHERE ts >= '2026-01-02 00:00:00' AND ts < '2026-01-02 06:00:00';
+```
+
+Filtering only `tenant = 7`, the table sorted by `(ts, tenant)` reads all 5,000,000 rows, while the one sorted by `(tenant, ts)` reads 16,385. Filtering only on time the opposite happens, to a smaller degree: 1,220,609 rows read with `(tenant, ts)` against 16,385 with `(ts, tenant)`. A column in second position filters well only if the first is already fixed, or if the first has few distinct values relative to the number of granules; otherwise the index makes little use of it.
+
+## How do you choose the column order?
+
+Derive it from the queries, not from the data model. A procedure that works:
+
+1. List the most frequent and most expensive queries, and the columns that appear in their `WHERE`.
+2. Put first the columns that are almost always filtered, especially those filtered with equality (`tenant = 7`).
+3. After them, put the columns filtered by range, usually time.
+4. Finally add columns that help compression or result ordering, even outside the primary key.
+5. Avoid an almost unique identifier as the first column, for example a row id or a UUID, which narrows nothing for filters on other dimensions.
+
+If two dominant queries have incompatible filters, a single `ORDER BY` isn't enough: the options are a projection, a second table fed by a materialized view, or a skip index. The lesson [ClickHouse: columnar database and MergeTree](/course/real-time-analytics/clickhouse-fondamenti/) (in Italian) measures these alternatives with the same `EXPLAIN indexes = 1`. To see how the choice of order fits into a broader model, there is also [ClickHouse in the modern data warehouse](/course/data-warehousing/clickhouse/) (in Italian).
+
+Checking the physical state of the table helps you read the numbers: after optimisation, `ev_tenant` has a single part with 5,000,000 rows and 612 marks.
+
+```sql
+SELECT count() AS parts, sum(rows) AS row_count, sum(marks) AS mark_count FROM system.parts WHERE database = currentDatabase() AND table = 'ev_tenant' AND active;
+```
+
+## When does partitioning make sense and when doesn't it?
+
+Partitioning splits the table into physically separate groups according to an expression, for example the month. It exists to manage data: dropping a whole month with `DROP PARTITION`, moving or expiring old data. It is not the primary mechanism for speeding up queries; that role belongs to `ORDER BY`. It can help when the filter matches the partition expression, but the effect has to be measured.
+
+I measure it on 4 million synthetic rows spread over just over 4 months (from 1 January to 1 May 2026), with two tables identical in `ORDER BY (tenant, ts)`: one without partitions, one with `PARTITION BY toYYYYMM(ts)`. The query looks for three days in March, without a tenant filter.
+
+```sql
+DROP TABLE IF EXISTS pa;
+CREATE TABLE pa (tenant UInt16, ts DateTime, value UInt32) ENGINE = MergeTree ORDER BY (tenant, ts);
+INSERT INTO pa SELECT number % 50, toDateTime('2026-01-01 00:00:00') + intDiv(number * 13, 5), number % 1000 FROM numbers(4000000);
+DROP TABLE IF EXISTS pm;
+CREATE TABLE pm (tenant UInt16, ts DateTime, value UInt32) ENGINE = MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (tenant, ts);
+INSERT INTO pm SELECT * FROM pa;
+OPTIMIZE TABLE pa FINAL;
+OPTIMIZE TABLE pm FINAL;
+SELECT count(), min(ts), max(ts) FROM pa;
+SELECT count() FROM pa WHERE ts >= '2026-03-10 00:00:00' AND ts < '2026-03-13 00:00:00';
+SELECT count() FROM pm WHERE ts >= '2026-03-10 00:00:00' AND ts < '2026-03-13 00:00:00';
+EXPLAIN indexes = 1 SELECT count() FROM pm WHERE ts >= '2026-03-10 00:00:00' AND ts < '2026-03-13 00:00:00';
+SELECT count() FROM pa WHERE tenant = 7;
+SELECT count() FROM pm WHERE tenant = 7;
+```
+
+The result is the same (99,692 rows), with `rows_read` of 901,120 on the unpartitioned table and about 800,000 on the partitioned one (between 797,000 and 812,000 in my runs). The second plan shows that the time filter reduced the read to `Parts: 1/5` and `Granules: 126/490` (the exact number varies slightly from run to run): the partition eliminated four months out of five. But the gain is modest, about 10 percent fewer rows, because within March `ORDER BY (tenant, ts)` can't use time as the first column. If this were the dominant query, the fix would be to put `ts` first in the sort order, not to add partitions.
+
+With the tenant filter, partitioning makes things worse: 16,385 rows read without partitions, 73,729 with five partitions. Each partition has its own parts and granules, and the tenant lookup has to be repeated in each one.
+
+### What happens with too many partitions?
+
+I try partitioning by day, so about 120 partitions in a single `INSERT`. The comment `-- errore atteso:` (Italian for "expected error") tells the script that runs the examples that this statement is supposed to fail.
+
+```sql
+DROP TABLE IF EXISTS pg;
+CREATE TABLE pg (tenant UInt16, ts DateTime, value UInt32) ENGINE = MergeTree PARTITION BY toDate(ts) ORDER BY (tenant, ts);
+-- errore atteso: TOO_MANY_PARTS
+INSERT INTO pg SELECT * FROM pa;
+```
+
+ClickHouse rejects the insert with the `TOO_MANY_PARTS` error: the message cites the limit of 100 partitions per inserted block, controlled by the `max_partitions_per_insert_block` setting, and notes that partitioning is not meant to speed up `SELECT`s. Even without hitting the limit, every insert produces at least one part per partition touched, and too many small parts slow down inserts, merges and startup. The rule I draw from this: partition by month or a wider period, only if you have a retention need to manage, and never on high-cardinality columns.
+
+## How do I check my choice before going to production?
+
+Always use the same loop: two variants of the table with synthetic data similar to yours, the dominant query, `EXPLAIN indexes = 1` to read granules and search algorithm, and `rows_read` to compare the variants. If a query uses `generic exclusion search` and reads thousands of granules, the filtered column is in the wrong position. If `Granules` is already low and the query is still slow, the problem is elsewhere, for example in joins or aggregations. For insert batches and the number of parts they produce, there is the lesson [Real-time ingestion patterns](/course/real-time-analytics/clickhouse-ottimizzazione/) (in Italian). For the role of the engines in the family, see [MergeTree and ClickHouse table engines](/en/blog/mergetree-clickhouse-table-engines/).
+
+## When outside help makes sense
+
+A wrong `ORDER BY` doesn't produce errors: the table works, but every query reads more than it needs to and the cost only shows when the data grows. If you are evaluating ClickHouse and want your schema, keys and partitions reviewed against your real queries before going to production, the [ClickHouse consulting](/en/clickhouse-consulting/) page explains how I work; an overview of topics is on [ClickHouse](/en/clickhouse/).
+
+To study on your own, the course lessons cited above follow the same method, with exercises and checks. The reference documentation is at [clickhouse.com/docs](https://clickhouse.com/docs).

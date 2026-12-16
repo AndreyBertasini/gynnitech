@@ -1,0 +1,235 @@
+---
+enSlug: "common-clickhouse-implementation-mistakes"
+translationReviewed: true
+title: "Common mistakes in ClickHouse implementations: the ten most frequent"
+seoTitle: "Common ClickHouse mistakes: the 10 most frequent"
+description: "Ten frequent mistakes in ClickHouse implementations with symptom, cause and fix: small inserts, ORDER BY, partitions, Nullable, FINAL, TTL."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "What is the most common mistake when adopting ClickHouse?"
+    answer: "Treating it like a transactional database: many single-row inserts, frequent UPDATEs and DELETEs, normalised JOINs. ClickHouse writes immutable parts and merges them in the background, so it rewards large batches and append-only data. In the article's test, 50 single-row inserts create 50 parts and the 51st is rejected with TOO_MANY_PARTS."
+  - question: "How do you recognise a bad ORDER BY key?"
+    answer: "From the ratio between rows read and rows returned. On 1,000,000 synthetic rows, the same per-customer query reads 8,192 rows with the key (customer_id, ts) and 1,000,000 with the key (status, ts). EXPLAIN indexes = 1 shows the granules skipped by the primary index."
+  - question: "Can you use FINAL on every query with ReplacingMergeTree?"
+    answer: "You can, but it has a cost. In the test, FINAL on a 2,000,000-row table with 1,000,000 keys reads 2,049,152 rows without a filter and 16,384 with a filter on the key. Use it with a filter on the key, or fall back to argMax or an aggregation."
+  - question: "Does ClickHouse need a TTL?"
+    answer: "If the data has a window of usefulness, yes: without a TTL the table grows forever, and with it costs and merge times. A TTL ts + INTERVAL 30 DAY DELETE on 100 rows, one per day, leaves 30 after the merge."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+ClickHouse is unforgiving towards anyone who uses it as a faster Postgres. Almost every problem I see in a new implementation comes from transactional habits carried into an engine that writes immutable parts, sorts data on disk and merges it in the background. This article collects the ten most frequent mistakes. For each one there is the symptom you observe, the cause, the fix and, where possible, a demonstration you can run.
+
+The examples use synthetic data generated in the script and were run with chDB 4.5.1, which embeds ClickHouse 26.11. Every number in the text comes from that run. System tables that chDB does not expose, such as `system.query_log`, appear only in blocks that were not run, and I say so when that happens.
+
+## Why do too many small inserts block a table?
+
+The symptom is the `TOO_MANY_PARTS` error on writes, or merges that cannot keep up. The cause: every `INSERT` creates at least one part on disk, and background merges have to combine them. If parts are created faster than they are merged, ClickHouse rejects writes. The documentation recommends batches of at least 1,000 rows, ideally between 10,000 and 100,000 ([insert strategies](https://clickhouse.com/docs/concepts/best-practices/selecting-an-insert-strategy)).
+
+To reproduce it, I lower the threshold to 50 and stop merges, as if they could not keep up with the producers. The `-- ripeti:` (repeat) directive belongs to the runner that executes this page: it repeats the statement as many clients would, and `-- errore atteso:` (expected error) says the error is the intended result.
+
+```sql
+CREATE TABLE measures_threshold (ts DateTime, v UInt32)
+ENGINE = MergeTree ORDER BY ts
+SETTINGS parts_to_throw_insert = 50;
+
+SYSTEM STOP MERGES measures_threshold;
+
+-- ripeti: 60
+-- errore atteso: TOO_MANY_PARTS
+INSERT INTO measures_threshold SETTINGS async_insert = 0 VALUES (now(), 1);
+
+SELECT count() AS active_parts, sum(rows) AS rows
+FROM system.parts
+WHERE database = currentDatabase() AND table = 'measures_threshold' AND active;
+```
+
+The error arrives at the 51st insert. At that point the table has 50 active parts and 50 rows: one row per part. The fix is to group rows into large batches on the client side; when that is not possible, `async_insert` lets the server do it. The lesson on [real-time ingestion](/course/real-time-analytics/clickhouse-ottimizzazione/) (in Italian) sizes the batch with a worked example.
+
+## What happens with a badly chosen ORDER BY?
+
+The symptom is a selective query that reads almost the whole table. The cause is the `ORDER BY` key, which in MergeTree is also the primary index: a filter on the wrong column skips nothing. You choose the key once, at creation time, and changing it means recreating the table.
+
+```sql
+CREATE TABLE ev_ok (ts DateTime, customer_id UInt32, status String, amount Float64)
+ENGINE = MergeTree ORDER BY (customer_id, ts);
+
+CREATE TABLE ev_ts (ts DateTime, customer_id UInt32, status String, amount Float64)
+ENGINE = MergeTree ORDER BY (status, ts);
+
+INSERT INTO ev_ok
+SELECT toDateTime('2026-01-01') + number * 3, intHash32(number) % 5000,
+       ['ok','errore'][1 + intHash32(number + 1) % 2], intHash32(number + 2) % 1000 / 10
+FROM numbers(1000000);
+
+INSERT INTO ev_ts SELECT * FROM ev_ok;
+
+SELECT count() FROM ev_ok WHERE customer_id = 7;
+SELECT count() FROM ev_ts WHERE customer_id = 7;
+```
+
+Both queries return 210 rows. The first reads 8,192 rows, the second 1,000,000, that is the whole table. With the key `(status, ts)` the per-customer filter cannot use the index: `status` has two values and `customer_id` is not a prefix. The method for spotting it is in the article on [how to optimise ClickHouse queries](/en/blog/optimise-clickhouse-queries/): `EXPLAIN indexes = 1` and the ratio between granules read and total granules.
+
+## When does partitioning become a mistake?
+
+The symptom is the same as the first point, `TOO_MANY_PARTS`, or a table with thousands of partitions and slow merges. The cause is partitioning by a high-cardinality column, such as the customer identifier, in the belief that partitions speed up queries. That is not what they are for: they are for managing the data lifecycle, for example dropping a month. Every partition is a separate set of parts, and a single insert that touches many partitions creates many parts.
+
+```sql
+CREATE TABLE part_cust (ts DateTime, customer_id UInt32, v UInt32)
+ENGINE = MergeTree PARTITION BY customer_id ORDER BY ts;
+
+-- errore atteso: TOO_MANY_PARTS
+INSERT INTO part_cust
+SELECT toDateTime('2026-01-01') + number, number % 5000, number
+FROM numbers(100000);
+
+CREATE TABLE part_month (ts DateTime, customer_id UInt32, v UInt32)
+ENGINE = MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (customer_id, ts);
+
+INSERT INTO part_month
+SELECT toDateTime('2026-01-01') + number * 60, number % 5000, number
+FROM numbers(100000);
+
+SELECT count() AS parts, uniqExact(partition) AS partitions
+FROM system.parts
+WHERE database = currentDatabase() AND table = 'part_month' AND active;
+```
+
+A single batch of 100,000 rows spread across 5,000 customers is rejected. The same batch with a monthly partition produces 3 parts in 3 partitions. The practical rule: partition by month, or by day at most, and only if it helps you drop or move data in blocks.
+
+## Does Nullable everywhere really cost something?
+
+The symptom is a slightly heavier table and slightly slower queries, with no obvious cause. The cause: `Nullable` adds a separate mask to every column, which has to be read along with the data. The cost is not dramatic, and that is why it goes unnoticed.
+
+```sql
+CREATE TABLE nn (a Nullable(UInt32), b Nullable(Float64), c Nullable(String))
+ENGINE = MergeTree ORDER BY tuple();
+CREATE TABLE nonn (a UInt32, b Float64, c String)
+ENGINE = MergeTree ORDER BY tuple();
+
+INSERT INTO nn SELECT number, number / 7, toString(number % 1000) FROM numbers(1000000);
+INSERT INTO nonn SELECT number, number / 7, toString(number % 1000) FROM numbers(1000000);
+
+SELECT table, sum(data_compressed_bytes) AS compressed, sum(data_uncompressed_bytes) AS uncompressed
+FROM system.columns
+WHERE database = currentDatabase() AND table IN ('nn', 'nonn')
+GROUP BY table ORDER BY table;
+
+SELECT sum(a), sum(b) FROM nn;
+SELECT sum(a), sum(b) FROM nonn;
+```
+
+On disk the compressed difference is minimal (8,229,640 vs 8,216,194 bytes), because a mask of zeros compresses well. When reading, the same sum reads 14,000,000 bytes with `Nullable` and 12,000,000 without. One sixth more does not by itself justify redoing a schema, but it does justify not starting with `Nullable` out of habit. Where data is genuinely missing, a sentinel value declared in the schema (0, empty string, a conventional date) is often enough.
+
+## Why don't OLTP-style UPDATE and DELETE work?
+
+The symptom is a cluster that rewrites data for hours after an update job. The cause: parts are immutable, so `ALTER TABLE ... UPDATE` is a mutation that runs in the background and rewrites the parts containing the affected rows, even if only one row is affected ([mutations](https://clickhouse.com/docs/reference/statements/alter#mutations)). A job that updates one row at a time creates one mutation per row.
+
+```sql
+CREATE TABLE prof (id UInt32, name String, status String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO prof SELECT number, concat('n', toString(number)), 'active' FROM numbers(100000);
+
+-- ripeti: 20
+ALTER TABLE prof UPDATE status = 'suspended' WHERE id = 5;
+
+SELECT count() AS mutations
+FROM system.mutations
+WHERE database = currentDatabase() AND table = 'prof';
+```
+
+Twenty updates of the same row produce 20 mutations. The fixes depend on the case: for occasional deletions there is `DELETE FROM`, lighter than a mutation ([DELETE](https://clickhouse.com/docs/reference/statements/delete)); for data that changes often, you model each change as a new row with a version, using ReplacingMergeTree or CollapsingMergeTree. The lesson on [delete and update](/course/real-time-analytics/delete-e-update/) (in Italian) compares them with examples.
+
+## Can FINAL be used on every query?
+
+The symptom is a query on ReplacingMergeTree that is correct but always slow. The cause is `FINAL`, which applies deduplication at read time. Without `FINAL`, duplicates that have not been merged yet appear in the results; with `FINAL`, you pay for the deduplication work on every query.
+
+```sql
+CREATE TABLE rep (id UInt32, version UInt32, status String)
+ENGINE = ReplacingMergeTree(version) ORDER BY id;
+
+INSERT INTO rep SELECT number, 1, 'a' FROM numbers(1000000);
+INSERT INTO rep SELECT number, 2, 'b' FROM numbers(1000000);
+
+SELECT count() FROM rep;
+SELECT count() FROM rep FINAL;
+SELECT count() FROM rep FINAL WHERE id < 1000;
+SELECT id, argMax(status, version) FROM rep WHERE id < 3 GROUP BY id ORDER BY id;
+```
+
+With two versions for each of a million keys, `count()` without `FINAL` gives 2,000,000 and with `FINAL` gives 1,000,000. The count with `FINAL` reads 2,049,152 rows; the same `FINAL` with a filter on the key reads 16,384. The fix is to pair `FINAL` with a filter on the sort key, or to derive the latest version with `argMax` over a narrow range. Avoid `FINAL` on whole-table dashboard queries: pre-aggregate elsewhere.
+
+## How do you avoid a JOIN that multiplies rows?
+
+The symptom is a total higher than the real one. The cause is a JOIN on a key that is not unique on the right-hand side: every left row is multiplied by its matches. It happens with dimensions that have accumulated duplicates over time.
+
+```sql
+CREATE TABLE dim_dup (customer_id UInt32, segment String) ENGINE = MergeTree ORDER BY customer_id;
+INSERT INTO dim_dup SELECT number % 5000, 'base' FROM numbers(10000);
+
+SELECT count() FROM ev_ok AS e INNER JOIN dim_dup AS c ON e.customer_id = c.customer_id;
+SELECT count() FROM ev_ok;
+```
+
+The `ev_ok` table has 1,000,000 rows; the JOIN with a dimension in which every customer appears twice returns 2,000,000. Before joining, check that the key is unique on the right, or deduplicate the dimension. A small right-hand side, dimensions as dictionaries and aggregating before the JOIN are covered in the article on [query optimisation](/en/blog/optimise-clickhouse-queries/).
+
+## What happens without a TTL?
+
+The symptom is a volume that grows until someone notices the bill. The cause is simple: nobody decided how long the data should live. The TTL is declared on the table and applied during merges.
+
+```sql
+CREATE TABLE log_ttl (ts DateTime, v UInt32)
+ENGINE = MergeTree ORDER BY ts
+TTL ts + INTERVAL 30 DAY DELETE;
+
+INSERT INTO log_ttl SELECT now() - INTERVAL number DAY, number FROM numbers(100);
+
+SELECT count() FROM log_ttl;
+OPTIMIZE TABLE log_ttl FINAL;
+SELECT count() FROM log_ttl;
+```
+
+There are 100 rows before and 30 after the forced merge. In production you do not run `OPTIMIZE ... FINAL` by hand: it is just a way to see immediately what merges will do over time. The retention period should be agreed with the people who use the data, before creating the table.
+
+## How do you size a ClickHouse cluster without guessing?
+
+The symptom is a hardware estimate based on a rule found online, which then does not hold. The cause is sizing without measuring your own data: compression depends on cardinality and types, and there is no constant that fits everyone. You measure on a sample and extrapolate with care.
+
+```sql
+SELECT table, sum(rows) AS rows, sum(bytes_on_disk) AS disk,
+       round(sum(bytes_on_disk) / sum(rows), 2) AS bytes_per_row
+FROM system.parts
+WHERE database = currentDatabase() AND active AND table IN ('ev_ok', 'nn', 'nonn')
+GROUP BY table ORDER BY table;
+```
+
+The `ev_ok` table takes 10,458,322 bytes for 1,000,000 rows, that is 10.46 bytes per row. This is synthetic data and does not apply to other schemas: the point is the method. Load a realistic sample, read `bytes_on_disk` per row, multiply by the expected volume and the retention period, then add headroom for merges. Memory and CPU are estimated by looking at the profiles of real queries, not with a fixed rule.
+
+## Which metrics should you monitor?
+
+The symptom is usually learning about the problem from a user. The cause: ClickHouse exposes almost everything in its system tables, but nobody reads them until they are needed. Three checks are enough to start, and I show them as text because `system.query_log` and cluster metrics are not available in chDB.
+
+```text
+-- active parts per table: many small parts announce TOO_MANY_PARTS
+SELECT table, count() AS parts, sum(rows) AS rows
+FROM system.parts WHERE active GROUP BY table ORDER BY parts DESC;
+
+-- mutations still open or failed
+SELECT table, command, is_done, latest_fail_reason
+FROM system.mutations WHERE NOT is_done;
+
+-- most expensive queries by bytes read in the last 24 hours
+SELECT query_duration_ms, read_rows, read_bytes, substring(query, 1, 100) AS query
+FROM system.query_log
+WHERE type = 'QueryFinish' AND event_time > now() - INTERVAL 1 DAY
+ORDER BY read_bytes DESC LIMIT 10;
+```
+
+The first spots the insert problem before the error, the second finds stuck updates, the third finds the queries to optimise with the method from the other article. An alert threshold on parts per table costs little and catches the most frequent mistake on the list.
+
+## When outside help makes sense
+
+Many of these mistakes are discovered after the data is loaded, when fixing them means recreating tables. A review of the schema, the insert strategy and monitoring before go-live costs less than a migration. If you want an assessment of your case, you will find the details on the [ClickHouse tuning](/en/clickhouse/tuning/) page and under [ClickHouse consulting](/en/clickhouse-consulting/).
+
+To go deeper in the course: [ClickHouse fundamentals](/course/real-time-analytics/clickhouse-fondamenti/), [real-time ingestion](/course/real-time-analytics/clickhouse-ottimizzazione/), [delete and update](/course/real-time-analytics/delete-e-update/) and [ClickHouse in the data warehouse](/course/data-warehousing/clickhouse/) (all in Italian).

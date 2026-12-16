@@ -1,0 +1,216 @@
+---
+enSlug: "optimise-clickhouse-queries"
+translationReviewed: true
+title: "How to optimise ClickHouse queries: method and measurements"
+seoTitle: "Optimising ClickHouse queries: method and measurements"
+description: "How to optimise ClickHouse queries starting from rows_read and EXPLAIN: ORDER BY, PREWHERE, data types, projections and JOINs, measured on synthetic data."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Where do you start when optimising a slow query in ClickHouse?"
+    answer: "Measure how many rows and bytes the query reads (rows_read and bytes_read) and look at EXPLAIN indexes = 1 to see how many granules the primary index skips. If the query reads almost the whole table to answer a selective question, the problem is nearly always the ORDER BY key, not the power of the machine."
+  - question: "When do you need PREWHERE in ClickHouse?"
+    answer: "When a condition on a column outside the primary key discards many rows and the query also reads wide columns. ClickHouse normally moves the condition to PREWHERE on its own; writing it by hand is useful when the optimiser doesn't, or to force the order in which columns are read."
+  - question: "Is a projection or a materialized view better than a different ORDER BY?"
+    answer: "They are the last lever, not the first. They work well for a repeated aggregation or for a second sort order serving one important query. If the table's ORDER BY key is wrong for most queries, redesign the table."
+  - question: "Is SELECT * really a problem in ClickHouse?"
+    answer: "Yes, because ClickHouse is columnar: every requested column is one more file to read and decompress. In the article's test the same query reads 120,318 bytes with SELECT * and 53,788 bytes when asking for two columns, on a table with a single wide text column."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+A slow ClickHouse query is almost never fixed with more CPU. It is fixed by reading less data: fewer rows, fewer columns, fewer bytes per value. The rest is detail. This article lines up the levers in order of cost, from the initial measurement to projections, and for each one shows a "before" and an "after" query with the measured read figures.
+
+The data is synthetic and generated in the script: 2,000,000 events over about 70 days, 5,000 customers, 8 countries, and a wide text column `note`. The measurements were taken with chDB 4.5.1, which embeds ClickHouse 26.11. What counts is rows_read and bytes_read, that is, how much the query read. Timings are not reported: they depend on the machine, rows read do not. Every block can be run in sequence if you want to repeat the measurements. The data values (status labels such as `'errore'`, `'rimborso'`, `'attesa'`, Italian for error, refund and pending, and the `'nota-'` prefix) are kept exactly as in the original test, because changing their length would change the byte figures.
+
+## What is the first step in optimising a ClickHouse query?
+
+Measure how much it reads before changing anything. In the ClickHouse client every query reports rows and bytes read; in chDB and the HTTP interface the same values are in the response statistics. In production the source is `system.query_log`, which is not available here, so I don't use it in the runnable blocks.
+
+The starting schema has the key `ORDER BY ts`, the instinctive choice for an events table.
+
+```sql
+CREATE TABLE events_a
+(
+    ts DateTime,
+    customer_id UInt32,
+    country String,
+    status String,
+    amount Float64,
+    note String
+)
+ENGINE = MergeTree
+ORDER BY ts;
+
+INSERT INTO events_a
+SELECT toDateTime('2026-01-01 00:00:00') + number * 3,
+       intHash32(number) % 5000,
+       ['IT','DE','FR','ES','NL','PL','SE','AT'][1 + intHash32(number + 1) % 8],
+       ['ok','ok','ok','ok','ok','ok','ok','errore','rimborso','attesa'][1 + intHash32(number + 2) % 10],
+       (intHash32(number + 3) % 10000) / 100,
+       concat('nota-', toString(intHash32(number + 4) % 100000), '-', repeat('x', 40))
+FROM numbers(2000000);
+
+OPTIMIZE TABLE events_a FINAL;
+
+SELECT count(), sum(amount) FROM events_a WHERE customer_id = 42;
+```
+
+The query looks for a single customer and finds 417 rows. To find them it reads 2,000,000 rows, the whole table (20,491,920 bytes). `EXPLAIN indexes = 1` says the same in readable form.
+
+```sql
+EXPLAIN indexes = 1 SELECT count() FROM events_a WHERE customer_id = 42;
+```
+
+The plan shows `Granules: 245/245` in the `PrimaryKey` section: the index skipped nothing. A granule is the minimum block of 8,192 rows that ClickHouse reads or skips. The ratio of granules read to total granules is the first number to look at.
+
+This is the method, and it has a precise order. First read the plan and answer a single question: is the primary index skipping granules or not? If not, no later lever (types, PREWHERE, projections) fixes the root problem, because the query still walks the whole table. If it is, move on to reducing the columns read and the cost per value. Changing one thing at a time and measuring again is the only way to know which change worked. The course explains why the index is sparse and what a granule is in the lesson on [ClickHouse fundamentals](/course/real-time-analytics/clickhouse-fondamenti/) (in Italian).
+
+## How do you choose the column order in ORDER BY?
+
+Based on the filters your queries actually use. The primary key of a MergeTree table is a sparse index over the physical order of the data: a filter on the key prefix skips almost everything, a filter on a trailing column skips little or nothing. The same table with key `(customer_id, ts)` answers the same question differently.
+
+```sql
+CREATE TABLE events_b AS events_a ENGINE = MergeTree ORDER BY (customer_id, ts);
+INSERT INTO events_b SELECT * FROM events_a;
+OPTIMIZE TABLE events_b FINAL;
+
+SELECT count(), sum(amount) FROM events_b WHERE customer_id = 42;
+
+EXPLAIN indexes = 1 SELECT count() FROM events_b WHERE customer_id = 42;
+
+SELECT count() FROM events_a WHERE customer_id = 42 AND ts >= '2026-01-10' AND ts < '2026-01-17';
+SELECT count() FROM events_b WHERE customer_id = 42 AND ts >= '2026-01-10' AND ts < '2026-01-17';
+```
+
+Same answer (417 rows), but rows_read drops from 2,000,000 to 8,192 and bytes_read from 20,491,920 to 41,176. The plan shows `Granules: 1/245`. With a combined filter on customer and one week of time, table `events_a` reads 212,992 rows and `events_b` reads 8,192.
+
+There is a cost and it must be stated. The new key penalises queries that filter by time only: on `events_b` a one-week filter without a customer reads 2,000,000 rows, while on `events_a` it reads 16,385 (the two queries in the next block). No key is optimal for every query, and a table has only one primary key. You choose by looking at the most frequent and most expensive filters, and as a rule of thumb you put first the columns most often used in equality and those with fewer distinct values. The [course](/course/real-time-analytics/clickhouse-fondamenti/) (in Italian) goes deeper into the role of the primary key in MergeTree.
+
+```sql
+SELECT count() FROM events_a WHERE ts >= '2026-01-10' AND ts < '2026-01-17';
+SELECT count() FROM events_b WHERE ts >= '2026-01-10' AND ts < '2026-01-17';
+```
+
+## Does SELECT * really cost more than two columns?
+
+Yes, because ClickHouse is columnar: every named column is a stream to read and decompress. `SELECT *` reads them all, including those the application ignores. With a wide text column like `note` the difference shows at once.
+
+```sql
+SELECT * FROM events_b WHERE customer_id = 42 ORDER BY ts DESC LIMIT 3;
+SELECT ts, amount FROM events_b WHERE customer_id = 42 ORDER BY ts DESC LIMIT 3;
+```
+
+Rows read are 16,384 in both cases; bytes read are 120,318 against 53,788. The gain grows with the width of the columns you leave out. On a table with dozens of columns and a few long strings, listing the columns is the cheapest change there is.
+
+## When do you need PREWHERE?
+
+When the filter is on a column outside the key and the query also reads wide columns. PREWHERE first reads only the filter columns, finds the rows that pass and reads the other columns only for those. In the test the filter `amount = 99.99` keeps 202 rows out of 2,000,000, while the query also reads `note`.
+
+```sql
+SELECT count(), max(note) FROM events_a WHERE amount = 99.99
+SETTINGS optimize_move_to_prewhere = 0;
+
+SELECT count(), max(note) FROM events_a PREWHERE amount = 99.99
+SETTINGS optimize_move_to_prewhere = 0;
+
+SELECT count(), max(note) FROM events_a WHERE amount = 99.99;
+```
+
+With automatic moving turned off, the `WHERE` reads 123,778,440 bytes; the explicit `PREWHERE` reads 54,339,881. The third query, left on defaults, reads 54,330,665: ClickHouse moved the filter on its own. In practice a hand-written `PREWHERE` is rarely needed; what matters is knowing it exists and checking, when a query on wide columns reads too much, that the optimiser applied it.
+
+## Do data types really change what is read?
+
+They change disk space and the bytes read by every query that touches those columns. Three changes are almost always safe: `LowCardinality(String)` for strings with a few dozen or hundred distinct values, integers of the right width (`UInt16` for 5,000 customers instead of `UInt32`), and no `Nullable` unless you need it. The same table redesigned:
+
+```sql
+CREATE TABLE events_c
+(
+    ts DateTime,
+    customer_id UInt16,
+    country LowCardinality(String),
+    status LowCardinality(String),
+    amount Float32,
+    note String
+)
+ENGINE = MergeTree
+ORDER BY (customer_id, ts);
+
+INSERT INTO events_c SELECT * FROM events_a;
+OPTIMIZE TABLE events_c FINAL;
+
+SELECT table, sum(data_compressed_bytes) AS compressed
+FROM system.columns
+WHERE database = currentDatabase() AND table IN ('events_b', 'events_c')
+GROUP BY table ORDER BY table;
+
+SELECT country, status, count(), sum(amount) FROM events_b GROUP BY country, status ORDER BY country, status LIMIT 2;
+SELECT country, status, count(), sum(amount) FROM events_c GROUP BY country, status ORDER BY country, status LIMIT 2;
+```
+
+Compressed space falls from 38,312,979 to 31,792,994 bytes; the `status` column from 5,060,739 to 990,436. The aggregation by country and status reads 38,803,442 bytes on `events_b` and 12,000,000 on `events_c`. There is a price: `Float32` has less precision than `Float64`, and in the test the sum of `amount` for country and status (AT, attesa) is 1225972.5997 instead of 1225972.6, with differences around the fourth decimal place. For monetary amounts the right choice is `Decimal`, not a narrower float.
+
+## When is a projection or a materialized view worth it?
+
+Last. A projection keeps a pre-aggregated or re-sorted copy of the data inside the same table, and ClickHouse uses it automatically when the query can benefit ([projections](https://clickhouse.com/docs/concepts/features/projections/projections)). It costs space and slows every insert, because it has to be maintained. It makes sense for an aggregation that runs all the time, typically a dashboard total.
+
+```sql
+SELECT country, count(), sum(amount) FROM events_c GROUP BY country ORDER BY country;
+
+ALTER TABLE events_c ADD PROJECTION p_country (SELECT country, count(), sum(amount) GROUP BY country);
+ALTER TABLE events_c MATERIALIZE PROJECTION p_country SETTINGS mutations_sync = 2;
+
+SELECT country, count(), sum(amount) FROM events_c GROUP BY country ORDER BY country;
+```
+
+Before the projection the query reads 2,000,000 rows (10,000,000 bytes); afterwards it reads 8 (352 bytes), one per country. An incremental materialized view does the same work by writing the result to a separate table, with the advantage that you can query it directly and the cost of managing it by hand ([incremental materialized views](https://clickhouse.com/docs/concepts/features/materialized-views/incremental-materialized-view)). The lesson on [materialized views](/course/real-time-analytics/materialized-views/) (in Italian) covers them.
+
+```sql
+CREATE TABLE events_d AS events_c ENGINE = MergeTree ORDER BY (customer_id, ts);
+CREATE TABLE by_country (country LowCardinality(String), n UInt64, total Float64)
+ENGINE = SummingMergeTree ORDER BY country;
+CREATE MATERIALIZED VIEW mv_country TO by_country AS
+SELECT country, count() AS n, sum(amount) AS total FROM events_d GROUP BY country;
+
+INSERT INTO events_d SELECT * FROM events_a;
+
+SELECT country, sum(n) AS events, round(sum(total)) AS total_amount FROM by_country GROUP BY country ORDER BY country;
+```
+
+Going back to the right key is still cheaper than either: if most queries filter by customer, a projection on time is a sticking plaster. A projection also has a scope limit: it applies only to the table it belongs to, while a materialized view can combine several tables and rewrite the data into another shape. If the table changes rarely and the aggregations are always the same, the projection is the simpler route; if you need a summary table you can query on its own, use the view.
+
+## How do you write a JOIN that doesn't hurt?
+
+Keep the right side small and reduce the rows before joining. With the hash algorithm, the most common one, ClickHouse builds an in-memory table from the right side, so a right side with millions of rows is the worst case. For a JOIN between an events table and a dimension, the dimension goes on the right; and if you only need a total per customer, aggregate first.
+
+```sql
+CREATE TABLE customers (customer_id UInt32, segment LowCardinality(String), name String)
+ENGINE = MergeTree ORDER BY customer_id;
+INSERT INTO customers
+SELECT number, ['base','plus','premium'][1 + number % 3], concat('customer-', toString(number))
+FROM numbers(5000);
+
+SELECT c.segment, count() AS events, round(sum(e.amount)) AS total
+FROM events_a AS e INNER JOIN customers AS c ON e.customer_id = c.customer_id
+GROUP BY c.segment ORDER BY c.segment;
+
+SELECT c.segment, sum(t.n) AS events, round(sum(t.tot)) AS total
+FROM (SELECT customer_id, count() AS n, sum(amount) AS tot FROM events_a GROUP BY customer_id) AS t
+INNER JOIN customers AS c ON t.customer_id = c.customer_id
+GROUP BY c.segment ORDER BY c.segment;
+
+SELECT count() AS rows_in_join FROM (SELECT customer_id FROM events_a GROUP BY customer_id);
+```
+
+The two queries return the same result. In the first the JOIN sees 2,000,000 rows on the events side; in the second it sees 5,000, the number of rows in the aggregated subquery. The rows read from the tables are the same (2,005,000 in both cases): the gain is not in reading but in the work that enters the JOIN, which with large tables turns into memory and time. I didn't measure it here and I don't quantify it. For frequently used dimensions, a [dictionary](/course/real-time-analytics/dizionari/) (in Italian) avoids the JOIN altogether.
+
+## In what order should you apply the levers?
+
+From the cheapest to the most invasive. First the measurement with rows_read and `EXPLAIN indexes = 1`. Then listed columns instead of `SELECT *`, which costs nothing. Then the `ORDER BY` key, if the plan shows granules that are not skipped and the table can be recreated. Then data types, which reduce bytes read without touching the queries. Only after that projections and materialized views, which add work to every insert and one more object to maintain. JOINs are reviewed in parallel, because they depend on how queries are written, not on the schema. Every step has a starting number and an ending number: if the number doesn't change, the change isn't needed and you roll it back.
+
+## When outside help makes sense
+
+If after these steps an important query still reads too much, the problem is usually in the data model: key, partitioning, granularity. These choices are expensive to change once tables are full. I can review the schema and the most expensive queries on your cluster; the details are on the [ClickHouse tuning](/en/clickhouse/tuning/) page and on [ClickHouse consulting](/en/clickhouse-consulting/).
+
+To go further in the course (in Italian): [ClickHouse fundamentals](/course/real-time-analytics/clickhouse-fondamenti/), [real-time ingestion patterns](/course/real-time-analytics/clickhouse-ottimizzazione/), [ClickHouse in the data warehouse](/course/data-warehousing/clickhouse/) and [materialized views](/course/real-time-analytics/materialized-views/).

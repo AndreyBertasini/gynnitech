@@ -1,0 +1,152 @@
+---
+enSlug: "how-to-implement-clickhouse-in-your-company"
+translationReviewed: true
+title: "How to implement ClickHouse in your company"
+seoTitle: "Implementing ClickHouse in a company: a phased plan"
+description: "A plan for bringing ClickHouse into a company: self-hosted or Cloud, sizing as hypotheses, roles and quotas, observability with system tables, PoC, pilot and production."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Is self-hosted ClickHouse or ClickHouse Cloud the better choice?"
+    answer: "It depends on who can run the service. Cloud moves installation, upgrades and part of operations to the provider; self-hosted gives you control over network, hardware and versions but needs in-house operational skills. If no one on the team can be on call for a database, Cloud lowers the operational risk."
+  - question: "How do you size a ClickHouse cluster before you have real data?"
+    answer: "Write down explicit assumptions about rows per day, average row size, retention, number of concurrent queries and expected latency, then test them in a proof of concept with synthetic data or a sample. Revise every estimate with the data measured in the pilot, because compression and real load vary a lot from one dataset to another."
+  - question: "Which system tables do you need to monitor ClickHouse?"
+    answer: "Three are the starting point: system.parts for the number and size of data parts, system.merges for running merges and system.query_log for the duration, rows read and user of every query. Add system.mutations for mutations and system.errors for errors."
+  - question: "How do you limit the resources a user can consume in ClickHouse?"
+    answer: "With SETTINGS PROFILE, which sets per-query limits such as maximum memory or execution time, and with QUOTA, which limits consumption over a time interval. You assign them to roles, and roles to users, so the rules follow people rather than individual sessions."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+A team installs ClickHouse on a machine, loads a table, sees a query come back in a fraction of a second and decides the job is done. Three months later everyone has been given the `default` user, nobody knows how much data arrives per day, and a dashboard fires unbounded queries at peak time. The engine is not to blame: what was missing was a rollout plan.
+
+This article proposes that plan. It starts with the choice between self-hosted and ClickHouse Cloud, moves through sizing, roles and observability, and ends with three phases (proof of concept, pilot, production), each with an exit criterion. It contains no prices and no results from real cases: the sizing figures are assumptions for you to replace with your own.
+
+## Self-hosted or ClickHouse Cloud: which criteria decide?
+
+ClickHouse is the same engine in both cases. What changes is who handles installation, upgrades, backups, replication and scaling. These are the criteria I use, in order of weight:
+
+| Criterion | Points to self-hosted | Points to Cloud |
+|---|---|---|
+| Operational skills | A team with production database experience and on-call rotation | A small team, or no on-call for databases |
+| Data residency constraints | Data that cannot leave your infrastructure | Provider regions compatible with the constraints |
+| Control over versions and configuration | You need pinned versions and custom configuration | The provider's management is fine |
+| Load variability | Stable, predictable load | Spiky load that needs to scale quickly |
+| Integration with the corporate network | Private networks, existing connectivity | Connection through the provider's options |
+| Time available to start | There is time to build and test | You need an environment quickly |
+
+No single row decides on its own. Before the cost comparison, which I don't cover here, answer one question: who gets the call at three in the morning when a node stops responding? If the answer is "nobody", Cloud removes a whole class of risks. If the answer is an established infrastructure team, self-hosted is a workable choice. Deployment options and up-to-date details are in the [official documentation](https://clickhouse.com/docs).
+
+## How do you size ClickHouse without real data?
+
+You state assumptions, not certainties. Before the pilot there is no right number, only a written number that someone has the job of disproving. A minimal assumptions sheet contains:
+
+- rows inserted per day, with the peak value;
+- average row size before compression;
+- retention: how long data is kept and whether there are tiers (recent and fast, old on cheaper storage);
+- number of concurrent queries and acceptable latency for each type;
+- cardinality of the columns used in filters;
+- expected growth over twelve months.
+
+From these items you derive an estimate of space, memory and CPU, but every step contains an unknown. The biggest is compression: it depends on column types, sort order and how regular the data is, and you can only measure it by loading a realistic sample. That is why the proof of concept exists first of all to turn assumptions into measurements. When you present the sizing to decision makers, show the sheet with the assumptions highlighted, not an isolated number. For the table design that affects compression and reads, see the lesson on [MergeTree and column types](/course/real-time-analytics/clickhouse-fondamenti/) (in Italian).
+
+## How do you organise users, roles and quotas?
+
+The basic rule is that no application uses the administrator user. ClickHouse provides SQL-driven access control: users, roles, `GRANT` privileges, settings profiles (`SETTINGS PROFILE`) and quotas (`QUOTA`). A profile sets per-query limits, such as maximum memory or maximum execution time; a quota limits consumption over an interval, for example the number of queries or rows read. The two complement each other.
+
+The minimal scheme has three roles: one for loading processes (can write to the ingestion tables, reads nothing else), one for analysis (read-only on the curated tables, with a restrictive profile) and one for administration, used by a few people and never by an application. The block below creates roles, a profile and a quota and assigns them. Run it on your server with an administrator user: the embedded engine used to verify the other examples has no access control, so the block is plain text and was not executed here.
+
+```text
+-- Example database and table.
+CREATE DATABASE IF NOT EXISTS sales;
+CREATE TABLE sales.orders
+(
+    order_id UInt64,
+    created_at DateTime,
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+ORDER BY (toDate(created_at), order_id);
+
+-- Roles: loading writes, analysis reads.
+CREATE ROLE IF NOT EXISTS loader_role;
+CREATE ROLE IF NOT EXISTS analyst_role;
+GRANT INSERT ON sales.orders TO loader_role;
+GRANT SELECT ON sales.orders TO analyst_role;
+
+-- Profile with per-query limits and a quota over a one-hour interval.
+CREATE SETTINGS PROFILE IF NOT EXISTS analyst_profile
+    SETTINGS max_memory_usage = 2000000000, max_execution_time = 60 READONLY;
+CREATE QUOTA IF NOT EXISTS analyst_quota
+    FOR INTERVAL 1 hour MAX queries = 1000, read_rows = 5000000000
+    TO analyst_role;
+
+-- One user per service, with the role and profile it needs.
+CREATE USER IF NOT EXISTS dashboard_user IDENTIFIED WITH sha256_password BY 'replace-with-a-secret'
+    DEFAULT ROLE analyst_role SETTINGS PROFILE 'analyst_profile';
+GRANT analyst_role TO dashboard_user;
+
+-- Check: the granted privileges.
+SHOW GRANTS FOR analyst_role;
+```
+
+The numeric values are placeholders: you set the real limits after measuring the queries in the proof of concept. The password shown is sample text; replace it and manage it with a secrets system. Whether SQL-driven access control is enabled depends on the administrator user's configuration and, on Cloud, on the service options: check the [documentation](https://clickhouse.com/docs) for your version.
+
+## Which system tables should you check every day?
+
+ClickHouse's observability lives inside ClickHouse. Three system tables cover the most common problems of a first production rollout. The first query runs on synthetic data; the other two must be run on your server, where the tables are filled by real load, and that is why they are in text blocks. On the server, run the first query without the filter on the test table.
+
+`system.parts` describes the data parts. A number of active parts that keeps growing points to inserts that are too small or to merges that can't keep up.
+
+```sql
+-- Synthetic table with three separate inserts: three active parts, visible in system.parts.
+CREATE TABLE test_events (id UInt64, day Date) ENGINE = MergeTree ORDER BY id;
+INSERT INTO test_events SELECT number, toDate('2026-01-01') FROM numbers(1000) SETTINGS async_insert = 0;
+INSERT INTO test_events SELECT number + 1000, toDate('2026-01-01') FROM numbers(1000) SETTINGS async_insert = 0;
+INSERT INTO test_events SELECT number + 2000, toDate('2026-01-01') FROM numbers(1000) SETTINGS async_insert = 0;
+
+SELECT database, table, count() AS active_parts, sum(rows) AS row_count
+FROM system.parts
+WHERE active AND table = 'test_events'
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+`system.merges` shows running merges. A merge that lasts a long time, or a queue that is always full, signals that disks or CPU are at their limit.
+
+```text
+SELECT database, table, elapsed, progress, num_parts, formatReadableSize(total_size_bytes_compressed) AS size
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+`system.query_log` records every finished query. It is the table on which you build per-user monitoring: duration, rows and bytes read, memory used, errors.
+
+```text
+SELECT user, count() AS queries, round(quantile(0.95)(query_duration_ms)) AS p95_duration_ms,
+       sum(read_rows) AS rows_read
+FROM system.query_log
+WHERE type = 'QueryFinish' AND event_date >= today() - 7
+GROUP BY user
+ORDER BY rows_read DESC;
+```
+
+Two notes. First, on clusters these tables are local to the node: to see the whole picture you query every node, for example with `clusterAllReplicas`. Second, the ratio between rows read and rows returned is the most useful indicator of a badly written query: the lesson on [data warehouse fundamentals with ClickHouse](/course/data-warehousing/fondamenti/) (in Italian) shows how to read it, and the lesson on [monitoring](/course/infrastructure-ops/monitoring/) (in Italian) explains how to turn these checks into alerts.
+
+## How do you proceed: proof of concept, pilot, production?
+
+Three phases, and for each one an exit criterion written before you start. An unmet criterion does not mean failure but an explicit decision: repeat the phase, change approach, stop.
+
+**Phase 1, proof of concept.** Load a realistic sample (or synthetic data declared as such) and run the five or ten queries that motivate the project. Goal: disprove or confirm the sizing assumptions and the choice between self-hosted and Cloud. Exit: the chosen queries run with the agreed latency on the sample; the measured compression replaces the assumed one in the sizing sheet; it is clear which tables and which ORDER BY are needed; someone has signed off the deployment choice.
+
+**Phase 2, pilot.** One real use case, one team of consumers, continuous ingestion from the real source, roles and quotas active, system checks visible on a dashboard. Goal: discover operational problems with contained risk. Exit: ingestion handles peak load without parts piling up; there is a repeatable reconciliation with the source; backups have been restored at least once as a test; alerts are configured and someone knows what to do when they fire; pilot users confirm that the answers serve their decision.
+
+**Phase 3, production.** More use cases, more teams, uniform access rules. Goal: make the service routine. Exit: a process for requesting new users and tables; an identified service owner; periodic review of quotas and limits; a version upgrade plan; a rollback or fallback procedure to the source for critical use cases.
+
+Each phase closes with a short document: initial assumptions, measurements, decision. That document is what lets someone who wasn't there understand why the system is built the way it is.
+
+## When outside help makes sense
+
+An implementation goes well when someone in the company has already run ClickHouse or a similar database. If that is not your case, the most useful support comes at the three points where choices are expensive to redo: the decision between self-hosted and Cloud, the design of tables and ORDER BY on real data, and the move from pilot to production. To discuss these topics, see the details on [ClickHouse consulting](/en/clickhouse-consulting/) and on the [implementation service](/en/clickhouse/implementation/). If you prefer to start on your own, the lesson on [ClickHouse as a columnar database](/course/data-warehousing/clickhouse/) (in Italian) is the entry point.
