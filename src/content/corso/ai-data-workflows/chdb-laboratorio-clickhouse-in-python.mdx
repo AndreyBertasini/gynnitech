@@ -1,0 +1,216 @@
+---
+title: "chDB, un laboratorio ClickHouse dentro Python per ritrovare una visita scomparsa"
+description: "Come usare chDB per eseguire query ClickHouse dentro Python su un file Parquet, con risultati attesi calcolati a mano e un caso in cui un alias in REPLACE fa sparire la riga che si voleva copiare."
+module: "Modulo 20: AI assistita per il lavoro sui dati"
+order: 14
+category: AI Data Work
+difficulty: intermedio
+duration: 25 min
+prerequisites:
+  - ai-data-workflows/clickhouse-loom-memoria-decisioni-conversione
+learningObjectives:
+  - Eseguire query ClickHouse dentro Python con una sessione chDB e una vista su un file Parquet
+  - Verificare conteggi, unicità degli identificativi e valori attesi calcolati a mano prima di misurare una conversione
+  - Riconoscere l'ambiguità di un alias in SELECT con REPLACE e correggerla separando selezione e modifica
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+Dovevano esserci 151 righe. Ce n'erano 150.
+
+Stavo preparando un test per Ada, l'assistente di questa serie. Volevo aggiungere una sessione al negozio di prova e controllare che la conversione per visitatore restasse al 20%. Ho eseguito la query. Il risultato è rimasto al 20%, come previsto.
+
+Per scrupolo ho contato le righe. La sessione che avrebbe dovuto mettere alla prova l'assistente non era mai esistita.
+
+È una piccola storia di SQL e di quanto sia utile poter sbagliare in un notebook prima di accendere il resto dell'infrastruttura.
+
+**Un test che passa dopo una modifica prova qualcosa solo se hai verificato che la modifica sia avvenuta: prima si contano le righe, poi si legge il KPI.**
+
+Scenario costruito: i 150 eventi del negozio di prova di Bottega 17 sono inventati e servono a questa lezione.
+
+## ClickHouse senza un servizio da amministrare
+
+[chDB](https://clickhouse.com/docs/chdb) esegue il motore di ClickHouse dentro il processo Python. Posso leggere un file Parquet sul portatile, scrivere le query nel dialetto che userò sul server e tenere nello stesso posto i dati, il risultato che mi aspetto e il codice che lo controlla.
+
+Per questo esercizio bastano Python 3.12 e un file Parquet con i 150 eventi sintetici del negozio. Se usi già Jupyter, scegli lo stesso ambiente Python per il kernel del notebook.
+
+```bash
+python -m pip install chdb
+```
+
+La prova descritta qui usa chDB 4.5.1, che incorpora il motore ClickHouse 26.11.1.1. Puoi controllare la tua versione mentre apri una [sessione temporanea](https://clickhouse.com/docs/chdb/getting-started).
+
+```python
+from chdb import session
+
+s = session.Session()
+print(s.query("SELECT version()", "TSV"))
+s.query("""
+    CREATE VIEW eventi AS
+    SELECT * FROM file('eventi.parquet', Parquet)
+""")
+```
+
+Ho scelto una vista per dare un nome corto al file. Ogni volta che scriviamo `FROM eventi`, ClickHouse sa dove andare a leggere. Il Parquet originale resta intatto.
+
+## Prima di misurare la conversione, contiamo le cose
+
+Questa è la prima query che lancerei su un file ricevuto da un collega.
+
+```sql
+SELECT tipo, count() AS righe,
+       uniqExact(event_id) AS identificativi
+FROM eventi
+GROUP BY tipo
+ORDER BY tipo;
+```
+
+Nel campione ci sono 25 righe di ordine e 125 di visita. I rispettivi identificativi sono 25 e 125. Un controllo analogo verifica l'unicità sull'intero file e che ogni ordine abbia una visita con la stessa coppia di utente e sessione.
+
+Questi controlli rendono leggibile il test. Se domani cambia il tracciamento e una visita genera tre eventi, voglio accorgermene prima di passare il pomeriggio a discutere con il modello.
+
+Per l'ordine medio, ad esempio, conosco il risultato senza interrogare ClickHouse. Venti ordini da 40 euro e cinque da 80 fanno 1.200 euro. Divisi per 25 danno 48 euro. Conservo **48** tra i valori attesi del test.
+
+```python
+import json
+from pathlib import Path
+
+test = json.loads(Path("kpi.json").read_text())
+for caso in test:
+    valore = float(str(s.query(caso["sql"], "TSV")))
+    assert valore == caso["atteso"], (caso["id"], valore)
+```
+
+Qui confronto direttamente valori interi o percentuali già arrotondate come stabilito nel test. Su importi frazionari userei centesimi interi o decimali con regole esplicite. Un test sull'arrotondamento è utile soltanto se abbiamo deciso chi deve arrotondare e quando.
+
+## La visita che mi ha fatto perdere tempo
+
+Volevo copiare l'evento `E100`, assegnargli l'identificativo `E151` e aprire una nuova sessione per lo stesso utente. Ridotto al minimo, il problema che ho incontrato era questo.
+
+```sql
+SELECT * REPLACE('E151' AS event_id)
+FROM eventi
+WHERE event_id = 'E100';
+```
+
+Sul motore del laboratorio, con `prefer_column_name_to_alias = 0`, il risultato è **zero righe**. Guarda la parola `event_id`. Nella stessa query indica il nome originale della colonna e il nome che ho dato all'espressione sostitutiva.
+
+ClickHouse rende gli [alias visibili in più punti della query](https://clickhouse.com/docs/reference/syntax). In questa configurazione il filtro finisce per confrontare il valore sostitutivo con quello che sto cercando. È come chiedere se `E151` sia uguale a `E100`.
+
+Per togliere l'ambiguità posso qualificare la colonna nel filtro con `e.event_id` dopo aver chiamato la tabella `eventi AS e`. Nel test ho preferito rendere visibili i due passaggi. Seleziono la riga, poi cambio i campi.
+
+```sql
+SELECT * REPLACE(
+    'E151' AS event_id,
+    toInt64(126) AS sid
+)
+FROM (
+    SELECT * FROM eventi WHERE event_id = 'E100'
+);
+```
+
+Ora c'è una riga. Aggiungendola con `UNION ALL` ottengo 151 eventi e 126 sessioni. La conversione per visitatore resta al 20%. Quella per sessione scende dal 16% al 15,87%.
+
+Lo stesso 20% all'inizio di questa storia era una prova inutile. Adesso significa qualcosa, perché ho verificato che il mondo intorno alla formula è cambiato davvero.
+
+## Il test che lascerei a chi arriva dopo
+
+Nel notebook ho aggiunto anche una giornata vuota. Nessuna visita significa che il rapporto non è definito. Se Ada mi rispondesse «conversione zero», le chiederei di distinguere un giorno senza visite da un giorno in cui nessun visitatore ha acquistato. Sono due telefonate diverse. Una va a chi controlla la raccolta dei dati, l'altra a chi gestisce il negozio.
+
+Prima di chiudere il notebook esegui `s.close()`. La sessione temporanea viene eliminata e il laboratorio si può ricostruire da capo. Per verificare autorizzazioni, concorrenza o tempi di rete servirà ancora l'ambiente in cui verrà usato il servizio.
+
+A chi apre una modifica al progetto chiederei di allegare, insieme alla nuova query, un piccolo esempio che faccia fallire quella vecchia. È la parte che mi aiuta di più a capire cosa stiamo correggendo. Nel mio caso è bastata una persona che tornava a visitare il negozio.
+
+## Una tabella dei controlli da eseguire prima del KPI
+
+Prima di calcolare una conversione conviene scrivere, accanto alla query, il valore che ci si aspetta. Nel negozio di prova i controlli minimi sono quattro, e ciascuno si risponde con una sola query.
+
+| Controllo | Che cosa si misura | Valore atteso a mano |
+|---|---|---|
+| Righe totali | `count()` su tutto il file | 150 righe |
+| Identificativi unici | `uniqExact(event_id)` | 150 identificativi |
+| Ordini | righe con `tipo = 'ordine'` | 25 ordini |
+| Visite | righe con `tipo = 'visita'` | 125 visite |
+| Ordine medio | somma degli importi diviso gli ordini | 48 euro |
+
+La tabella ha un ruolo preciso: ogni riga è una domanda a cui so già rispondere. Se `count()` restituisce 149, non ho ancora un problema di KPI, ho un problema di file. Separare i due piani evita di discutere per ore una formula corretta applicata a dati sbagliati.
+
+Un controllo ulteriore, spesso dimenticato, riguarda la coerenza tra le tabelle: ogni ordine deve avere almeno una visita con la stessa coppia di utente e sessione. Con un anti-join si contano gli ordini orfani. Nel campione devono essere 0.
+
+```sql
+SELECT count() AS ordini_senza_visita
+FROM eventi AS o
+LEFT ANTI JOIN eventi AS v
+  ON v.uid = o.uid AND v.sid = o.sid AND v.tipo = 'visita'
+WHERE o.tipo = 'ordine';
+```
+
+Se il risultato è diverso da zero, il tracciamento ha perso una visita oppure l'ordine è arrivato da un canale che non passa dal sito. In entrambi i casi la conversione per sessione sovrastima il negozio, perché alcuni acquisti non hanno un denominatore.
+
+## Il calcolo a mano della riga aggiunta
+
+Il caso di `E151` si può prevedere con carta e penna. Prima dell'aggiunta ci sono 100 visitatori, 125 sessioni e 20 acquirenti. La conversione per visitatore è 20 / 100 = 20%. Quella per sessione è 20 / 125 = 16%.
+
+Dopo l'aggiunta di una visita con una nuova sessione per un utente già presente, le righe passano da 150 a 151 e le sessioni da 125 a 126. I visitatori restano 100, perché l'utente esisteva già, e gli acquirenti restano 20. La conversione per visitatore resta 20 / 100 = 20%. Quella per sessione diventa 20 / 126 = 15,87%, con un calo di 0,13 punti percentuali.
+
+Questo è il punto che rende la prova utile. Un'aggiunta riuscita sposta una metrica e ne lascia ferma un'altra, ed è proprio la combinazione prevista a dimostrare che la riga esiste. Se avessi guardato soltanto la conversione per visitatore, il 20% sarebbe uscito identico con la riga persa e con la riga aggiunta, e il test non avrebbe distinto i due casi.
+
+In generale, per ogni modifica ai dati di prova vale scrivere due liste prima di eseguire: quali metriche devono muoversi e di quanto, quali devono restare ferme. Poi si esegue e si confronta con la lista, non con l'impressione.
+
+## Dove chDB smette di essere una prova valida
+
+chDB riproduce il motore, non l'ambiente. Questo ha tre conseguenze pratiche.
+
+Primo, le versioni. Il motore incorporato nel pacchetto può essere più nuovo o più vecchio di quello del servizio dove girerà la query. Una funzione comparsa in 26.11 funziona nel notebook e fallisce su un server 25.x. La versione stampata da `SELECT version()` va annotata accanto al risultato del test.
+
+Secondo, le impostazioni. Il comportamento dell'alias in `REPLACE` dipende da `prefer_column_name_to_alias`, e il valore di default può cambiare fra versioni e profili. Nel caso descritto ho dichiarato l'impostazione in modo esplicito, perché un risultato che dipende da un default non dichiarato non è riproducibile da un collega.
+
+Terzo, la scala. Su 150 righe qualsiasi piano di esecuzione è istantaneo. Tempi, uso della memoria e comportamento di una query su centinaia di milioni di righe restano da misurare dove vive il servizio. Il notebook risponde alla domanda «il risultato è giusto», non alla domanda «sarà abbastanza veloce».
+
+Un esempio con numeri: su 150 righe una query che legge l'intero file impiega pochi millisecondi, e lo stesso piano su 300 milioni di righe lavora su due milioni di volte i dati. Il rapporto fra le due scale è 300.000.000 / 150 = 2.000.000, e nessuna estrapolazione lineare dal notebook è credibile, perché cambiano cache, compressione e parallelismo.
+
+C'è poi una ragione più sottile per cui il notebook non basta. Un dato di prova scritto a mano rispecchia le idee di chi lo scrive: contiene i casi che ho immaginato e nessuno dei casi che non ho immaginato. Il file di produzione contiene utenti con cookie scaduti, ordini ripetuti dopo un errore di rete e sessioni che attraversano la mezzanotte. Per questo il laboratorio serve a fissare la logica, e i dati reali servono a scoprire quali ipotesi della logica erano ingenue.
+
+Una regola semplice: il laboratorio decide la correttezza logica, l'ambiente reale decide prestazioni, permessi e concorrenza. Chi consegna una query con la sola prova del notebook ha verificato metà del lavoro.
+
+## Domande di verifica
+
+1. Perché la conversione per visitatore al 20% non bastava a dimostrare che la sessione fosse stata aggiunta?
+
+<details>
+<summary>Risposta</summary>
+
+L'utente della nuova visita era già fra i 100 visitatori, quindi il denominatore per visitatore non cambia. L'aggiunta riuscita sposta soltanto la conversione per sessione, da 20 / 125 = 16% a 20 / 126 = 15,87%. Con la riga persa, il 20% sarebbe identico. Per distinguere i due casi serve contare le righe, 150 contro 151.
+
+</details>
+
+2. Perché `SELECT * REPLACE('E151' AS event_id) ... WHERE event_id = 'E100'` restituisce zero righe nella configurazione descritta, e come si toglie l'ambiguità?
+
+<details>
+<summary>Risposta</summary>
+
+Il nome `event_id` nel filtro viene risolto come alias dell'espressione sostitutiva, quindi la condizione confronta `E151` con `E100` e non trova nulla. Si toglie l'ambiguità separando i passaggi: una sottoquery seleziona la riga con il filtro sulla colonna originale, la query esterna applica `REPLACE`.
+
+</details>
+
+3. Come distinguerebbe, nella risposta di Ada, un giorno senza visite da un giorno in cui nessun visitatore ha acquistato?
+
+<details>
+<summary>Risposta</summary>
+
+Nel primo caso il denominatore è zero e il rapporto non è definito, quindi la risposta corretta è «non calcolabile». Nel secondo il denominatore è positivo e il numeratore è zero, quindi la conversione è 0%. Il primo caso rimanda a chi controlla la raccolta dei dati, il secondo a chi gestisce il negozio.
+
+</details>
+
+4. Quali due cose vanno annotate accanto al risultato di un test eseguito con chDB?
+
+<details>
+<summary>Risposta</summary>
+
+La versione del motore, ricavata con `SELECT version()`, e le impostazioni che influenzano il risultato, come `prefer_column_name_to_alias`. Senza queste due informazioni un collega non può riprodurre il risultato né sapere se vale anche sul server.
+
+</details>
+
+Su GinnyTech puoi anche [studiare il funzionamento di ClickHouse](https://ginnytech.it/course/real-time-analytics/).

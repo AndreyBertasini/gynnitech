@@ -1,0 +1,206 @@
+---
+title: "Perché nel RAG ibrido con ClickHouse una sigla può battere un embedding"
+description: "Con sei schede tecniche, un indice testuale ClickHouse e cinque vettori leggibili si vede dove la ricerca per parole, quella vettoriale e la fusione RRF scelgono la scheda giusta per una domanda sul codice 241."
+module: "Modulo 20: AI assistita per il lavoro sui dati"
+order: 16
+category: AI Data Work
+difficulty: avanzato
+duration: 30 min
+prerequisites:
+  - ai-data-workflows/hnsw-ricerca-vettoriale-clickhouse-quando-serve
+learningObjectives:
+  - Confrontare ricerca testuale, ricerca vettoriale e fusione RRF su domande con codici esatti e domande di significato
+  - Costruire un piccolo insieme di schede con risposte attese scritte prima di interrogare il sistema
+  - Controllare che la fonte citata contenga davvero l'affermazione che sostiene
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+«La memoria della query è riportata nel log.»
+
+Risposta corretta. Peccato che la domanda fosse «Perché la query esaurisce la memoria?».
+
+C'è una forma di cortesia molto diffusa negli assistenti AI. Riprendono quasi tutte le parole che hai usato, le mettono in ordine e ti restituiscono una frase alla quale è difficile dare torto. Dopo averla letta sei esattamente al punto di prima.
+
+Nel laboratorio di Bottega 17 la frase arriva da una scheda tecnica che Ada ha effettivamente trovato. Per capire dove si è persa la domanda, stavolta possiamo lasciare spento il modello.
+
+**Per un codice esatto conta la parola, per una domanda di significato conta il senso, e la fusione delle due classifiche premia l'accordo, non la risposta giusta.**
+
+Scenario costruito: le sei schede, i vettori a cinque coordinate e le tre domande sono inventati per questa lezione e servono a leggere i punteggi uno per uno.
+
+## Prima di far scrivere la risposta, guardiamo cosa le diamo da leggere
+
+Il meccanismo che ci interessa si chiama RAG, da *retrieval-augmented generation*. Quando fai una domanda, l'applicazione cerca alcuni passaggi nei documenti e li consegna al modello insieme alla richiesta. Il modello prova a rispondere usando quel materiale.
+
+Se il manuale giusto resta fuori dai passaggi selezionati, anche un modello prudente ha poche possibilità di esserti utile. Parto quindi dal lavoro del bibliotecario. Gli consegno sei schede create apposta per questo esperimento.
+
+| Scheda | Contenuto                                                    |
+| ------ | ------------------------------------------------------------ |
+| D1     | 241 MEMORY_LIMIT_EXCEEDED. Limite di RAM superato.           |
+| D2     | Molti gruppi distinti in GROUP BY occupano RAM. Verifica quanti sono. |
+| D3     | MergeTree. In CREATE TABLE scegli ORDER BY in base ai filtri ricorrenti. |
+| D4     | Errore di sintassi. Controlla le parentesi.                  |
+| D5     | Il log della query registra il picco di memoria.             |
+| D6     | Una tabella di appoggio conserva i risultati.                |
+
+Prima di interrogare il sistema ho scritto che cosa considererei utile. Per «Errore 241» voglio D1. Per una possibile spiegazione dell'esaurimento di memoria scelgo D2. Per «Come si configura MergeTree?» scelgo D3. È una valutazione editoriale dichiarata. Un tecnico che cerca soltanto dove misurare il picco preferirebbe giustamente D5.
+
+## La ricerca per parole ha un talento particolare
+
+Quando copio il codice di un errore, voglio che il motore prenda sul serio ogni cifra. Se incollo `241` e il risultato parla del `214`, la somiglianza tra le due pagine mi interessa pochissimo.
+
+ClickHouse offre un [indice testuale](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/textindexes) che collega i termini alle righe in cui compaiono. Nell'esperimento salvo il corpo delle schede in minuscolo e definisco l'indice in questo modo.
+
+```sql
+CREATE TABLE schede (
+    id String,
+    corpo String,
+    v Array(Float32),
+    INDEX parole corpo TYPE text(tokenizer=splitByNonAlpha)
+) ENGINE=MergeTree ORDER BY id;
+```
+
+```sql
+SELECT id, corpo
+FROM schede
+WHERE hasAllTokens(corpo, ['241']);
+```
+
+Ottengo D1. Per un identificativo strutturato, se dispongo già di un campo `error_code`, la mia prima scelta è ancora più semplice, `WHERE error_code = 241`. Conviene anche controllare come il tokenizer spezza le sigle con trattini o underscore. Un identificatore che agli occhi di una persona è una parola sola può diventare più termini nell'indice.
+
+Sulla seconda domanda la stessa precisione mi tradisce. D2 usa «RAM» e «gruppi». D5 contiene proprio «query» e «memoria». Chi cerca le parole sceglie D5.
+
+## Costruiamo un embedding che si può leggere
+
+Un embedding rappresenta un testo con un vettore di numeri. In un sistema reale quei numeri vengono spesso calcolati da un modello addestrato. Per le sei schede ho scelto cinque caratteristiche a mano, così possiamo vedere esattamente cosa si perde.
+
+Le cinque coordinate indicano un errore, la memoria, una possibile causa di esaurimento, la configurazione di una tabella e la misurazione. Un piccolo dizionario associa «RAM» e «memoria» alla stessa coordinata. «Esaurisce» e «gruppi» attivano quella della causa. Ho volutamente lasciato fuori i codici numerici.
+
+«Errore 241» diventa `[1, 0, 0, 0, 0]`. La scheda sulle parentesi ha lo stesso vettore. Quella sul limite della RAM attiva anche la seconda coordinata. Con la distanza del coseno vince D4. Abbiamo appena insegnato al motore a dimenticare l'unica parte della domanda che ci interessava davvero.
+
+Questi vettori didattici ci permettono di ispezionare l'errore. Per giudicare un modello di embedding commerciale servirebbe ripetere la prova con quel modello, un archivio più grande e domande raccolte dagli utenti.
+
+## Due classifiche insieme possono sbagliare con più convinzione
+
+Per la lista testuale conto quanti termini della domanda compaiono in ogni scheda, escluse alcune parole comuni. A parità scelgo l'identificativo più basso. Per «Errore 241», D1 e D4 trovano una parola a testa. La vittoria del testo dipende quindi dall'ordine delle schede.
+
+Per la ricerca ibrida conservo i primi tre risultati di ciascun metodo. Favorisco un codice numerico esatto, quando c'è. Per il resto sommo i contributi assegnati dalle due classifiche con il metodo *Reciprocal Rank Fusion*. Un documento in posizione `r` guadagna `1 / (60 + r)` per ciascuna lista in cui compare.
+
+Ecco la prima scheda di ogni classifica ottenuta con chDB.
+
+| Domanda                               | Testo | Vettori | Ibrida | Atteso |
+| ------------------------------------- | ----- | ------- | ------ | ------ |
+| Errore 241                            | D1    | D4      | D1     | D1     |
+| Perché la query esaurisce la memoria? | D5    | D2      | D5     | D2     |
+| Come si configura MergeTree?          | D3    | D3      | D3     | D3     |
+
+Tutti e tre i metodi indovinano due volte su tre. La parte interessante è la seconda riga. D5 arriva prima per il testo e terza per i vettori. Raccoglie `1/61 + 1/63`. D2 vince la ricerca vettoriale, ma è assente da quella testuale. Raccoglie soltanto `1/61`.
+
+L'accordo fra i due motori ha premiato una pagina che descrive il sintomo. La pagina che propone una causa è seconda. Se passiamo ad Ada i primi due risultati ibridi, la scheda attesa entra nel contesto in **tre casi su tre**. Qui conviene leggere anche la seconda scheda.
+
+## C'è ancora da controllare la citazione
+
+Ho scritto tre risposte di prova. Due citano la scheda corretta. Nella terza ho inserito apposta questo errore.
+
+> Verifica quanti gruppi distinti mantiene GROUP BY. Fonte D5.
+
+Il consiglio è sensato, la fonte è sbagliata. Aprendo D5 si trova come osservare la memoria. L'ipotesi sui gruppi è in D2. Un controllo che verifica soltanto se l'assistente ha aggiunto una citazione promuoverebbe la risposta.
+
+Ad Ada chiederei un passo in più. «Il [codice 241](https://clickhouse.com/blog/clickhouse-release-26-10) indica che è stato superato un limite di memoria. Se la query aggrega molti gruppi, una possibilità è che gli stati di aggregazione occupino troppa RAM. Mi fai vedere la query?»
+
+Mi piace la domanda finale. Con sei schede sul tavolo possiamo spiegare il significato di un errore e proporre una verifica. Per attribuirgli una causa precisa ci manca ancora la cosa più interessante da leggere. La query che si è fermata.
+
+## Il punteggio RRF calcolato a mano
+
+La seconda riga della tabella è il punto in cui la fusione sbaglia, e conviene capire perché con i numeri. Il metodo assegna a un documento in posizione r il punteggio 1 / (60 + r) per ogni lista in cui compare, e somma i contributi.
+
+Per la domanda sulla memoria, D5 è prima nella lista testuale e terza in quella vettoriale. Il suo punteggio è 1/61 + 1/63 = 0,01639 + 0,01587 = 0,03227. D2 è prima nella lista vettoriale e assente da quella testuale, perché non condivide nessuna parola con la domanda. Il suo punteggio è 1/61 = 0,01639. Il rapporto fra i due è 0,03227 / 0,01639, cioè circa 1,97.
+
+Il punto non è che la formula sia sbagliata. Con il parametro 60, un documento presente in due liste vale poco meno del doppio di uno presente in una sola lista, qualunque sia la posizione. L'accordo pesa più della posizione. Se D2 fosse stata seconda anche nella classifica testuale, avrebbe avuto 1/61 + 1/62 = 0,03252 e avrebbe superato D5 per 0,00026. Un margine così piccolo spiega perché l'ordine finale non va letto come una verità: due liste corte e una differenza di una posizione bastano a ribaltarlo.
+
+Abbassare il parametro cambia i pesi ma non il problema. Con 1 al posto di 60, D5 vale 1/2 + 1/4 = 0,75 e D2 vale 1/2 = 0,5, un rapporto di 1,5. La posizione conta di più, l'accordo resta determinante. Il parametro si regola su un insieme di domande con la risposta attesa scritta prima, non per intuizione.
+
+```python
+def rrf(*liste, k=60):
+    punti = {}
+    for lista in liste:
+        for rango, doc in enumerate(lista, start=1):
+            punti[doc] = punti.get(doc, 0) + 1 / (k + rango)
+    return sorted(punti.items(), key=lambda x: -x[1])
+
+print(rrf(["D5"], ["D2", "D3", "D5"]))
+```
+
+La stampa riporta D5 con 0,0323 e D2 con 0,0164, gli stessi numeri del calcolo a mano. Una funzione di venti righe che si può verificare con una calcolatrice vale più di una libreria che nessuno ha mai aperto.
+
+## Perché la scheda attesa deve entrare nel contesto, non vincere
+
+Per Ada la domanda utile non è se la scheda giusta sia prima, ma se sia fra quelle consegnate al modello. Con il contesto limitato ai primi due risultati, D2 entra nella seconda domanda perché è seconda nella fusione con 0,0164, subito dopo D5.
+
+Questo suggerisce una metrica più onesta della posizione: la percentuale di domande in cui la scheda attesa compare fra i primi k documenti consegnati. Nel laboratorio, con k = 2, la scheda attesa è presente in 3 domande su 3. Con k = 1 sarebbe presente in 2 domande su 3, perché la seconda domanda perde D2.
+
+La differenza fra le due metriche ha un costo concreto. Passare due schede invece di una aggiunge testo al prompt e quindi token da pagare e da leggere. Se ogni scheda pesa circa 40 token, il secondo documento costa 40 token a ogni richiesta, e su 10.000 richieste al giorno sono 400.000 token. Il costo si confronta con il guadagno di una domanda su tre che prima restava senza la scheda giusta.
+
+## Controllare che la fonte citata sostenga la frase
+
+Il controllo più economico sulla citazione è lessicale. Si prende l'affermazione, si tolgono le parole brevi e si contano quelle presenti nella scheda indicata. Con una soglia di due parole la verifica è grossolana ma intercetta l'errore del laboratorio.
+
+```python
+schede = {
+    "D2": "molti gruppi distinti in group by occupano ram verifica quanti sono",
+    "D5": "il log della query registra il picco di memoria",
+}
+
+def fonte_ok(frase, scheda, minimo=2):
+    parole = {p for p in frase.lower().split() if len(p) > 3}
+    return len(parole & set(schede[scheda].split())) >= minimo
+
+frase = "Verifica quanti gruppi distinti mantiene group by"
+print(fonte_ok(frase, "D5"), fonte_ok(frase, "D2"))
+```
+
+L'esecuzione stampa `False True`: la frase non è sostenuta da D5 e lo è da D2. Il controllo non capisce il significato e sbaglia in due modi prevedibili. Una parafrasi senza parole in comune non passa, e una frase che riusa parole generiche può passare senza essere sostenuta. Per questo resta un filtro di primo livello: manda a una lettura umana le citazioni dubbie, non sostituisce la lettura.
+
+Il valore del filtro sta nel fatto che è deterministico. Se domani cambia il modello o il prompt, lo stesso insieme di risposte produce gli stessi verdetti e un peggioramento si vede come un numero che scende.
+
+## Domande di verifica
+
+1. Perché, per «Errore 241», i vettori scelti a mano sceglierebbero D4 invece di D1?
+
+<details>
+<summary>Risposta</summary>
+
+Perché nei vettori didattici i codici numerici sono stati lasciati fuori. «Errore 241» diventa `[1, 0, 0, 0, 0]`, identico al vettore della scheda sulle parentesi, e a parità di distanza vince D4. La cifra 241, l'unica parte che distingue D1, non è rappresentata.
+
+</details>
+
+2. Perché nella seconda domanda la fusione RRF mette D5 prima di D2, e come si accorge un lettore che serve la seconda scheda?
+
+<details>
+<summary>Risposta</summary>
+
+D5 compare in entrambe le liste e vale 1/61 + 1/63 = 0,0323, D2 compare solo in quella vettoriale e vale 1/61 = 0,0164. Il punteggio premia l'accordo. Il lettore se ne accorge guardando la lista dei primi due risultati e confrontando con la risposta attesa scritta prima: D2 è lì, in seconda posizione.
+
+</details>
+
+3. Che cosa non verifica un controllo che accerta soltanto la presenza di una citazione?
+
+<details>
+<summary>Risposta</summary>
+
+Non verifica che la scheda citata contenga davvero l'affermazione. Nella risposta di prova la fonte era D5, mentre l'ipotesi sui gruppi distinti è in D2, e un controllo sulla sola presenza avrebbe promosso la risposta.
+
+</details>
+
+4. Con k = 2 e k = 1, in quante domande su 3 la scheda attesa è tra quelle consegnate al modello, e quanto costa il secondo documento?
+
+<details>
+<summary>Risposta</summary>
+
+Con k = 2 la scheda attesa è presente in 3 domande su 3, con k = 1 in 2 su 3, perché nella seconda domanda D2 è seconda. Con circa 40 token per scheda, il secondo documento costa 40 token a richiesta, 400.000 token su 10.000 richieste.
+
+</details>
+
+Su GinnyTech puoi anche [collegare un agente AI ai dati](https://ginnytech.it/course/agentic-ai-data-workflows/).
