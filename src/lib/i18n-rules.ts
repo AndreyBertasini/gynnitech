@@ -36,5 +36,8 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/clickhouse/ottimizzazione/', en: '/en/clickhouse/tuning/', source: 'src/pages/en/clickhouse/tuning.astro' },
   { it: '/clickhouse/cloud/', en: '/en/clickhouse/cloud/', source: 'src/pages/en/clickhouse/cloud.astro' },
   { it: '/clickhouse/formazione/', en: '/en/clickhouse/training/', source: 'src/pages/en/clickhouse/training.astro' },
+  { it: '/clickhouse/health-check/', en: '/en/clickhouse/health-check/', source: 'src/pages/en/clickhouse/health-check.astro' },
+  { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/', source: 'src/pages/en/clickhouse/cost-calculator.astro' },
+  { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/', source: 'src/pages/en/clickhouse/benchmark.astro' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/', source: 'src/pages/en/clickhouse/faq.astro' },
 ];

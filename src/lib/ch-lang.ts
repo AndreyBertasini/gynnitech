@@ -144,6 +144,33 @@ export const CH_EN_PAGES: ChPage[] = [
     'service',
   ),
   enPage(
+    '/en/clickhouse/health-check/',
+    'src/pages/en/clickhouse/health-check.astro',
+    'Health check',
+    'Free ClickHouse Health Check (local)',
+    'Read-only SQL scripts and in-browser analysis to diagnose a ClickHouse cluster: parts, merges, compression, slow queries. No data leaves your computer.',
+    'Free ClickHouse Health Check',
+    'tool',
+  ),
+  enPage(
+    '/en/clickhouse/cost-calculator/',
+    'src/pages/en/clickhouse/cost-calculator.astro',
+    'Costs',
+    'ClickHouse costs: calculator with explicit assumptions',
+    'ClickHouse cost calculator with explicit assumptions and uncertainty ranges: volume, compression, replicas, storage and compute, Cloud and self-hosted scenarios.',
+    'How much does ClickHouse cost: a calculator with explicit assumptions',
+    'tool',
+  ),
+  enPage(
+    '/en/clickhouse/benchmark/',
+    'src/pages/en/clickhouse/benchmark.astro',
+    'Benchmark',
+    'Reproducible ClickHouse benchmarks | GinnyTech',
+    'Reproducible ClickHouse benchmarks: synthetic data, declared SQL, version and hardware, measured results. What the ordering proves and what it does not.',
+    'Reproducible ClickHouse benchmarks',
+    'tool',
+  ),
+  enPage(
     '/en/clickhouse/faq/',
     'src/pages/en/clickhouse/faq.astro',
     'FAQ',
@@ -164,6 +191,9 @@ export const CH_EN_PAIRS: Array<{ it: string; en: string }> = [
   { it: '/clickhouse/ottimizzazione/', en: '/en/clickhouse/tuning/' },
   { it: '/clickhouse/cloud/', en: '/en/clickhouse/cloud/' },
   { it: '/clickhouse/formazione/', en: '/en/clickhouse/training/' },
+  { it: '/clickhouse/health-check/', en: '/en/clickhouse/health-check/' },
+  { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/' },
+  { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/' },
 ];
 
@@ -253,9 +283,9 @@ export const chRelatedEn: Array<{ path: string; label: string }> = [
   { path: '/en/clickhouse/tuning/', label: 'Tuning' },
   { path: '/en/clickhouse/cloud/', label: 'ClickHouse Cloud' },
   { path: '/en/clickhouse/training/', label: 'Training' },
-  { path: '/clickhouse/health-check/', label: 'Health check (Italian)' },
-  { path: '/clickhouse/costi/', label: 'Cost calculator (Italian)' },
-  { path: '/clickhouse/benchmark/', label: 'Benchmarks (Italian)' },
+  { path: '/en/clickhouse/health-check/', label: 'Health check' },
+  { path: '/en/clickhouse/cost-calculator/', label: 'Cost calculator' },
+  { path: '/en/clickhouse/benchmark/', label: 'Benchmarks' },
   { path: '/en/clickhouse/faq/', label: 'FAQ' },
 ];
 

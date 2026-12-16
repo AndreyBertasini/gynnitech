@@ -6,6 +6,9 @@
  */
 export type Severity = 'critico' | 'attenzione' | 'info';
 
+/** Lingua dei testi del report. Gli identificatori (severity, area) restano uguali nelle due lingue. */
+export type HealthLang = 'it' | 'en';
+
 export type Finding = {
   severity: Severity;
   area: 'parti' | 'partizioni' | 'compressione' | 'merge' | 'mutazioni' | 'query' | 'input';
@@ -78,20 +81,28 @@ const recognisedRows = (rows: Row[]) =>
  */
 export const hasRecognisedData = (text: string): boolean => recognisedRows(parseRows(text).rows).length > 0;
 
-export const analyze = (text: string): Finding[] => {
+export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
+  const L = (it: string, en: string) => (lang === 'en' ? en : it);
   const { rows, skipped } = parseRows(text);
   const out: Finding[] = [];
   const T = THRESHOLDS;
   const recognised = recognisedRows(rows);
+  const nf = lang === 'en' ? 'en-GB' : 'it-IT';
 
   if (recognised.length === 0) {
     return [
       {
         severity: 'info',
         area: 'input',
-        title: 'Nessun dato riconosciuto',
-        detail: 'Servono righe JSON (una per riga) prodotte dalle query dello script, ognuna con il campo "section".',
-        action: 'Esegui le quattro query di clickhouse-health-check.sql e incolla l\'output completo.',
+        title: L('Nessun dato riconosciuto', 'No recognised data'),
+        detail: L(
+          'Servono righe JSON (una per riga) prodotte dalle query dello script, ognuna con il campo "section".',
+          'You need JSON rows (one per line) produced by the script queries, each with the "section" field.',
+        ),
+        action: L(
+          'Esegui le quattro query di clickhouse-health-check.sql e incolla l\'output completo.',
+          'Run the four queries in clickhouse-health-check.sql and paste the complete output.',
+        ),
       },
     ];
   }
@@ -99,9 +110,12 @@ export const analyze = (text: string): Finding[] => {
     out.push({
       severity: 'info',
       area: 'input',
-      title: `${skipped} righe ignorate`,
-      detail: 'Alcune righe non erano JSON valido (intestazioni, messaggi del client, output troncato).',
-      action: 'Controlla di aver incollato l\'output in formato JSONEachRow.',
+      title: L(`${skipped} righe ignorate`, `${skipped} lines ignored`),
+      detail: L(
+        'Alcune righe non erano JSON valido (intestazioni, messaggi del client, output troncato).',
+        'Some lines were not valid JSON (headers, client messages, truncated output).',
+      ),
+      action: L('Controlla di aver incollato l\'output in formato JSONEachRow.', 'Check that you pasted the output in JSONEachRow format.'),
     });
   }
 
@@ -117,36 +131,63 @@ export const analyze = (text: string): Finding[] => {
       out.push({
         severity: maxParts >= T.partsPerPartitionCritical ? 'critico' : 'attenzione',
         area: 'parti',
-        title: `${name}: ${maxParts} parti attive nella partizione più affollata`,
-        detail: 'Molte parti attive nella stessa partizione indicano insert troppo piccoli o frequenti, oppure merge in ritardo. Oltre certi limiti il server rallenta o rifiuta le insert.',
-        action: 'Raggruppa le insert in lotti più grandi (o usa insert asincrone), poi controlla system.merges e il limite parts_to_throw_insert del tuo server.',
+        title: L(`${name}: ${maxParts} parti attive nella partizione più affollata`, `${name}: ${maxParts} active parts in the busiest partition`),
+        detail: L(
+          'Molte parti attive nella stessa partizione indicano insert troppo piccoli o frequenti, oppure merge in ritardo. Oltre certi limiti il server rallenta o rifiuta le insert.',
+          'Many active parts in the same partition point to inserts that are too small or too frequent, or to merges falling behind. Beyond certain limits the server slows down or rejects inserts.',
+        ),
+        action: L(
+          'Raggruppa le insert in lotti più grandi (o usa insert asincrone), poi controlla system.merges e il limite parts_to_throw_insert del tuo server.',
+          'Group inserts into larger batches (or use asynchronous inserts), then check system.merges and your server\'s parts_to_throw_insert limit.',
+        ),
       });
     }
     if (parts >= T.minPartsSmall && compressed / parts < T.smallPartBytes) {
       out.push({
         severity: 'attenzione',
         area: 'parti',
-        title: `${name}: parti molto piccole (media ${formatBytes(Math.round(compressed / parts))})`,
-        detail: `${parts} parti attive con dimensione media compressa sotto ${formatBytes(T.smallPartBytes)}: tipico di molte insert di poche righe.`,
-        action: 'Aumenta la dimensione dei lotti di insert; valuta async_insert se i client non possono raggrupparle.',
+        title: L(`${name}: parti molto piccole (media ${formatBytes(Math.round(compressed / parts))})`, `${name}: very small parts (average ${formatBytes(Math.round(compressed / parts))})`),
+        detail: L(
+          `${parts} parti attive con dimensione media compressa sotto ${formatBytes(T.smallPartBytes)}: tipico di molte insert di poche righe.`,
+          `${parts} active parts with an average compressed size below ${formatBytes(T.smallPartBytes)}: typical of many inserts of a few rows.`,
+        ),
+        action: L(
+          'Aumenta la dimensione dei lotti di insert; valuta async_insert se i client non possono raggrupparle.',
+          'Increase the insert batch size; consider async_insert if clients cannot group them.',
+        ),
       });
     }
     if (partitions >= T.partitionsWarn) {
       out.push({
         severity: partitions >= T.partitionsCritical ? 'critico' : 'attenzione',
         area: 'partizioni',
-        title: `${name}: ${partitions} partizioni`,
-        detail: 'Un partizionamento troppo fine moltiplica le parti e rende lenti i merge e le query che toccano più partizioni.',
-        action: 'Valuta una granularità più larga (per esempio mensile al posto di giornaliera) o nessun partizionamento; la chiave ORDER BY è di solito la leva più efficace.',
+        title: L(`${name}: ${partitions} partizioni`, `${name}: ${partitions} partitions`),
+        detail: L(
+          'Un partizionamento troppo fine moltiplica le parti e rende lenti i merge e le query che toccano più partizioni.',
+          'Partitioning that is too fine multiplies parts and slows down merges and queries that touch several partitions.',
+        ),
+        action: L(
+          'Valuta una granularità più larga (per esempio mensile al posto di giornaliera) o nessun partizionamento; la chiave ORDER BY è di solito la leva più efficace.',
+          'Consider a coarser granularity (for example monthly instead of daily) or no partitioning; the ORDER BY key is usually the most effective lever.',
+        ),
       });
     }
     if (compressed >= T.lowCompressionMinBytes && compressed > 0 && uncompressed / compressed < T.lowCompressionRatio) {
       out.push({
         severity: 'attenzione',
         area: 'compressione',
-        title: `${name}: compressione bassa (${(uncompressed / compressed).toFixed(1)}x su ${formatBytes(compressed)})`,
-        detail: 'Una tabella grande che comprime poco spesso ha tipi troppo larghi, stringhe ripetute senza LowCardinality, o dati già compressi (per esempio JSON o blob).',
-        action: 'Esamina system.columns per colonna: tipi più stretti, LowCardinality, codec (Delta/DoubleDelta per serie temporali, ZSTD per testo).',
+        title: L(
+          `${name}: compressione bassa (${(uncompressed / compressed).toFixed(1)}x su ${formatBytes(compressed)})`,
+          `${name}: low compression (${(uncompressed / compressed).toFixed(1)}x on ${formatBytes(compressed)})`,
+        ),
+        detail: L(
+          'Una tabella grande che comprime poco spesso ha tipi troppo larghi, stringhe ripetute senza LowCardinality, o dati già compressi (per esempio JSON o blob).',
+          'A large table that compresses poorly often has types that are too wide, repeated strings without LowCardinality, or already-compressed data (for example JSON or blobs).',
+        ),
+        action: L(
+          'Esamina system.columns per colonna: tipi più stretti, LowCardinality, codec (Delta/DoubleDelta per serie temporali, ZSTD per testo).',
+          'Inspect system.columns column by column: narrower types, LowCardinality, codecs (Delta/DoubleDelta for time series, ZSTD for text).',
+        ),
       });
     }
   }
@@ -156,9 +197,12 @@ export const analyze = (text: string): Finding[] => {
       out.push({
         severity: 'attenzione',
         area: 'merge',
-        title: `Merge in corso da ${Math.round(num(r.max_elapsed_seconds) / 60)} minuti`,
-        detail: 'Un merge molto lungo può essere normale su parti enormi, ma può anche segnalare disco o CPU saturi.',
-        action: 'Controlla system.merges (progress, bytes) e le risorse del nodo.',
+        title: L(`Merge in corso da ${Math.round(num(r.max_elapsed_seconds) / 60)} minuti`, `Merge running for ${Math.round(num(r.max_elapsed_seconds) / 60)} minutes`),
+        detail: L(
+          'Un merge molto lungo può essere normale su parti enormi, ma può anche segnalare disco o CPU saturi.',
+          'A very long merge can be normal on huge parts, but it can also signal a saturated disk or CPU.',
+        ),
+        action: L('Controlla system.merges (progress, bytes) e le risorse del nodo.', 'Check system.merges (progress, bytes) and the node\'s resources.'),
       });
     }
   }
@@ -168,18 +212,33 @@ export const analyze = (text: string): Finding[] => {
       out.push({
         severity: 'critico',
         area: 'mutazioni',
-        title: `${num(r.failing)} mutazioni con errori`,
-        detail: 'Una mutazione che fallisce resta in coda e può bloccare quelle successive.',
-        action: 'Leggi latest_fail_reason in system.mutations e correggi la causa, oppure annulla la mutazione con KILL MUTATION.',
+        title: L(`${num(r.failing)} mutazioni con errori`, `${num(r.failing)} failing ${num(r.failing) === 1 ? 'mutation' : 'mutations'}`),
+        detail: L(
+          'Una mutazione che fallisce resta in coda e può bloccare quelle successive.',
+          'A failing mutation stays in the queue and can block the ones after it.',
+        ),
+        action: L(
+          'Leggi latest_fail_reason in system.mutations e correggi la causa, oppure annulla la mutazione con KILL MUTATION.',
+          'Read latest_fail_reason in system.mutations and fix the cause, or cancel the mutation with KILL MUTATION.',
+        ),
       });
     }
     if (num(r.pending) > 0 && num(r.oldest_age_seconds) >= T.mutationOldSeconds) {
       out.push({
         severity: 'attenzione',
         area: 'mutazioni',
-        title: `${num(r.pending)} mutazioni in sospeso, la più vecchia da ${Math.round(num(r.oldest_age_seconds) / 60)} minuti`,
-        detail: 'Le mutazioni riscrivono intere parti: in coda a lungo sottraggono risorse ai merge.',
-        action: 'Verifica system.mutations e riduci l\'uso di ALTER ... UPDATE/DELETE su tabelle grandi.',
+        title: L(
+          `${num(r.pending)} mutazioni in sospeso, la più vecchia da ${Math.round(num(r.oldest_age_seconds) / 60)} minuti`,
+          `${num(r.pending)} pending ${num(r.pending) === 1 ? 'mutation' : 'mutations'}, the oldest for ${Math.round(num(r.oldest_age_seconds) / 60)} minutes`,
+        ),
+        detail: L(
+          'Le mutazioni riscrivono intere parti: in coda a lungo sottraggono risorse ai merge.',
+          'Mutations rewrite whole parts: left queued for long, they take resources away from merges.',
+        ),
+        action: L(
+          'Verifica system.mutations e riduci l\'uso di ALTER ... UPDATE/DELETE su tabelle grandi.',
+          'Check system.mutations and reduce the use of ALTER ... UPDATE/DELETE on large tables.',
+        ),
       });
     }
   }
@@ -195,27 +254,45 @@ export const analyze = (text: string): Finding[] => {
       out.push({
         severity: 'attenzione',
         area: 'query',
-        title: `Query ${hash}: p95 ${Math.round(p95)} ms su ${num(r.executions)} esecuzioni`,
-        detail: `Una delle query che leggono più byte${sample}.`,
-        action: 'Controlla con EXPLAIN indexes = 1 quanti granuli scarta la chiave primaria e se i filtri sono nel prefisso di ORDER BY.',
+        title: L(`Query ${hash}: p95 ${Math.round(p95)} ms su ${num(r.executions)} esecuzioni`, `Query ${hash}: p95 ${Math.round(p95)} ms over ${num(r.executions)} executions`),
+        detail: L(`Una delle query che leggono più byte${sample}.`, `One of the queries that read the most bytes${sample}.`),
+        action: L(
+          'Controlla con EXPLAIN indexes = 1 quanti granuli scarta la chiave primaria e se i filtri sono nel prefisso di ORDER BY.',
+          'Check with EXPLAIN indexes = 1 how many granules the primary key discards and whether the filters are in the ORDER BY prefix.',
+        ),
       });
     }
     if (mem >= T.queryMemoryBytes) {
       out.push({
         severity: 'attenzione',
         area: 'query',
-        title: `Query ${hash}: memoria massima ${formatBytes(mem)}`,
-        detail: `Possibili aggregazioni con cardinalità elevata o JOIN con il lato destro grande${sample}.`,
-        action: 'Riduci il lato destro del JOIN, filtra prima, valuta max_bytes_before_external_group_by.',
+        title: L(`Query ${hash}: memoria massima ${formatBytes(mem)}`, `Query ${hash}: peak memory ${formatBytes(mem)}`),
+        detail: L(
+          `Possibili aggregazioni con cardinalità elevata o JOIN con il lato destro grande${sample}.`,
+          `Possibly high-cardinality aggregations or JOINs with a large right-hand side${sample}.`,
+        ),
+        action: L(
+          'Riduci il lato destro del JOIN, filtra prima, valuta max_bytes_before_external_group_by.',
+          'Shrink the right-hand side of the JOIN, filter earlier, consider max_bytes_before_external_group_by.',
+        ),
       });
     }
     if (readRows / resultRows >= T.scanRatio && readRows > 0) {
       out.push({
         severity: 'info',
         area: 'query',
-        title: `Query ${hash}: legge ${Math.round(readRows / resultRows).toLocaleString('it-IT')} righe per ogni riga restituita`,
-        detail: `Un rapporto altissimo è normale per le aggregazioni, ma per query puntuali indica una scansione quasi completa${sample}.`,
-        action: 'Se la query è puntuale, porta il filtro nel prefisso di ORDER BY o aggiungi una proiezione.',
+        title: L(
+          `Query ${hash}: legge ${Math.round(readRows / resultRows).toLocaleString('it-IT')} righe per ogni riga restituita`,
+          `Query ${hash}: reads ${Math.round(readRows / resultRows).toLocaleString(nf)} rows for every row returned`,
+        ),
+        detail: L(
+          `Un rapporto altissimo è normale per le aggregazioni, ma per query puntuali indica una scansione quasi completa${sample}.`,
+          `A very high ratio is normal for aggregations, but for point queries it indicates an almost full scan${sample}.`,
+        ),
+        action: L(
+          'Se la query è puntuale, porta il filtro nel prefisso di ORDER BY o aggiungi una proiezione.',
+          'If the query is a point query, move the filter into the ORDER BY prefix or add a projection.',
+        ),
       });
     }
   }
@@ -224,9 +301,15 @@ export const analyze = (text: string): Finding[] => {
     out.push({
       severity: 'info',
       area: 'input',
-      title: 'Nessuna anomalia rispetto alle soglie dello strumento',
-      detail: 'Non significa che il cluster sia ottimale: lo strumento non vede i dati, la topologia né il carico di picco.',
-      action: 'Per una valutazione completa serve un audit con contesto (carico, SLA, costi).',
+      title: L('Nessuna anomalia rispetto alle soglie dello strumento', 'No anomalies against the tool\'s thresholds'),
+      detail: L(
+        'Non significa che il cluster sia ottimale: lo strumento non vede i dati, la topologia né il carico di picco.',
+        'This does not mean the cluster is optimal: the tool cannot see the data, the topology or the peak load.',
+      ),
+      action: L(
+        'Per una valutazione completa serve un audit con contesto (carico, SLA, costi).',
+        'A full assessment needs an audit with context (load, SLA, costs).',
+      ),
     });
   }
 
@@ -234,16 +317,26 @@ export const analyze = (text: string): Finding[] => {
   return out.sort((a, b) => order[a.severity] - order[b.severity]);
 };
 
-export const toMarkdownReport = (findings: Finding[], generatedOn: string): string => {
-  const lines = [
-    '# Report ClickHouse Health Check',
-    '',
-    `Generato il ${generatedOn} con lo strumento gratuito GinnyTech (https://ginnytech.it/clickhouse/health-check/).`,
-    'Le soglie sono euristiche dello strumento, non limiti di ClickHouse.',
-    '',
-  ];
+export const toMarkdownReport = (findings: Finding[], generatedOn: string, lang: HealthLang = 'it'): string => {
+  const en = lang === 'en';
+  const lines = en
+    ? [
+        '# ClickHouse Health Check report',
+        '',
+        `Generated on ${generatedOn} with the free GinnyTech tool (https://ginnytech.it/en/clickhouse/health-check/).`,
+        'The thresholds are heuristics of the tool, not ClickHouse limits.',
+        '',
+      ]
+    : [
+        '# Report ClickHouse Health Check',
+        '',
+        `Generato il ${generatedOn} con lo strumento gratuito GinnyTech (https://ginnytech.it/clickhouse/health-check/).`,
+        'Le soglie sono euristiche dello strumento, non limiti di ClickHouse.',
+        '',
+      ];
+  const sev: Record<Severity, string> = en ? { critico: 'CRITICAL', attenzione: 'WARNING', info: 'INFO' } : { critico: 'CRITICO', attenzione: 'ATTENZIONE', info: 'INFO' };
   for (const f of findings) {
-    lines.push(`## [${f.severity.toUpperCase()}] ${f.title}`, '', f.detail, '', `Azione: ${f.action}`, '');
+    lines.push(`## [${sev[f.severity]}] ${f.title}`, '', f.detail, '', `${en ? 'Action' : 'Azione'}: ${f.action}`, '');
   }
   return lines.join('\n');
 };
