@@ -12,6 +12,8 @@ import { execFileSync } from 'node:child_process';
 import { getCollection, type CollectionEntry } from 'astro:content';
 import { SITE_URL } from '../consts';
 import { getPublishedEnPosts } from './i18n-pages';
+import { getPublishedEnLessons } from './i18n-course';
+import { enCourseModulePath } from './i18n-rules';
 import { EN_STATIC_PAGES } from './i18n-rules';
 import { isLessonIndexable, isPostIndexable } from './indexability';
 import { glossaryTerms, termPath } from './glossary';
@@ -93,7 +95,20 @@ export const italianSitemapEntries = async (): Promise<SitemapEntry[]> => {
 };
 
 export const englishSitemapEntries = async (): Promise<SitemapEntry[]> => {
-  const pages = EN_STATIC_PAGES.map((page) => ({ path: page.en, lastmod: gitDate(page.source) }));
+  const lessons = (await getPublishedEnLessons()).map((l) => ({
+    moduleId: l.moduleId,
+    path: l.enPath,
+    lastmod: l.entry.data.dateModified ?? gitDate(`src/content/corso-en/${l.entry.id}.mdx`),
+  }));
+  const modules = [...new Set(lessons.map((l) => l.moduleId))].map((m) => ({
+    path: enCourseModulePath(m),
+    lastmod: latest(lessons.filter((l) => l.moduleId === m).map((l) => l.lastmod)),
+  }));
+  const pages = [
+    ...EN_STATIC_PAGES.map((page) => ({ path: page.en, lastmod: gitDate(page.source) })),
+    ...modules,
+    ...lessons.map(({ path, lastmod }) => ({ path, lastmod })),
+  ];
   const published = await getPublishedEnPosts();
   if (published.length === 0) return pages;
   const posts = published.map(({ post, enPath }) => ({ path: enPath, lastmod: blogDate(post) }));
