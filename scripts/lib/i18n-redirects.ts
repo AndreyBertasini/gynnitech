@@ -46,7 +46,7 @@ export const buildI18nRedirects = (posts: EnBlogRecord[], italianTopLevel: strin
   }
   if (published.length === 0) rules.push(...both('/en/blog', '/blog/'));
 
-  rules.push(...both('/en', '/'));
+  if (!EN_STATIC_PAGES.some((p) => p.en === '/en/')) rules.push(...both('/en', '/'));
   rules.push({ from: '/en/course', to: '/course/' }, { from: '/en/course/*', to: '/course/:splat' });
   for (const page of italianTopLevel) {
     if (page === 'blog' || page === 'course' || page === 'en') continue;

@@ -26,6 +26,7 @@ export type Alternates = { it: string; en: string };
  * 301 (che non devono coprirla) leggono questa lista.
  */
 export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: string }> = [
+  { it: '/', en: '/en/', source: 'src/pages/en/index.astro' },
   { it: '/about/', en: '/en/about/', source: 'src/pages/en/about.astro' },
   { it: '/contact/', en: '/en/contact/', source: 'src/pages/en/contact.astro' },
 ];

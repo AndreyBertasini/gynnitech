@@ -26,7 +26,7 @@ describe('buildI18nRedirects', () => {
     expect(find(rules, '/en/course/*')).toBe('/course/:splat');
     expect(find(rules, '/en/about/')).toBeUndefined(); // ora esiste la pagina inglese vera
     expect(find(rules, '/en/glossario/')).toBe('/glossario/');
-    expect(find(rules, '/en/')).toBe('/');
+    expect(find(rules, '/en/')).toBeUndefined(); // ora esiste la home inglese vera
     expect(find(rules, '/en/blog/')).toBe('/blog/');
   });
 });

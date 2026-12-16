@@ -6,9 +6,9 @@ import {
   type SiteLanguage,
 } from '../utils/language';
 
-// Il link all'altra lingua appare solo se la pagina dichiara una coppia hreflang reale
-// (traduzione rivista). Nell'HTML statico c'è soltanto la lingua corrente: niente link
-// /en/... verso pagine che risponderebbero 301.
+// Il link all'altra lingua usa la coppia hreflang dichiarata dalla pagina. Una pagina italiana
+// senza traduzione manda comunque alla home inglese (/en/), così EN è sempre raggiungibile;
+// nell'HTML statico c'è soltanto la lingua corrente.
 export default function LanguageSwitcher({ className = '', initialLanguage }: { className?: string; initialLanguage?: SiteLanguage }) {
   const [language, setLanguage] = useState<SiteLanguage>(() => initialLanguage ?? currentSiteLanguage());
   const [hrefs, setHrefs] = useState<{ it?: string; en?: string }>({});
@@ -17,7 +17,10 @@ export default function LanguageSwitcher({ className = '', initialLanguage }: { 
     const detectedLanguage = currentSiteLanguage();
     setLanguage(detectedLanguage);
     applyDocumentLanguage(detectedLanguage);
-    setHrefs({ it: declaredAlternateHref('it'), en: declaredAlternateHref('en') });
+    setHrefs({
+      it: declaredAlternateHref('it'),
+      en: declaredAlternateHref('en') ?? (detectedLanguage === 'it' ? '/en/' : undefined),
+    });
   }, []);
 
   const pill = (target: SiteLanguage, label: string, ariaLabel: string) => {
