@@ -29,4 +29,5 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/', en: '/en/', source: 'src/pages/en/index.astro' },
   { it: '/about/', en: '/en/about/', source: 'src/pages/en/about.astro' },
   { it: '/contact/', en: '/en/contact/', source: 'src/pages/en/contact.astro' },
+  { it: '/consulenza/clickhouse/', en: '/en/clickhouse-consulting/', source: 'src/pages/en/clickhouse-consulting.astro' },
 ];
