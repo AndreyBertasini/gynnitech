@@ -49,8 +49,9 @@ describe('orderStaticFirst', () => {
 
 describe('pagine inglesi vere', () => {
   it('non genera il 301 per /en/about/ (esiste la traduzione) ma lo genera per le altre pagine', () => {
-    const rules = buildI18nRedirects([], ['about', 'contact'], new Set());
+    const rules = buildI18nRedirects([], ['about', 'contact', 'glossario'], new Set());
     expect(rules.some((r) => r.from.startsWith('/en/about'))).toBe(false);
-    expect(rules.some((r) => r.from === '/en/contact')).toBe(true);
+    expect(rules.some((r) => r.from.startsWith('/en/contact'))).toBe(false);
+    expect(rules.some((r) => r.from === '/en/glossario')).toBe(true);
   });
 });
