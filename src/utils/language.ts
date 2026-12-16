@@ -25,8 +25,17 @@ const hasEnglishSection = (pathname: string) => {
   return /^\/blog(\/|$)/.test(path) || EN_STATIC_PAGES.some((page) => page.it === (path.endsWith('/') ? path : `${path}/`));
 };
 
+/** Pagina EN registrata il cui URL non è semplicemente /en + percorso italiano (es. /perche-questo-corso → /en/why-this-course/). */
+const registeredEnglishPath = (pathname: string) => {
+  const path = stripEnglishPrefix(pathname);
+  const itPath = path.endsWith('/') ? path : `${path}/`;
+  return EN_STATIC_PAGES.find((page) => page.it === itPath)?.en;
+};
+
 export const localizedPath = (pathname: string, language: SiteLanguage) =>
-  language === 'en' && hasEnglishSection(pathname) ? withEnglishPrefix(pathname) : stripEnglishPrefix(pathname);
+  language === 'en' && hasEnglishSection(pathname)
+    ? (registeredEnglishPath(pathname) ?? withEnglishPrefix(pathname))
+    : stripEnglishPrefix(pathname);
 
 /** Alternativa linguistica dichiarata nell'head (hreflang): unica fonte per il selettore lingua. */
 export const declaredAlternateHref = (language: SiteLanguage): string | undefined => {
