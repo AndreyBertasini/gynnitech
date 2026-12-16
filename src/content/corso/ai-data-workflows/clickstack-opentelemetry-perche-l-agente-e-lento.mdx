@@ -1,0 +1,188 @@
+---
+title: "Perché l'agente è lento? Seguiamo la richiesta con ClickStack e OpenTelemetry"
+description: "Una pausa di 120 millisecondi nell'attesa di una connessione fa passare la risposta da 46 a 166 millisecondi mentre la query resta a 5: come separare gli intervalli con le tracce OpenTelemetry e leggerli in ClickStack."
+module: "Modulo 20: AI assistita per il lavoro sui dati"
+order: 20
+category: AI Data Work
+difficulty: avanzato
+duration: 30 min
+prerequisites:
+  - ai-data-workflows/langfuse-valutare-prompt-nove-risposte-su-dieci
+learningObjectives:
+  - Separare in span distinti l'attesa di una connessione, la query ClickHouse e la chiamata al modello
+  - Confrontare mediane di due condizioni su venti richieste ciascuna e spiegare perché la somma delle mediane non torna
+  - Collegare una traccia a un esperimento di valutazione tramite un identificativo di caso senza salvare il testo della domanda
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+Ho tolto ad Ada la possibilità di dare la colpa al modello.
+
+L'ho sostituito con una pausa di 40 millisecondi. Stessa attesa programmata a ogni richiesta, nessun fornitore esterno, neppure un token. Poi ho fatto la stessa domanda al nostro assistente e il tempo di risposta è passato da circa 46 a 166 millisecondi.
+
+La query su ClickHouse continuava a impiegarne poco più di cinque.
+
+Se avessi avuto soltanto due grafici, uno per il modello e uno per il database, avrei visto due servizi in ottima salute e un'attesa quasi quadrupla per l'utente. È il momento in cui diventa utile seguire una singola richiesta, dall'inizio alla fine.
+
+**Per spiegare una risposta lenta non basta sapere quanto durano il modello e il database: serve vedere quale intervallo della stessa richiesta è cresciuto.**
+
+Scenario costruito: le misure di questa lezione vengono da una prova locale con attese simulate, e i dieci tracciati d'esempio delle query sono inventati. Nessun dato descrive le prestazioni di un servizio reale.
+
+## La domanda viaggia più di quanto sembra
+
+«Quanto ha convertito Bottega 17 sabato?»
+
+Nel laboratorio Ada conosce già il SQL da eseguire. In un'applicazione reale potrebbe dover identificare l'utente, leggere le autorizzazioni, recuperare la definizione della metrica, ottenere una connessione al database, inviare la query e consegnare il risultato al modello perché lo spieghi.
+
+Prendiamo due passaggi che spesso finiscono sotto la stessa voce, «tempo del database». Chiedere una connessione disponibile e usare quella connessione sono attività diverse. Se tutte le connessioni sono occupate, posso passare un secondo in attesa prima che ClickHouse sappia della mia esistenza.
+
+Per questo esercizio ho separato proprio quei due intervalli. Ho aggiunto un'attesa artificiale di 120 millisecondi nel punto in cui un'applicazione potrebbe aspettare una connessione dal pool. Il pool è simulato. La query sulla conversione, invece, gira davvero in chDB e deve restituire 20.
+
+## Dentro una traccia
+
+[OpenTelemetry](https://opentelemetry.io/docs/languages/python/instrumentation/) permette di descrivere un'operazione con un intervallo di tempo chiamato *span*. Più intervalli collegati fra loro formano una traccia. La traccia ha un identificativo che mi permette di ritrovare quel singolo viaggio anche quando migliaia di persone usano il servizio contemporaneamente.
+
+Nello script di prova creo uno span per l'intera richiesta e tre span al suo interno. La parte essenziale si legge così.
+
+```python
+with tr.start_as_current_span("ada.risposta"):
+    with tr.start_as_current_span("pool.attesa"):
+        if lento:
+            time.sleep(0.120)
+
+    with tr.start_as_current_span("clickhouse.query"):
+        valore = float(str(s.query(q, "TSV")).strip())
+        assert valore == 20
+
+    with tr.start_as_current_span("llm.simulato"):
+        time.sleep(0.040)
+```
+
+Il programma alterna venti richieste normali e venti con il ritardo, cambiando l'ordine delle coppie. Prima di cominciare esegue due volte la query per ridurre l'effetto dell'avvio. Alla fine conserva **40 tracce e 160 span**, leggibili anche senza installare ClickStack.
+
+## I 120 millisecondi che mancavano
+
+Queste sono le mediane misurate localmente. Ogni riga è calcolata sui venti valori della rispettiva condizione.
+
+| Intervallo               |  Normale | Con ritardo |
+| ------------------------ | -------: | ----------: |
+| Attesa prima della query |  0,01 ms |   120,15 ms |
+| Query ClickHouse in chDB |  5,16 ms |     5,47 ms |
+| Modello simulato         | 40,13 ms |    40,14 ms |
+| Richiesta completa       | 45,53 ms |   166,18 ms |
+
+La differenza fra le due mediane complessive è 120,65 millisecondi. Il tratto dell'attesa cresce di 120,14. La piccola differenza residua è compatibile con le altre operazioni della richiesta e con la variabilità delle misure.
+
+Se provi a sommare le prime tre righe, i conti non tornano perfettamente. Ogni mediana può provenire da una richiesta diversa. Inoltre il programma fa qualche operazione fra uno span e l'altro. Per ricostruire la cronologia al millisecondo scegli una traccia e guarda gli orari di inizio e fine.
+
+E se un giorno Ada cercasse i documenti mentre ClickHouse esegue il SQL? Due attività di 80 e 100 millisecondi, avviate insieme e concluse prima di rispondere, occuperebbero circa 100 millisecondi di attesa complessiva. Sommarle darebbe 180. Una traccia mostra anche ciò che si sovrappone.
+
+## Come lo guarderei in ClickStack
+
+[ClickStack](https://clickhouse.com/docs/clickstack/ingesting-data/overview) può ricevere la telemetria tramite un collector OpenTelemetry. Per provarlo, si configura l'endpoint HTTP delle tracce e le credenziali del collector seguendo le istruzioni dell'istanza, e si abilita l'esportazione OTLP nello script.
+
+Nell'interfaccia cercherei il servizio `ada-kpi`, aprirei una richiesta con attributo `caso=ritardo` e la confronterei con una `caso=base`. Il tratto lungo comincia prima di `clickhouse.query`. È una buona ragione per controllare quante connessioni sono occupate, da quanto tempo e da quali richieste.
+
+In produzione seguirei anche l'identificativo della query fino al server. Se il tempo misurato dal client è alto e quello di esecuzione sul server resta basso, controllerei trasferimento dei risultati, rete e deserializzazione. Una traccia restringe il campo. Per affermare che il pool è saturo mi servono anche le sue metriche.
+
+Ho tenuto nelle tracce una sigla, `Q07`, al posto del testo della domanda. È sufficiente a collegare la richiesta al caso di prova e ci evita di trasformare ogni dettaglio che un cliente scrive in un nuovo dato da conservare.
+
+## L'ultima domanda della serie
+
+In Langfuse aprirei l'esperimento per capire se una nuova istruzione ha peggiorato Q07, quanto è costata e che cosa ha risposto Ada. In ClickStack partirei dalla traccia per capire perché proprio quella richiesta ha impiegato tanto. Le due indagini possono incontrarsi sullo stesso identificativo.
+
+Eravamo partiti da due query che restituivano entrambe il 20%. Adesso, quando Ada scrive quel numero, possiamo risalire alle persone che ha contato, alla decisione che ha fissato la formula e all'ora in cui l'ultimo ordine è diventato visibile. Possiamo persino vedere che cosa è successo nei millisecondi in cui sembrava non stesse facendo nulla.
+
+Se potessi aggiungere un solo pulsante accanto alla risposta, ci scriverei **«Come ci sei arrivata?»**.
+
+Lo vorrei soprattutto il giorno in cui il numero coincide perfettamente con quello che speravo di vedere.
+
+## Leggere gli span con una query
+
+Gli span di una prova locale si possono salvare in una tabella e interrogare con lo stesso SQL del resto del corso. Per mostrare il metodo uso dieci tracce inventate, cinque senza ritardo e cinque con l'attesa di circa 120 ms, ciascuna con quattro span: `pool.attesa`, `clickhouse.query`, `llm.simulato` e la richiesta intera `ada.risposta`.
+
+```sql
+SELECT caso, span, quantileExact(0.5)(ms) AS mediana_ms
+FROM spans
+GROUP BY caso, span
+ORDER BY caso, span;
+```
+
+L'esecuzione in chDB sulle dieci tracce restituisce, per i casi base e ritardo, un'attesa di 0,01 e 120 ms, una query di 5 ms in entrambi, un modello simulato di 40 ms in entrambi e una richiesta intera di 47 e 168 ms. La riga che interessa è la seconda: la query di 5 ms è identica nei due casi, quindi nessun miglioramento del database avrebbe accorciato l'attesa di 121 ms.
+
+Qui compare la differenza fra mediana e media. La mediana è il valore centrale dopo aver ordinato le misure, quindi una singola richiesta anomala la sposta poco. Nel caso base ci sono richieste con query da 4, 5, 5, 6 e 8 ms: la mediana è 5, la media 5,6. Se la traccia da 8 ms fosse stata da 5, la media sarebbe scesa a 5 ms e la mediana sarebbe rimasta 5: una sola richiesta anomala sposta la media e lascia ferma la mediana, e per questo i confronti di tempi si riportano con la mediana accanto a un percentile alto.
+
+## Perché la somma delle mediane non torna
+
+Nella tabella del laboratorio la somma delle prime tre mediane non è uguale alla mediana della richiesta. Con le dieci tracce d'esempio il fenomeno si vede subito: nel caso base le tre mediane sommano 0,01 + 5 + 40 = 45,01 ms e la mediana della richiesta intera è 47 ms, con 1,99 ms di scarto. Nel caso ritardo la somma è 165 ms e la richiesta è 168 ms, con 3 ms di scarto.
+
+Le due cause sono distinte. La prima è statistica: la mediana di una somma non è la somma delle mediane, perché le richieste che hanno il database più lento non sono necessariamente quelle che hanno il modello più lento. La seconda è strutturale: fra uno span e l'altro il programma esegue operazioni non strumentate, come costruire la risposta o aprire un contesto, e quel tempo appartiene alla richiesta intera senza appartenere a nessun figlio.
+
+La seconda causa si misura per ogni traccia, sottraendo la somma dei figli dalla durata del padre.
+
+```sql
+SELECT caso,
+       round(avg(figli), 2) AS figli_ms,
+       round(avg(totale - figli), 2) AS fuori_dagli_span_ms
+FROM (
+    SELECT traccia, any(caso) AS caso,
+           sumIf(ms, span != 'ada.risposta') AS figli,
+           sumIf(ms, span  = 'ada.risposta') AS totale
+    FROM spans GROUP BY traccia
+)
+GROUP BY caso ORDER BY caso;
+```
+
+Sulle dieci tracce d'esempio il tempo fuori dagli span vale in media 0,89 ms nel caso base e 1,5 ms nel caso ritardo. È una quantità piccola rispetto ai 120 ms, e proprio per questo vale la pena calcolarla: se un giorno diventasse il 30% della richiesta, vorrebbe dire che il problema sta in codice che nessuno ha strumentato. Gli span non spiegano ciò che non misurano.
+
+Le due attività parallele dell'esempio sul recupero dei documenti e sulla query seguono una regola diversa. Con 80 ms e 100 ms avviati insieme e concluse entrambe prima di rispondere, l'attesa complessiva è max(80, 100) = 100 ms. La somma 80 + 100 = 180 ms sovrastima l'attesa di 80 ms, cioè dell'80%. Una traccia con barre sovrapposte mostra questa differenza a colpo d'occhio, mentre un elenco di mediane no.
+
+## Quanto spende un'osservabilità che non salva il testo
+
+Strumentare una richiesta costa poco, ma ha un prezzo che si calcola. Se ogni richiesta produce quattro span e una prova ne raccoglie 40, gli span sono 160, come nel laboratorio. In produzione con 10.000 richieste al giorno gli span diventano 40.000, e con un attributo di circa 100 byte per span sono circa 4 MB di attributi al giorno, prima della compressione.
+
+Quel prezzo cresce con ogni attributo aggiunto. Scrivere nel span il testo della domanda moltiplicherebbe il volume e porterebbe nel sistema di osservabilità ciò che un cliente ha digitato, compresi nomi e numeri d'ordine. Una sigla come `Q07` basta per collegare la traccia al caso di prova, e il testo resta dove le regole di accesso ai dati lo proteggono.
+
+Il collegamento con la valutazione funziona nelle due direzioni. Partendo da Langfuse, si trova il caso che ha peggiorato il punteggio e si apre la traccia con lo stesso identificativo per vedere se il peggioramento viene da una risposta diversa o da un intervallo più lungo. Partendo dalla traccia lenta, si cerca il caso nell'esperimento per sapere se anche la qualità è cambiata. Una richiesta più lenta con la stessa risposta e una più veloce con una risposta peggiore richiedono interventi diversi.
+
+## Domande di verifica
+
+1. Perché due grafici separati, uno per il modello e uno per il database, non mostrerebbero i 120 millisecondi persi?
+
+<details>
+<summary>Risposta</summary>
+
+Perché l'attesa della connessione avviene prima che la query parta e fuori dal modello, quindi non appartiene a nessuno dei due grafici. La query resta intorno a 5 ms e il modello a 40 ms, mentre la richiesta passa da 45,53 a 166,18 ms. Solo uno span dedicato all'attesa del pool rende visibile quel tratto.
+
+</details>
+
+2. Perché la somma delle mediane dei tre intervalli non coincide con la mediana della richiesta completa?
+
+<details>
+<summary>Risposta</summary>
+
+Per due motivi: la mediana di una somma non è la somma delle mediane, perché le richieste con un intervallo lento non sono sempre le stesse, e fra uno span e l'altro il programma esegue operazioni non strumentate. Nelle dieci tracce d'esempio lo scarto è 1,99 ms nel caso base e 3 ms nel caso ritardo.
+
+</details>
+
+3. Perché nelle tracce si conserva una sigla come `Q07` invece del testo della domanda?
+
+<details>
+<summary>Risposta</summary>
+
+Perché la sigla basta per collegare la traccia al caso di prova e non porta nel sistema di osservabilità ciò che un cliente ha scritto, compresi nomi e numeri d'ordine. Meno dati personali conservati significa meno volume e meno obblighi di protezione.
+
+</details>
+
+4. Due attività di 80 e 100 millisecondi avviate insieme e concluse prima della risposta, quanto attesa aggiungono, e perché sommarle sbaglia?
+
+<details>
+<summary>Risposta</summary>
+
+Aggiungono circa 100 ms, il massimo delle due, perché durano in parallelo. La somma 180 ms sovrastima l'attesa di 80 ms. Una traccia con le barre sovrapposte mostra la sovrapposizione, un elenco di durate no.
+
+</details>
+
+Su GinnyTech puoi anche [monitorare i servizi che elaborano i dati](https://ginnytech.it/course/infrastructure-ops/).

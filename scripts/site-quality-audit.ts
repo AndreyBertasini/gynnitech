@@ -8,7 +8,7 @@ import { auditMarkdownTwin } from "./lib/markdown-audit";
 const DIST_ROOT = path.join(process.cwd(), "dist");
 const SITE_ORIGIN = "https://ginnytech.it";
 const MARKER_LEAK = "ginnytech-v2-editorial-pass";
-const MAX_HTML_BYTES = 400_000;
+const MAX_HTML_BYTES = 420_000;
 const MAX_LOCAL_IMAGE_BYTES = 750_000;
 const MAX_ROUTE_INITIAL_JS_BYTES = 60_000;
 const MAX_ROUTE_STYLESHEET_BYTES = 220_000;

@@ -1,0 +1,189 @@
+---
+title: "Quando serve davvero HNSW per la ricerca vettoriale in ClickHouse?"
+description: "Un test con 40.000 vettori sintetici in ClickHouse mostra che un indice HNSW con filtro sulla lingua può restituire in media 1,83 risultati su 10, e come misurare recall e liste incomplete prima di metterlo in produzione."
+module: "Modulo 20: AI assistita per il lavoro sui dati"
+order: 15
+category: AI Data Work
+difficulty: avanzato
+duration: 30 min
+prerequisites:
+  - ai-data-workflows/chdb-laboratorio-clickhouse-in-python
+learningObjectives:
+  - Distinguere la ricerca esatta dalla ricerca approssimata con HNSW e misurare recall@10 e p95
+  - Riconoscere perché un filtro applicato dopo l'indice può restituire liste corte o vuote
+  - Decidere tra scansione esatta, HNSW con moltiplicatore di candidati e prefiltro in base ai filtri reali degli utenti
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+Alla quinta ricerca, Ada non trova neanche un documento in italiano.
+
+Ce ne sono ottomila.
+
+È il punto in cui smetterei di guardare quanto è veloce la ricerca e comincerei a chiedermi che cosa ho accelerato. Pochi minuti prima, senza il filtro sulla lingua, lo stesso indice aveva ritrovato 999 risultati esatti su 1.000.
+
+Volevo capire quanto costa, in termini di qualità, evitare di confrontare una domanda con ogni singolo passaggio della documentazione. Ho preparato un esperimento locale con ClickHouse. È venuta fuori una storia sul posto in cui si mette un filtro.
+
+**Un indice veloce che applica il filtro dopo la ricerca non accelera la stessa domanda: ne risponde un'altra, con meno risultati del previsto.**
+
+Scenario costruito: i 40.000 vettori, le etichette di lingua e le misure di questa lezione sono sintetici e appartengono a una prova di laboratorio, non a un archivio reale di Bottega 17.
+
+## Che cosa vuol dire trovare il passaggio più vicino
+
+Immagina che ogni paragrafo del manuale di Bottega 17 sia rappresentato da un punto. Anche la domanda di una persona diventa un punto. Cerchiamo i dieci punti più vicini alla domanda, sperando che i paragrafi corrispondenti siano utili ad Ada.
+
+La ricerca esatta misura la distanza da tutti i candidati ammessi. Se stiamo cercando documenti italiani, può prima escludere le altre lingue. È un ottimo riferimento perché ci dice quali dieci identificativi dovremmo trovare con quella distanza.
+
+HNSW, *Hierarchical Navigable Small World*, organizza invece i punti in un grafo a più livelli. Nei livelli più radi si fanno salti lunghi verso la zona promettente. Poi si esplorano collegamenti più locali. È possibile arrivare molto vicino al risultato giusto visitando soltanto una parte dei punti. Qualche vicino, però, può sfuggire.
+
+Qui serve distinguere due domande. Il motore ha ritrovato gli stessi vicini della scansione completa? E quei vicini contengono davvero la risposta? Per la seconda mi serve qualcuno che legga i documenti. In questa prova misuro la prima.
+
+## Come ho costruito il test
+
+Ho generato 40.000 vettori sintetici di 64 dimensioni, distribuiti intorno a 200 centri. Rappresentano passaggi raggruppati per argomento. Una riga ogni cinque ha `it = 1`. È un'etichetta artificiale, indipendente dal significato dei vettori. In una raccolta vera, lingua e argomento potrebbero essere correlati.
+
+Per provare una ricerca vettoriale su ClickHouse ho usato chDB 4.5.1, motore ClickHouse 26.11.1.1, con due thread per query e cache dei risultati disattivata. Il test imposta un seme per i dati e usa vettori di ricerca diversi da quelli archiviati.
+
+```sql
+CREATE TABLE passi (
+    id UInt32,
+    it UInt8,
+    v Array(Float32),
+    INDEX vicini v TYPE vector_similarity(
+        'hnsw', 'L2Distance', 64, 'f32', 16, 100
+    )
+) ENGINE = MergeTree ORDER BY id;
+```
+
+Lo script genera la stessa richiesta per cinque configurazioni e ne mescola l'ordine. Scarta cinque giri di riscaldamento. Restano cento domande per configurazione, cinquecento misure. Con `EXPLAIN indexes=1` verifica che nei piani approssimati compaia l'indice `vicini` e nei riferimenti esatti sia assente.
+
+Misuro dal momento in cui Python invia il SQL a chDB fino alla lettura del risultato. Il **p95** è il 95º tempo, dopo aver ordinato cento tempi dal più breve al più lungo. Niente rete, generazione di embedding o chiamata al modello. La **recall@10** è il numero di identificativi in comune con i dieci esatti, diviso per dieci. Se arriva un solo risultato, il massimo ottenibile è il 10%.
+
+## I numeri che mi avrebbero fatto scegliere troppo presto
+
+| Ricerca                      |      p95 | Recall@10 media | Liste da 10 |
+| ---------------------------- | -------: | --------------: | ----------: |
+| Esatta, tutte le righe       | 11,15 ms |            100% |     100/100 |
+| HNSW, tutte le righe         |  4,11 ms |           99,9% |     100/100 |
+| Esatta, solo italiano        | 11,59 ms |            100% |     100/100 |
+| HNSW, solo italiano          |  4,36 ms |           18,3% |       0/100 |
+| HNSW, italiano, candidati ×8 |  4,67 ms |           99,3% |      97/100 |
+
+Se mi fossi fermato alle prime due righe, avrei chiuso il portatile soddisfatto. Il p95 scende di circa sette millisecondi e manca un solo vicino su mille.
+
+La quarta riga è quella che vede il collega italiano. In media riceve **1,83 risultati**. Tredici volte su cento riceve una lista vuota. Eppure il servizio risponde rapidamente, senza produrre un errore SQL.
+
+## Dove sono finiti gli altri otto documenti
+
+Nel piano di questa prova l'indice cerca prima i vicini e il filtro sulla lingua interviene dopo. Se su dieci candidati ciascuno ha circa una possibilità su cinque di essere in italiano, mi aspetto di conservarne circa due. La media osservata di 1,83 ha improvvisamente molto senso.
+
+ClickHouse [documenta diverse strategie di filtro](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/annindexes). In questo caso ho lasciato la scelta automatica e aumentato il numero di candidati richiesti all'indice. Ecco le impostazioni del tentativo finale.
+
+```sql
+SETTINGS
+    query_plan_try_use_vector_search = 1,
+    hnsw_candidate_list_size_for_search = 64,
+    vector_search_filter_strategy = 'auto',
+    vector_search_index_fetch_multiplier = 8,
+    vector_search_with_rescoring = 0
+```
+
+Con una sola parte e `LIMIT 10` chiedo all'indice fino a 80 candidati da vagliare. La media sale a 9,96 righe. Alla ricerca numero 92 ne ottengo ancora otto. Alla numero 20 ne ho dieci, ma soltanto nove sono tra i dieci esatti.
+
+Questo è il motivo per cui nella tabella tengo due colonne sulla qualità. Contare le righe intercetta le liste troppo corte. Per scoprire che una lista piena contiene il vicino sbagliato serve anche il confronto degli identificativi.
+
+Ho ricostruito l'indice in un ambiente Python pulito e ripetuto la prova. Con il filtro la recall è stata del 18,2%, con il moltiplicatore del 99,5%. Anche al secondo giro, tre liste su cento sono rimaste incomplete.
+
+## Cosa metterei in produzione
+
+Per un archivio piccolo, in cui undici millisecondi rientrano tranquillamente nel tempo di risposta disponibile, terrei la scansione esatta. Risparmierei il lavoro di costruzione dell'indice, la memoria che occupa e una famiglia di errori da sorvegliare.
+
+Se il carico cresce, proverei HNSW con i filtri che gli utenti applicano davvero. Per un cliente con pochissimi documenti proverei anche `vector_search_filter_strategy = 'prefilter'`, che può portare alla ricerca esatta sul sottoinsieme ammesso. La scelta va ripetuta sul server reale, con più richieste concorrenti e dopo che la tabella ha accumulato più parti.
+
+Per Ada prevederei un secondo tentativo esatto quando arrivano troppo pochi risultati, mantenendo gli stessi vincoli di accesso e lingua. Continuerei inoltre a verificare a campione le liste piene.
+
+Quando qualcuno mi dice «la ricerca non trova niente», la prima domanda che vorrei potergli fare è molto concreta. **Con quali filtri stavi cercando?**
+
+## Il calcolo che prevede il 1,83 prima di eseguire la query
+
+Il risultato più scomodo della tabella si può prevedere con due righe di aritmetica, e questo lo rende credibile. In archivio ci sono 40.000 righe e una ogni cinque ha `it = 1`, quindi i documenti italiani sono 40.000 / 5 = 8.000 e la frazione è 0,2.
+
+Se l'indice restituisce 10 candidati e il filtro sulla lingua li ripulisce dopo, ogni candidato resta con probabilità 0,2. Il valore atteso è 10 × 0,2 = 2 risultati. La misura, 1,83, è sotto di 0,17 risultati, cioè dell'8,5%, una differenza compatibile con cento domande e con vettori che non sono perfettamente indipendenti dall'etichetta.
+
+La stessa formula spiega le liste vuote. Se ciascun candidato è italiano con probabilità 0,2, la probabilità che nessuno dei 10 lo sia è 0,8 elevato a 10, cioè circa 0,107. Mi aspetto quindi circa 11 liste vuote su cento e ne ho osservate 13, ancora nello stesso ordine di grandezza.
+
+Con il moltiplicatore 8 l'indice fornisce 80 candidati e il valore atteso sale a 80 × 0,2 = 16 risultati italiani, più dei 10 richiesti. La lista resta incompleta solo quando i candidati italiani sono meno di 10. Con una distribuzione binomiale di 80 prove e probabilità 0,2, questo evento vale circa il 2,9%. Le liste incomplete osservate sono 3 su 100, quindi il modello e la misura coincidono.
+
+Questo calcolo è la mia difesa contro un errore frequente, cioè regolare un parametro finché la tabella sembra buona. Se riesco a prevedere il risultato, so anche quale parametro lo governa. Qui è la frazione dei documenti che passa il filtro: più il filtro è selettivo, più candidati servono. Con un cliente che possiede lo 0,5% dei documenti, cioè 200 righe su 40.000, un moltiplicatore 8 darebbe 80 × 0,005 = 0,4 risultati attesi, e nessun valore ragionevole del moltiplicatore basterebbe. In quel caso la strada è il prefiltro oppure la scansione esatta sul sottoinsieme.
+
+## Come misurare recall e liste corte senza fidarsi dei tempi
+
+Il p95 si ottiene eseguendo la query. La recall richiede un riferimento, e il riferimento è la ricerca esatta sulle stesse domande. Il confronto si scrive in poche righe di Python.
+
+```python
+def recall_at_10(esatti, approssimati):
+    return len(set(esatti) & set(approssimati)) / 10
+
+def riepilogo(coppie):
+    r = [recall_at_10(e, a) for e, a in coppie]
+    corte = sum(1 for e, a in coppie if len(a) < 10)
+    return sum(r) / len(r), corte
+```
+
+La funzione restituisce due numeri insieme, la recall media e il conteggio delle liste con meno di dieci elementi. Tenerli insieme impedisce di commentare uno senza l'altro. Una lista di nove risultati tutti corretti ha recall 0,9 e conta come corta. Una lista di dieci risultati di cui uno sbagliato ha recall 0,9 e non conta come corta. I due difetti richiedono rimedi diversi: il primo si cura con più candidati, il secondo con una ricerca più accurata sul grafo.
+
+Prima di leggere qualunque recall conviene controllare il piano. Con `EXPLAIN indexes=1` si vede se l'indice `vicini` compare davvero. Un riferimento esatto che usa per errore l'indice produce una recall del 100% che non dimostra nulla, perché confronta l'approssimazione con sé stessa.
+
+Un ultimo accorgimento riguarda i tempi. I 40.000 vettori da 64 dimensioni in `Float32` occupano 40.000 × 64 × 4 = 10.240.000 byte, circa 9,8 MiB, e stanno comodamente in memoria. Su un'ampiezza di questo tipo la scansione esatta costa 11 ms, e quando il carico reale è di poche richieste al secondo quegli 11 ms non sono un problema che meriti un indice.
+
+## Una regola di decisione che si può scrivere nel ticket
+
+La scelta fra scansione esatta, HNSW con moltiplicatore e prefiltro si riduce a due quantità: la selettività del filtro e il tempo disponibile.
+
+Se il tempo disponibile supera di molto il costo della scansione esatta, si resta sulla scansione esatta. Nel laboratorio 11 ms contro 4 ms non cambiano l'esperienza di nessuno, mentre le liste corte la cambiano.
+
+Se il filtro lascia passare almeno un quinto dei documenti, un moltiplicatore 8 funziona, perché 80 candidati producono in media 16 risultati utili. Se lascia passare molto meno, il moltiplicatore necessario cresce in proporzione inversa: per ottenere 16 risultati attesi con una frazione dello 0,5% servirebbero 3.200 candidati, e a quel punto la ricerca sull'indice non è più una scorciatoia.
+
+Quando la frazione è piccola ma nota, come accade con un cliente che ha un proprio archivio, il prefiltro riporta il problema alla scansione esatta su poche righe. Il numero da scrivere nel ticket è la frazione minima di documenti che un filtro può selezionare, perché da quel numero discende la configurazione.
+
+## Domande di verifica
+
+1. Perché una media di 1,83 risultati su 10 è coerente con un documento in italiano su cinque e un filtro applicato dopo l'indice?
+
+<details>
+<summary>Risposta</summary>
+
+Perché ogni candidato sopravvive al filtro con probabilità 8.000 / 40.000 = 0,2. Su 10 candidati il valore atteso è 10 × 0,2 = 2, vicino alla media osservata di 1,83. Con la stessa probabilità, la lista resta vuota con probabilità 0,8 elevato a 10, circa 11%.
+
+</details>
+
+2. Quali due misure di qualità tieni accanto al p95, e che errore intercetta ciascuna?
+
+<details>
+<summary>Risposta</summary>
+
+La recall@10 e il conteggio delle liste con meno di dieci elementi. La prima intercetta i vicini sbagliati anche quando la lista è piena, la seconda intercetta i filtri che svuotano la risposta anche quando i pochi risultati sono corretti. Nessuna delle due sostituisce l'altra.
+
+</details>
+
+3. In quali condizioni terresti la scansione esatta invece di HNSW?
+
+<details>
+<summary>Risposta</summary>
+
+Quando l'archivio è piccolo e il tempo della scansione esatta, qui circa 11 ms su 40.000 righe, sta nel budget di risposta, oppure quando i filtri sono così selettivi che servirebbero migliaia di candidati. In entrambi i casi l'indice aggiunge costi e rischi senza un guadagno percepibile.
+
+</details>
+
+4. Con un cliente che possiede 200 documenti su 40.000 e un moltiplicatore 8, quanti risultati utili attendi su 80 candidati e che cosa ne deduci?
+
+<details>
+<summary>Risposta</summary>
+
+La frazione è 200 / 40.000 = 0,005, quindi i risultati attesi sono 80 × 0,005 = 0,4. Meno di uno su dieci richiesti: il moltiplicatore non può rimediare, serve il prefiltro o la scansione esatta sul sottoinsieme del cliente.
+
+</details>
+
+Su GinnyTech puoi anche [verificare i piani e i tempi delle query](https://ginnytech.it/blog/ottimizzare-query-clickhouse/).

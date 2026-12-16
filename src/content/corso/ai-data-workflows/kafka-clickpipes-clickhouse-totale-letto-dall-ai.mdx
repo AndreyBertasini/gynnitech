@@ -1,0 +1,183 @@
+---
+title: "Da Kafka a ClickHouse con ClickPipes. Quando posso fidarmi del totale che legge l'AI?"
+description: "Con 25 ordini simulati, una copia duplicata e un ordine visibile solo dopo 122 secondi, un caso per capire quando un totale a 1.200 euro è corretto e come far dire all'assistente che il dato è provvisorio."
+module: "Modulo 20: AI assistita per il lavoro sui dati"
+order: 18
+category: AI Data Work
+difficulty: avanzato
+duration: 30 min
+prerequisites:
+  - ai-data-workflows/classificare-mille-ticket-con-ai-in-clickhouse-costo
+learningObjectives:
+  - Distinguere l'identificativo di un acquisto dalla posizione di un messaggio in Kafka e deduplicare per ordine
+  - Verificare che le copie di uno stesso ordine concordino prima di sommare gli importi
+  - Misurare il ritardo tra conferma dell'ordine e visibilità dall'esterno e far dichiarare all'assistente un dato provvisorio
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+Alle 09:25:15 Ada dice che abbiamo ricevuto 25 ordini per 1.200 euro. A fine giornata il totale ufficiale sarà esattamente quello.
+
+Eppure, in quel momento, nel database manca un ordine.
+
+Ne è arrivato due volte un altro dello stesso importo. Il totale coincide al centesimo, anche il numero di righe coincide. Se ci limitassimo a riconciliare queste due cifre, il nostro sistema supererebbe ogni controllo. Prova però a immaginare cosa succederebbe se il magazzino preparasse le spedizioni partendo da quell'elenco.
+
+**Un totale che quadra con le righe può essere sbagliato in due modi insieme: una copia in più e un ordine in meno. Si deduplica per ordine e si dichiara l'ora fino alla quale il dato è valido.**
+
+Scenario costruito: i 25 ordini, la copia di `O24`, i 122 secondi e le durate di questa lezione sono simulati per la prova e non descrivono le prestazioni di ClickPipes.
+
+## Facciamo viaggiare gli ultimi due ordini
+
+Bottega 17 è il negozio immaginario con cui stiamo costruendo un assistente per i KPI. La giornata di prova contiene 25 ordini. I primi venti valgono 40 euro ciascuno, gli ultimi cinque ne valgono 80.
+
+Nell'esperimento uso un orologio simulato, in UTC, e faccio due cose che possono capitare anche in un sistema reale. Il messaggio dell'ordine `O24` viene pubblicato una seconda volta. L'ordine `O25`, concluso alle 09:25:00, diventa visibile in tabella alle 09:27:02.
+
+Nel frattempo Ada aggiorna il dato ogni quindici secondi. Tra un aggiornamento e l'altro continua a servire l'ultima fotografia disponibile.
+
+| Ora UTC  | Righe arrivate | Somma delle righe | Ordini distinti | Totale deduplicato |
+| -------- | -------------: | ----------------: | --------------: | -----------------: |
+| 09:24:52 |             24 |           1.120 € |              24 |            1.120 € |
+| 09:25:15 |             25 |           1.200 € |              24 |            1.120 € |
+| 09:27:02 |             26 |           1.280 € |              25 |            1.200 € |
+| 09:27:15 |             26 |           1.280 € |              25 |            1.200 € |
+
+Il terzo istante è una lettura diretta della tabella. Ada vedrà l'ordine solo al quarto. Le quattro fotografie si ricostruiscono con query ClickHouse su un file di eventi. Le durate sono scelte per l'esperimento. Non descrivono le prestazioni di ClickPipes.
+
+## Il percorso dal pagamento alla risposta
+
+Nel sistema che vogliamo provare, l'applicazione pubblica un messaggio su un topic Kafka quando viene confermato un ordine. Un [Kafka ClickPipe](https://clickhouse.com/docs/integrations/clickpipes/kafka) legge il topic e porta i dati in una tabella di ClickHouse Cloud. Ada interroga una vista che applica le regole del negozio.
+
+Nel messaggio porterei almeno l'identificativo dell'evento, quello dell'ordine, l'importo in centesimi e l'ora in cui l'ordine è stato confermato. Nella configurazione di ClickPipes aggiungerei anche le [colonne virtuali di Kafka](https://clickhouse.com/docs/integrations/clickpipes/kafka/reference) per topic, partizione, offset e timestamp, dove pertinenti.
+
+Perché due identificativi? `O24` identifica un acquisto. L'offset insieme a topic e partizione identifica una posizione nel flusso. Se l'applicazione invia due messaggi distinti per lo stesso acquisto, Kafka può conservarli in due posizioni perfettamente legittime.
+
+Anche con una modalità di consegna [exactly-once](https://clickhouse.com/blog/a-deep-dive-into-exactly-once-ingestion-in-kafka-clickpipes), ricevere una volta ciascuno dei due messaggi lascia due righe. Stabilire che rappresentano lo stesso acquisto richiede una regola di dominio.
+
+## La tentazione di sommare solo gli importi diversi
+
+Qualcuno, vedendo gli 80 euro ripetuti, potrebbe provare `sumDistinct(centesimi)`. Sui nostri dati otterrebbe 120 euro. Gli importi diversi sono soltanto 40 e 80. Sarebbe come decidere che due persone che acquistano lo stesso paio di scarpe condividono lo scontrino.
+
+Qui ogni ordine è immutabile. Prima verifico che le copie dello stesso ordine abbiano lo stesso importo.
+
+```sql
+SELECT ordine, groupUniqArray(centesimi) AS importi
+FROM arrivi
+GROUP BY ordine
+HAVING uniqExact(centesimi) > 1;
+```
+
+Sul lotto di prova, ormai fermo, il controllo non restituisce righe. Posso prendere un importo per ordine e sommarlo. Su un flusso attivo farei entrambi i calcoli sulla stessa fotografia dei dati, per evitare cambiamenti tra le due letture.
+
+```sql
+SELECT count() AS ordini, sum(c) / 100 AS euro
+FROM (
+    SELECT ordine, min(centesimi) AS c
+    FROM arrivi
+    GROUP BY ordine
+);
+```
+
+Uso `min` perché le copie concordano. Se lo stesso ordine passa da 80 a 60 euro per una modifica, scegliere il minimo sarebbe arbitrario. In quel caso serve una versione dell'ordine, una regola per gli aggiornamenti e una gestione esplicita di storni e rimborsi. E il nome corretto per i nostri 1.200 euro resta «valore lordo degli ordini».
+
+## Come misurerei il tempo che interessa al cliente
+
+Per l'ultimo acquisto trascorrono **122 secondi** dalla conferma alla prima visibilità nel database. L'aggiornamento dell'assistente aggiunge altri 13 secondi. Totale, 135 secondi. Ottimizzare una query da 40 a 15 millisecondi cambierebbe poco l'esperienza di chi sta aspettando di vedere il proprio ordine.
+
+Per ripetere la prova su Cloud pubblicherei un ordine di test con identificativo univoco. Da un processo con l'orologio sincronizzato interrogherei sia la tabella sia l'assistente a intervalli regolari. Salverei l'ultimo controllo negativo e il primo positivo di ciascuno. Con una verifica al secondo posso circoscrivere il momento in cui l'ordine è diventato visibile. Nella simulazione la visibilità è un dato scritto a priori. Sul servizio reale va misurata dall'esterno.
+
+Rifarei la prova durante un picco di traffico e durante un periodo tranquillo. E terrei separato il ritardo con cui l'applicazione pubblica l'evento da quello del trasporto e dal tempo passato nella cache.
+
+## Come dovrebbe parlare Ada alle 09:25:15
+
+> Finora risultano 24 ordini distinti per 1.120 euro lordi. L'ultimo aggiornamento è delle 09:25:15 UTC. Ho trovato una copia dello stesso ordine. Il dato è provvisorio.
+
+Ada a quell'ora ignora che manchi proprio `O25`. Se glielo facessimo dire, le avremmo regalato un'informazione che conosciamo solo perché abbiamo costruito la simulazione.
+
+Per chiudere il dato chiederei al sistema degli ordini un riscontro sugli identificativi attesi per l'intervallo. Un evento recente dimostra che qualcosa sta arrivando. Il cliente che ha pagato alle 09:25 vuole sapere se è arrivato il suo.
+
+## Le quattro fotografie in una sola query
+
+La tabella dei quattro istanti si può riprodurre senza simulare Kafka. Basta una tabella `arrivi` con l'ordine, l'importo in centesimi e l'istante in cui la riga è diventata visibile. Nella prova ho inserito 26 righe: ventiquattro ordini visibili prima delle 09:24:52, la seconda copia di `O24` alle 09:25:10 e `O25` alle 09:27:02. Gli orari degli altri ordini sono inventati e non influenzano il risultato, purché precedano la prima lettura.
+
+```sql
+SELECT t AS ora_utc,
+       countIf(visibile <= t) AS righe,
+       sumIf(centesimi, visibile <= t) / 100 AS somma_righe,
+       uniqExactIf(ordine, visibile <= t) AS ordini_distinti,
+       (SELECT sum(c) FROM (
+            SELECT ordine, min(centesimi) AS c
+            FROM arrivi WHERE visibile <= t GROUP BY ordine
+       )) / 100 AS totale_dedup
+FROM arrivi
+ARRAY JOIN [toDateTime('2026-12-16 09:24:52'),
+            toDateTime('2026-12-16 09:25:15'),
+            toDateTime('2026-12-16 09:27:02'),
+            toDateTime('2026-12-16 09:27:15')] AS t
+GROUP BY t ORDER BY t;
+```
+
+L'esecuzione in chDB restituisce esattamente le quattro righe della tabella: 24 righe e 1.120 euro, 25 righe e 1.200 euro con 24 ordini distinti e 1.120 euro deduplicati, poi 26 righe con 1.280 euro e 25 ordini distinti con 1.200 euro. La condizione `visibile <= t` è il modo di dire «cosa sapevo a quell'ora», e va scritta sempre, perché senza di essa ogni lettura mostrerebbe il futuro.
+
+Il secondo istante è quello che inganna. Le righe sono 25 come gli ordini attesi, e la somma è 1.200 euro come il totale finale. Un controllo che confronti soltanto righe e somma con i valori della giornata chiusa direbbe che tutto è a posto. Gli ordini distinti, 24, e il totale deduplicato, 1.120 euro, dicono che mancano 80 euro: una copia di `O24` sta occupando il posto di `O25`.
+
+## Quanto sbaglia il totale lordo, e quanto aspetta il cliente
+
+Il terzo istante mostra l'errore opposto. Con la copia ancora presente e `O25` finalmente visibile, la somma delle righe è 1.280 euro e il totale corretto 1.200. La differenza è 80 euro, cioè 80 / 1.200 = 6,7% in più. Un cruscotto che sommasse le righe senza deduplicare gonfierebbe il fatturato di quasi sette punti percentuali.
+
+Per il ritardo vale lo stesso schema di scomposizione. Dalla conferma alle 09:25:00 alla visibilità alle 09:27:02 passano 122 secondi. L'assistente rilegge ogni 15 secondi, quindi aggiunge in media 7,5 secondi e al massimo 15. Nella prova ne aggiunge 13, perché la visibilità cade 2 secondi dopo un aggiornamento e il successivo arriva alle 09:27:15. Il ritardo totale è 122 + 13 = 135 secondi.
+
+Questa scomposizione dice dove guardare. Di 135 secondi, 122 stanno a monte del database e 13 nella cache dell'assistente, quindi ridurre l'intervallo di aggiornamento da 15 a 5 secondi farebbe risparmiare al massimo 10 secondi, meno del 7,5% del totale. Per accorciare l'attesa serve capire cosa succede fra la conferma e la scrittura, non rendere più veloce la risposta.
+
+## Che cosa far dire ad Ada quando il dato è provvisorio
+
+Una risposta onesta contiene quattro informazioni: il totale deduplicato, il numero di ordini distinti, l'ora dell'ultimo aggiornamento e l'indicazione che i dati recenti possono mancare. Alle 09:25:15 la risposta corretta è quella già vista: 24 ordini distinti, 1.120 euro lordi, aggiornamento delle 09:25:15 UTC, dato provvisorio.
+
+Mancano due cose che Ada non può sapere. Non sa che `O25` esiste, e non sa quanto tempo servirà perché diventi visibile. Per questo la frase non deve promettere che il totale sia completo né stimare un numero. Può dire quanti ordini ha visto fino a quel momento, e che gli ordini confermati negli ultimi minuti potrebbero non comparire.
+
+Se il sistema degli ordini può fornire l'elenco degli identificativi confermati nell'intervallo, la riconciliazione diventa un confronto fra insiemi. Gli identificativi attesi meno quelli presenti danno gli ordini mancanti. Alle 09:25:15 il confronto direbbe che `O25` è atteso e assente, e la risposta passerebbe da «provvisorio» a «manca un ordine di 80 euro».
+
+In pratica l'assistente deve conoscere due cose oltre al totale: l'istante a cui il dato si riferisce e la regola con cui è stato calcolato. Senza il primo non si può dire se l'ordine appena pagato manchi o non sia ancora arrivato, senza la seconda non si capisce se 1.200 euro siano un valore lordo, uno netto dei rimborsi o un totale deduplicato.
+
+Il dato diventa definitivo solo quando l'insieme degli identificativi presenti coincide con quello atteso, e quel momento si registra, perché la distanza fra conferma e chiusura è la misura che serve per decidere dopo quanto tempo si può chiudere una giornata.
+
+## Domande di verifica
+
+1. Perché `O24` e l'offset del messaggio non identificano la stessa cosa, e perché exactly-once non toglie la copia?
+
+<details>
+<summary>Risposta</summary>
+
+`O24` identifica un acquisto, l'offset con topic e partizione identifica una posizione nel flusso. Se l'applicazione pubblica due messaggi per lo stesso acquisto, Kafka li conserva in due posizioni legittime e la consegna exactly-once li porta entrambi in tabella. Stabilire che sono lo stesso acquisto richiede una regola di dominio, cioè la deduplicazione per identificativo d'ordine.
+
+</details>
+
+2. Perché `sumDistinct(centesimi)` dà 120 euro invece di 1.200?
+
+<details>
+<summary>Risposta</summary>
+
+Perché somma i valori distinti degli importi, e gli importi diversi sono soltanto 40 euro e 80 euro. Il risultato è 40 + 80 = 120 euro, mentre 20 ordini da 40 e 5 da 80 fanno 1.200 euro. Si deve deduplicare per ordine e poi sommare.
+
+</details>
+
+3. Che cosa misureresti dall'esterno per sapere quanto tempo passa tra la conferma di un ordine e la risposta dell'assistente?
+
+<details>
+<summary>Risposta</summary>
+
+Pubblicherei un ordine di test con identificativo univoco e interrogherei a intervalli regolari sia la tabella sia l'assistente, salvando l'ultimo controllo negativo e il primo positivo di ciascuno. Così separo il ritardo a monte del database, nella prova 122 secondi, da quello della cache dell'assistente, 13 secondi.
+
+</details>
+
+4. Alle 09:25:15 righe e somma coincidono con i valori finali. Quale controllo rivela il problema, e che cosa dovrebbe dire Ada?
+
+<details>
+<summary>Risposta</summary>
+
+Il conteggio degli ordini distinti, 24 contro 25 righe, e il totale deduplicato di 1.120 euro. Ada dovrebbe dire che finora risultano 24 ordini distinti per 1.120 euro lordi, indicare l'ora dell'ultimo aggiornamento e dichiarare il dato provvisorio, senza dichiarare quale ordine manchi.
+
+</details>
+
+Su GinnyTech puoi anche [approfondire Kafka e gli eventi in ritardo](https://ginnytech.it/course/kafka-streaming/).
