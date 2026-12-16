@@ -218,7 +218,7 @@ const en: AboutCopy = {
   collabBizLabel: 'For companies and teams',
   collabBizTitle: 'Architecture, audits, real-time pipelines.',
   collabBizText: 'I design or tidy up your analytics stack, bring data to real time and train the team to run it.',
-  collabBizCta: 'Book a call (Italian page) →',
+  collabBizCta: 'Book a call →',
   collabStudyLabel: 'For learners',
   collabStudyTitle: 'The course, open and free.',
   collabStudyText: 'The same method I use on projects, from tracking to agentic AI. Public code on GitHub. The course is in Italian.',
