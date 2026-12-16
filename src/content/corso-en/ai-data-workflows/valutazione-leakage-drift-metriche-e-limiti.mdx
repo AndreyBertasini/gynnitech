@@ -1,0 +1,221 @@
+---
+enSlug: "evaluation-leakage-drift-metrics-and-limits"
+translationReviewed: true
+title: "Evaluation: leakage, drift, metrics and limits"
+description: "Decide whether a model can enter the process with time-based splits, a search for leakage, metrics and thresholds tied to the cost of error, a PSI calculation and monitoring with a tested rollback."
+module: "Module 20: AI-assisted data work"
+order: 8
+category: Evaluation
+headerImage: /course-headers/ai-data-workflows-valutazione-leakage-drift-metriche-e-limiti-event-horizon.webp
+headerImageAlt: "Evaluation: leakage, drift, metrics and limits - GinnyTech header image with an editorial cosmic visual"
+difficulty: advanced
+duration: 38 min
+prerequisites:
+  - ai-data-workflows/automl-per-classificazione-regressione-e-forecasting
+learningObjectives:
+  - Detect leakage by comparing a random split with a time-based split, and choose a validation scheme consistent with the model's real use
+  - Compute the decision threshold that minimises total cost given the cost of false positives and false negatives
+  - Compute a PSI on a feature and tell covariate shift, prior shift and concept drift apart to decide between retraining and redesign
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+Constructed scenario: a lead-scoring model reaches an AUC of 0.95 in validation and the sales team adopts it enthusiastically. After three weeks in production the observed AUC is 0.72 and the leads flagged as hot convert like random ones. The model wasn't unlucky: it had learned to recognise leads already contacted by a salesperson, information that doesn't exist at the moment of the real prediction.
+
+Too often evaluation is treated as the last formality of the pipeline, a table of metrics to attach to the report. It is instead the mechanism that decides whether the model deserves to touch a real decision: the time-based splits, the features that shouldn't have been there, the metric chosen to predict the cost of error, the monitoring someone has to write before deployment.
+
+## Why a good lab score says little
+
+> **Key idea:** evaluation doesn't measure how good the model is in the abstract, but how much it gets worse when you move it from the past you know to the future you don't, using only the data available at the moment of the decision.
+
+The number on a test set is worth only as much as the protocol that produced it. If the split is random on data with a time structure, if the features contain proxies of the label, if the average metric hides segments where the model does harm, that number is decorative. The patterns recur: the lead scoring that recognised leads already contacted, the churn classifier with very high accuracy on a base where the constant predictor already wins, the forecast validated on interchangeable weeks instead of consecutive windows, blind to seasonality.
+
+A documented case is the external validation of Epic's sepsis early-warning model published in JAMA Internal Medicine in 2021: on nearly 28,000 patients the area under the curve came out at 0.63, against the 0.76–0.83 declared by the vendor. The model missed most real cases because it had been evaluated on data and protocols different from clinical use.
+
+An honest baseline helps more than a sophisticated model: the seasonal naive forecast, the sales team's heuristic rule, the model already in production. If the new model doesn't beat them on the right protocol, there's no deployment to discuss. The opposite principle also holds: an overly pessimistic protocol paralyses. Blocking a model because it fails on rare, irrelevant segments while the cost-linked metric clearly improves is defensive evaluation, not rigorous evaluation. Rigour consists in linking every number to a decision: what changes if the metric goes up or down, who decides, with which threshold and with which rollback plan.
+
+## Leakage: when the future gets into the training set
+
+Leakage is information about the target that enters the features through a channel unavailable at prediction time. It's the most dangerous error because it inflates metrics instead of lowering them: the model seems to improve precisely while it becomes useless. Often it isn't a single suspicious field but a chain of transformations, that is joins, aggregations, imputations and normalisations, computed on the whole dataset before the split.
+
+There are five recurring forms. Direct leakage is a column such as `contract_closed_date` or `manual_check_outcome`, a consequence of the event to be predicted. Time-join leakage enriches each row with demographic or behavioural data updated to today, while at prediction time you would only have had the state of the time. Preprocessing leakage arises when you impute, standardise or target-encode on the whole dataset before separating train and test. Duplicate and entity leakage puts the same user, device or document in both train and test, so the model memorises. Finally, in time-ordered data the random split is itself leakage: the future ends up in training and the past in the test.
+
+The classic symptom is a suspicious gap: stellar performance in validation and a collapse in production, or a feature with enormous importance that no domain expert finds plausible. The operational rule is easy to state and laborious to apply: for each feature, at which timestamp would that value have been available for that instance, and which table does it come from? Prevention is architectural. Compute every feature with point-in-time semantics, with aggregations truncated at the prediction date. Wrap the preprocessing in a pipeline with `fit` on the training set only. Deduplicate by entity before the split.
+
+The cheap check that catches most cases compares the two splits on the same model.
+
+```python
+# Random vs time-based split comparison to flush out leakage
+# The time-based split respects the prediction timestamp; the random one mixes past and future
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+
+# Time ordering: the test is the future, the train is the past
+df = df.sort_values("prediction_timestamp").reset_index(drop=True)
+cutoff = int(len(df) * 0.8)
+train_time, test_time = df.iloc[:cutoff], df.iloc[cutoff:]
+
+# Random split: quick but optimistic on time-ordered data
+train_rand, test_rand = train_test_split(df, test_size=0.2, random_state=42)
+
+def evaluate(train, test, feature_cols):
+    # The model sees only the columns declared available at prediction time
+    model = HistGradientBoostingClassifier(random_state=42)
+    model.fit(train[feature_cols], train["target"])
+    predicted = model.predict_proba(test[feature_cols])[:, 1]
+    return roc_auc_score(test["target"], predicted)
+
+# If random gives 0.95 and time-based 0.72, the gap is the symptom: audit the features
+print("Random:", evaluate(train_rand, test_rand, FEATURES))
+print("Time-based:", evaluate(train_time, test_time, FEATURES))
+```
+
+If the random split gives 0.95 and the time-based one 0.72, the 0.23 difference isn't noise. Retrain without the suspicious feature: if its contribution evaporates in the time-based split while it persists in the random one, you have found the leak.
+
+## A validation that doesn't lie
+
+The split is a simulation of real use. The question is always: when the model is in production, on which data will it have to predict, with what delay and how often will it be retrained? For independent and identically distributed data, a rare case, random stratified k-fold remains valid. For anything with time, geography, entities or hierarchy you need stricter schemes.
+
+| Situation | Correct scheme | Frequent mistake |
+|---|---|---|
+| Time series, forecasting | Time-based split, rolling window, embargo | Random k-fold mixing future and past |
+| Rows grouped by entity | GroupKFold by user, shop, document | Same user in train and test |
+| Rare or imbalanced classes | Split stratified by target and segment | Folds with no positives, unstable metrics |
+| Periodic retraining | Backtest replicating the real cadence | Single split ignoring retraining |
+| Labels that mature late | Embargo between train and test | Test with partial or provisional labels |
+
+Two techniques separate serious protocols from decorative ones. Purging with an embargo: if the label at date `t` depends on events up to `t + h`, training instances close to the test must be discarded, otherwise the future leaks through the label window. Nested cross-validation when tuning hyperparameters: an outer loop measures generalisation and an inner one chooses the hyperparameters. Without nesting the test set takes part in the selection and the metrics come out a few points optimistic, enough to pick the wrong model.
+
+## The right metrics for the right problem
+
+The metric is a statement of priorities. Choosing it means answering which error costs most, on which segment and with what tolerance for noise. Accuracy is almost always the wrong answer with imbalanced classes or asymmetric costs, yet it's the most quoted because it's the easiest to explain in a meeting.
+
+In classification, think in pairs. Precision is the share of true positives among predicted positives, recall the share of true positives among actual positives. F1 combines them when you need a single number; F-beta weights recall more when false negatives cost more, as in diagnostics and fraud. Ranking curves measure ordering across all thresholds, but on highly imbalanced datasets the precision-recall curve tells the operational reality better. The confusion matrix remains the most honest tool because it shows where the model goes wrong. On rare classes the confidence interval matters: a precision of 0.60 on 20 cases has a standard error of √(0.6 × 0.4 / 20) ≈ 0.11, so a 95% interval of about 0.60 ± 0.21, from 0.39 to 0.81, which includes very different values.
+
+In regression, mean squared error amplifies outliers, while mean absolute error describes the typical error in the original units. Percentage metrics explode near zero and reward underestimation, so on intermittent demand they're unreliable. When a naive forecast exists, a metric relative to it, such as the error scaled on the naive forecast, tells you whether the model beats the trivial: a value above 1 means the seasonal average would do better. For forecasting, evaluate at multiple horizons, split the error by regime (normal weeks, peaks, promotions) and measure cumulative error when the decision is cumulative: for reordering, what matters is total demand for the month, not the single day.
+
+```python
+# Metrics by segment: the global average hides local failures
+# df_val contains the true target, the prediction and a segment column
+from sklearn.metrics import precision_score, recall_score, f1_score
+
+for segment, subset in df_val.groupby("segment"):
+    prec = precision_score(subset["y_true"], subset["y_pred"], zero_division=0)
+    rec = recall_score(subset["y_true"], subset["y_pred"], zero_division=0)
+    f1 = f1_score(subset["y_true"], subset["y_pred"], zero_division=0)
+    # With few cases the estimate is noisy: always report n next to the metric
+    print(f"{segment}: n={len(subset)} prec={prec:.2f} rec={rec:.2f} F1={f1:.2f}")
+```
+
+As a reminder: imbalanced classes, PR-AUC and confusion matrix; asymmetric costs, F-beta with beta chosen from the cost; regression with outliers, MAE alongside RMSE; seasonal forecast, error scaled on the naive forecast; threshold decision, a profit curve instead of a purely statistical metric.
+
+## Calibration, thresholds and the cost of errors
+
+A model can rank cases well and estimate probabilities badly. Discrimination, putting positives above negatives, measures ranking; calibration, when I say 70% the event happens 70% of the time, decides whether you can trust the number. Boosting and modern neural networks are often overconfident. The reliability diagram groups predictions into bins and compares the mean prediction with the observed frequency: a curve below the diagonal indicates overconfidence. Platt scaling, isotonic regression and temperature scaling are fitted on a separate validation set, never on the final test, and calibration must be checked by segment.
+
+The default threshold of 0.5 has no special status: it's the point where the costs of the two errors are equal, a rare case. The right choice minimises total cost. A numerical example on 10,000 validation leads, with a false positive costing €100 (a useless phone call) and a false negative costing €1,000 (a lost contract).
+
+| Threshold | False positives | False negatives | False positive cost | False negative cost | Total cost |
+|---|---|---|---|---|---|
+| 0.5 | 80 | 40 | 80 × 100 = €8,000 | 40 × 1,000 = €40,000 | €48,000 |
+| 0.3 | 200 | 15 | 200 × 100 = €20,000 | 15 × 1,000 = €15,000 | €35,000 |
+| 0.2 | 350 | 8 | 350 × 100 = €35,000 | 8 × 1,000 = €8,000 | €43,000 |
+
+The 0.3 threshold costs €35,000, against €48,000 for the default threshold: a saving of €13,000, 27% less. Lowering it further to 0.2 brings the cost back to €43,000 because false positives start to weigh more than the false negatives avoided. With the costs reversed, as in credit or automated moderation where a false positive has a legal or reputational cost, the optimal threshold rises. The profit curve by threshold, drawn on the time-based validation, makes the choice debatable in a meeting instead of arbitrary.
+
+## Drift: when the world changes under the model
+
+Drift is the decay of statistical assumptions after deployment, and it has three forms with three diagnoses. Covariate shift changes the input distribution while the relationship with the target stays the same: new customer segments, new devices, a change in channel mix. Prior shift changes class prevalence: fraud going from 0.1% to 1% shifts precision and profit with the model unchanged. Concept drift changes the relationship between input and target, for example a promotion that alters the price-demand link; it's the most serious because no rebalancing of inputs repairs it, and you need to retrain or redesign.
+
+Detection combines statistical and business signals. On features, a reference window is compared with the current one: Kolmogorov-Smirnov for numeric features, chi-square for categorical ones, the Population Stability Index with operational thresholds. The prime signal remains performance by segment on the live stream with delayed labels. When labels take weeks, the score distribution and the predicted positive rate are a useful proxy: if the predicted rate doubles for no business reason, something has changed upstream.
+
+A numerical example on a feature split into three bands: in the reference the shares are 60%, 30%, 10%; today 40%, 35%, 25%. PSI is the sum of (actual − expected) × ln(actual / expected). First band: (0.40 − 0.60) × ln(0.667) = −0.20 × (−0.405) = 0.081. Second: (0.35 − 0.30) × ln(1.167) = 0.05 × 0.154 = 0.008. Third: (0.25 − 0.10) × ln(2.5) = 0.15 × 0.916 = 0.137. The total is 0.081 + 0.008 + 0.137 = 0.226, in the band to investigate between 0.10 and 0.25, close to a break.
+
+```python
+# Drift monitoring: PSI per numeric feature
+# PSI < 0.1 modest; 0.1-0.25 investigate; > 0.25 break
+import numpy as np
+import pandas as pd
+
+def psi(expected, current, n_bins=10):
+    # Bins are defined on the reference window, never on the current one
+    edges = np.quantile(expected, np.linspace(0, 1, n_bins + 1))
+    edges[0], edges[-1] = -np.inf, np.inf  # tails always covered
+    e = pd.cut(expected, edges).value_counts(normalize=True).sort_index()
+    c = pd.cut(current, edges).value_counts(normalize=True).sort_index()
+    # Smoothing: avoids division by zero in empty bins
+    e, c = e.clip(lower=0.0001), c.clip(lower=0.0001)
+    return float(((c - e) * np.log(c / e)).sum())
+
+for column in NUMERIC_FEATURES:
+    value = psi(df_reference[column], df_current[column])
+    status = "OK" if value < 0.1 else ("INVESTIGATE" if value < 0.25 else "BREAK")
+    print(f"{column}: PSI={value:.3f} [{status}]")
+```
+
+## Monitoring, limits and the pre-deployment checklist
+
+A model without telemetry is an experiment left switched on in production. Minimum monitoring covers four layers. The data: volumes, completeness, schema and feature distributions, with thresholds written before deployment. The predictions: score distribution, positive rate, latency and fallbacks; a sudden flattening of scores often signals an upstream feature that has gone null. The outcomes: delayed performance as soon as labels mature, with windows consistent with the business cycle and not cumulative averages that dilute recent collapses. The decisions: what was done with the prediction, because systematic overrides by operators are the most honest signal that the model has lost its usefulness.
+
+Explicit limits are needed. Every model has a domain of validity: feature ranges seen, segments evaluated, horizons tested. Outside that domain it must degrade gracefully, refusing the prediction, routing it to human review or applying a documented conservative policy. The new shop with no history or the new product with no seasonality still produce a number, but it's extrapolation, not inference.
+
+Retraining isn't the automatic answer to every alarm. If the cause is a broken pipeline, retraining cements the damage into the new data. If it's genuine concept drift, retraining on the recent window helps but must be validated with a backtest that replicates the moment of the decision. If it's a structural change, such as a new price list or a new regulation, you need redesigned features and labels. Deployment without a tested rollback to the previous model is a bet, not engineering.
+
+Before signing off on deployment you need written answers to nine questions: which decision does the model improve, and who is accountable when it's wrong; on which time-based protocol was it validated, and which baseline did it beat; for each feature, which availability timestamp is guaranteed in production; which primary metric translates into cost per error; on which segments was it checked, and where is it worse than the current rule; at which threshold does the score become action; what is monitored from day one, and with which runbook; what are the limits of the domain of validity; what is the rollback plan, and when was it tested. If an answer is missing, the model stays a controlled experiment. Shadow mode, predicting without acting and comparing with the real outcome for a few weeks, is the honest bridge to production; a canary on a fraction of traffic comes after.
+
+## Typical evaluation mistakes
+
+### Celebrating a score that's too high
+
+The symptom is an AUC of 0.95 on a problem domain experts consider hard. It happens because a high metric pleases everyone and nobody has an interest in looking for the leak. It's fixed by comparing the random and time-based splits, auditing the timestamp of every feature and testing the removal of the most important features.
+
+### Using the 0.5 threshold by default
+
+The symptom is a model with good statistical metrics and a loss-making P&L. It happens because 0.5 is the libraries' default value and looks neutral, while it embeds the assumption that both errors cost the same. It's fixed by estimating the cost in euros of the two errors and choosing the threshold on the total-cost curve, as in the example going from €48,000 to €35,000.
+
+### Retraining at every drift alarm
+
+The symptom is a model regenerated every week that slowly gets worse. It happens because retraining looks like the universal remedy and nobody has classified the cause. It's fixed by distinguishing a broken pipeline, covariate shift, prior shift and concept drift before acting, and validating each new model with a backtest that replicates the real cadence.
+
+There's one last kind of honesty to cultivate: in some problems the model shouldn't go in at all. Insufficient data for the segment that matters, noisy labels with no hope of cleaning, error costs that no threshold makes acceptable, regulatory constraints that require native explainability. Evaluation also serves to say no, with numbers in hand, to a deployment the business wants but the data doesn't support.
+
+## Checks before putting a model into production
+
+1. For each feature of the model, which date proves the value really existed at prediction time?
+
+<details>
+<summary>Show answer</summary>
+
+The availability timestamp of the source table at the scoring date, for the specific instance, and the point-in-time semantics of the query that computes it. If the feature comes from a later update, from a join with the current state or from a statistic over the whole dataset, it's leakage and must be discarded or recomputed.
+
+</details>
+
+2. When is a time-based split with an embargo mandatory, and what do you conclude if the random split scores much higher?
+
+<details>
+<summary>Show answer</summary>
+
+It's mandatory when the data has a time order or labels mature late. A wide gap, for example AUC 0.95 against 0.72, almost always indicates leakage or time dependence: before any tuning you audit the features and retrain without the suspicious ones.
+
+</details>
+
+3. Missing a positive costs €1,000 and a false alarm €100. At threshold 0.5 you have 80 false positives and 40 false negatives; at 0.3 you have 200 and 15. Which do you choose?
+
+<details>
+<summary>Show answer</summary>
+
+At 0.5 the cost is 80 × 100 + 40 × 1,000 = €48,000; at 0.3 it's 200 × 100 + 15 × 1,000 = €35,000. You choose 0.3, saving €13,000, and check that there isn't an even better intermediate threshold on the cost curve.
+
+</details>
+
+4. Which signals do you monitor from day one in production, and what triggers the rollback?
+
+<details>
+<summary>Show answer</summary>
+
+You monitor data quality and schema, score distribution and positive rate, delayed performance on outcomes and the operators' override rate. Rollback is triggered when a threshold written before deployment is exceeded, for example PSI above 0.25 on an important feature or segment performance below the baseline, and the previous model can be restored with a single, already tested command.
+
+</details>
