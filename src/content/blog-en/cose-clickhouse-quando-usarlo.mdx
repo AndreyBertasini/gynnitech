@@ -1,0 +1,149 @@
+---
+enSlug: "what-is-clickhouse-when-to-use-it"
+translationReviewed: true
+title: "What ClickHouse is and when to use it (and when not to)"
+seoTitle: "What is ClickHouse and when to use it: a decision guide"
+description: "ClickHouse is an open-source columnar database for analytical queries on large volumes. When it pays off, when it does not, with a decision table and an SQL example."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "What is ClickHouse in one sentence?"
+    answer: "ClickHouse is an open-source, column-oriented database designed for analytics (OLAP): aggregations and filters over millions or billions of rows, with data written in large batches and read far more often than it is changed."
+  - question: "Can ClickHouse replace PostgreSQL or MySQL?"
+    answer: "Usually not. ClickHouse is not built for transactions, point updates or high-frequency single-row reads. It sits next to the transactional database, which remains the source of truth, and takes care of the analytical workloads."
+  - question: "Does ClickHouse support UPDATE and DELETE?"
+    answer: "Yes, but with a model that differs from a transactional one: changes are mutations that rewrite parts of the data, so they are expensive when frequent or targeted at single rows. They are fine for occasional corrections and deletions, not for updating one row at a time as an application would."
+  - question: "From how much data does ClickHouse make sense?"
+    answer: "There is no universal threshold. The practical signal is that aggregation queries on your current database become slow or force you into replicas, precomputed views and ever more specific indexes. Below a few million rows, a well-indexed relational database is usually enough."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+**ClickHouse is an open-source, column-oriented database built to run analytical queries (sums, counts, averages, percentiles) on large tables quickly. You use it when data arrives in large batches and is read far more than it is modified; it does not replace an application's transactional database.**
+
+That is the short answer. The rest of the article is about where the boundary lies, because that is where the wrong decisions get made: ClickHouse adopted for a workload that does not belong to it, or ignored when analysis on a relational database has already hit its limits.
+
+## What does "columnar" mean, and why does it change queries?
+
+A transactional database (OLTP, such as PostgreSQL or MySQL) stores data row by row. That is the right choice when the application reads or writes a whole order: all the fields of that row sit next to each other on disk.
+
+An analytical database (OLAP) stores data column by column. A query such as "revenue by country last month" needs three columns out of fifty; a columnar engine reads only those three, and the values of a single column, being homogeneous, compress well. The cost is on the write side: reassembling or modifying a single row means touching many separate files.
+
+In ClickHouse this choice turns into three design habits:
+
+- writes happen in batches (inserting many rows at a time, not one at a time);
+- data is sorted by the table's `ORDER BY` key, which drives a sparse index: it skips whole blocks instead of looking up a row;
+- the primary key does not enforce uniqueness. It is there to sort and skip data, not to guarantee that a value appears only once.
+
+For the full picture of the storage model, the lesson [ClickHouse fundamentals](/course/real-time-analytics/clickhouse-fondamenti/) (in Italian) starts here. For the wider context of OLAP and data warehouses, see [OLAP](/course/data-warehousing/olap/) (in Italian).
+
+## A minimal example: 3 million events
+
+All the data in this article is synthetic, generated in the example with `numbers()`: none of it comes from a real customer. The table holds events of three types (view, click, purchase) spread across 2026, with four countries.
+
+```sql
+CREATE TABLE events
+(
+    ts DateTime,
+    user_id UInt32,
+    country LowCardinality(String),
+    type LowCardinality(String),
+    amount Decimal(10, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (type, ts);
+```
+
+```sql
+INSERT INTO events
+SELECT
+    toDateTime('2026-01-01 00:00:00') + number * 10,
+    number % 50000,
+    ['IT', 'DE', 'FR', 'ES'][number % 4 + 1],
+    ['view', 'click', 'purchase'][number % 3 + 1],
+    if(number % 3 = 2, toDecimal64((number % 200) + 1, 2), toDecimal64(0, 2))
+FROM numbers(3000000);
+```
+
+Now the typical dashboard query: purchases and revenue by country in February.
+
+```sql
+SELECT country, count() AS purchases, sum(amount) AS revenue
+FROM events
+WHERE type = 'purchase' AND ts >= '2026-02-01' AND ts < '2026-03-01'
+GROUP BY country
+ORDER BY country;
+```
+
+Running these three blocks in chDB 4.5.1, the query returns 20,160 purchases for each country and reads 81,920 of the 3,000,000 rows inserted (about 1.1 MB). The reason lies in the structure: the monthly partition and the `(type, ts)` key make it possible to discard everything that is not a February purchase without reading it. The figure holds for this synthetic dataset and this sort order; on real data it depends on distribution, key and block size.
+
+## When is ClickHouse the right choice?
+
+ClickHouse performs best when these conditions hold together:
+
+1. **Lots of data, written as appends.** Logs, product events, telemetry, transactions that have already happened: rows that normally never change again.
+2. **Aggregation queries.** Groupings, time series, percentiles, distinct counts over many rows but few columns.
+3. **A few query shapes, repeated.** Dashboards and reports with predictable filters, which let you choose a good sort key.
+4. **Low latency on fresh data.** When the report cannot wait for an overnight batch load.
+
+Typical use cases: product analytics, observability, operational dashboards, marketing campaign analysis on raw events. A practical path to building one is in the lesson [Real-time dashboards](/course/real-time-analytics/dashboards/) (in Italian).
+
+## When is ClickHouse not the right choice?
+
+Here are the real limits, and it is worth being explicit about them.
+
+**Point UPDATEs and DELETEs.** In ClickHouse a change is a mutation: it rewrites the affected data parts instead of changing a row in place. That is fine for bulk corrections or deletions (for example a user's erasure request); as a continuous update mechanism, it is not. On the example above, deleting all of one user's events looks like this:
+
+```sql
+ALTER TABLE events DELETE WHERE user_id = 7 SETTINGS mutations_sync = 1;
+```
+
+```sql
+SELECT count() AS remaining FROM events WHERE user_id = 7;
+```
+
+It works, and after the mutation that user's events are gone (the query returns 0), but the rewrite touched the table's data parts, not a single row as in PostgreSQL. The lesson [DELETE and UPDATE](/course/real-time-analytics/delete-e-update/) (in Italian) explains why.
+
+**Transactions.** If several operations must succeed or fail together (a bank transfer, an order with stock and payment), you need a transactional database. ClickHouse is not designed for that use: check the current state of support in the [official documentation](https://clickhouse.com/docs) before building on it.
+
+**High concurrency of point writes and reads.** Thousands of requests per second that read or write a single row by key belong to an OLTP database or a key-value store. In ClickHouse, searching for a value that is not in the sort key means scanning the whole column. On the same synthetic data, a lookup by `user_id`, which is not part of `ORDER BY`, works but has no shortcut:
+
+```sql
+SELECT count() AS events FROM events WHERE user_id = 9;
+```
+
+The run returns 60 events and reads 2,999,940 rows, that is the whole table minus the 60 events of user 7 deleted just above. For a dashboard this is irrelevant; as an application lookup repeated thousands of times per second, it is the signal that you need a different tool.
+
+**Very heavy joins.** ClickHouse supports joins, but the best setup is usually a wide, denormalised table, with small dimensions handled as dictionaries. Joins between two huge tables require design work and memory; this is not the model of an ordinary normalised schema. For the alternatives, see [Dictionaries](/course/real-time-analytics/dizionari/) (in Italian).
+
+## Decision table
+
+| Situation | ClickHouse | Relational database (e.g. PostgreSQL) |
+|---|---|---|
+| Aggregations over hundreds of millions of rows | Suitable | Possible only with heavy optimisation |
+| Append-only data (logs, events) | Suitable | Suitable up to moderate volumes |
+| Updating or deleting one row at a time | Poorly suited | Suitable |
+| Transactions across several tables | Not its purpose | Suitable |
+| Reading one row by key, many times per second | Poorly suited | Suitable |
+| Normalised schema with many joins | Possible, needs care | Suitable |
+| Dashboards with predictable filters and low latency | Suitable | Depends on volume |
+
+The practical rule: if the typical question is "how many, how much, on average" across many rows, look at ClickHouse. If it is "give me record 4821 and update it", stay on the transactional database. Many systems use both, as the comparison in [ClickHouse vs PostgreSQL for analytics](/en/blog/clickhouse-vs-postgresql/) explains.
+
+## When outside help makes sense
+
+The trickiest step is not installing ClickHouse but deciding the schema, the sort key and the loading flow: mistakes in those choices are paid for later, once the data is already loaded. If you are evaluating ClickHouse for a concrete case, the [ClickHouse consulting](/en/clickhouse-consulting/) page explains how I work on assessments and migrations; the starting point for all the content is the [ClickHouse](/en/clickhouse/) hub.
+
+To go further on your own, the course also includes [Query optimisation](/course/real-time-analytics/clickhouse-ottimizzazione/) and [Materialized views](/course/real-time-analytics/materialized-views/) (both in Italian).
+
+## Summary
+
+- ClickHouse is a columnar database for analytics on large volumes, not a replacement for the transactional database.
+- It works well with append-only data, aggregation queries and an `ORDER BY` key designed around the queries.
+- UPDATE and DELETE exist as mutations: acceptable for occasional interventions, not for application use.
+- Transactions, highly concurrent point reads and massive joins are not its territory.
+- The figures quoted come from synthetic data generated in the example and run in chDB 4.5.1; check them on your own workload before deciding.
+
+Source: [official ClickHouse documentation](https://clickhouse.com/docs).

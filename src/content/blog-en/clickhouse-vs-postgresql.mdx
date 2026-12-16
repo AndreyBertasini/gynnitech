@@ -1,0 +1,172 @@
+---
+enSlug: "clickhouse-vs-postgresql"
+translationReviewed: true
+title: "ClickHouse vs PostgreSQL for analytics: when to use which"
+seoTitle: "ClickHouse vs PostgreSQL for analytics: a guide"
+description: "An honest comparison of ClickHouse and PostgreSQL for analytics: architecture, indexes, transactions, when PostgreSQL stays and when a hybrid architecture is needed."
+category: "ClickHouse"
+date: "2026-12-15"
+dateModified: "2026-12-16"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Is ClickHouse better than PostgreSQL for analytics?"
+    answer: "It depends on the workload. ClickHouse is designed for aggregations over large volumes thanks to columnar storage; PostgreSQL is a row-based transactional database that handles analytics on moderate volumes well. If your analytical queries are already fast on PostgreSQL, there is no reason to switch."
+  - question: "Can I use ClickHouse instead of PostgreSQL for my application?"
+    answer: "Generally not. ClickHouse does not offer transactions and point updates in the sense of an OLTP database. The most common choice is to keep PostgreSQL as the application's source of truth and replicate the data to ClickHouse for analysis."
+  - question: "How do you move data from PostgreSQL to ClickHouse?"
+    answer: "The most common routes are periodic loading of exports, reading directly from PostgreSQL through ClickHouse's integration functions, and change data capture, which replicates every change. The choice depends on the freshness you need and on how many UPDATEs and DELETEs hit the source tables."
+  - question: "When does it make sense to stay on PostgreSQL for analytics?"
+    answer: "When the data fits in a few tens of millions of rows or fewer, queries are already acceptable with suitable indexes and partitions, and the team already knows PostgreSQL. Adding a second database has a real operational cost."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+**PostgreSQL is a row-based transactional database that can also do analytics; ClickHouse is a columnar database built for analytics, without PostgreSQL's transactional guarantees. You use PostgreSQL for the application, you consider ClickHouse for aggregations over large volumes of events, and often you use both.**
+
+The "which one is faster" comparison is not very useful: it depends on schema, indexes, volumes and queries. It is more useful to understand what each engine optimises, because that determines when to use one, the other, or both.
+
+## How does the storage architecture differ?
+
+PostgreSQL stores each table as a set of rows: all the fields of a record are contiguous. Reading or modifying a whole order is efficient; summing one column over hundreds of millions of rows, on the other hand, forces it to read the columns the query does not use as well, unless an index or a precomputed view covers the case.
+
+ClickHouse stores each column in separate files, sorted by the table's `ORDER BY` key, and compresses them per column. A query that touches three columns out of fifty reads only those three. In exchange, modifying a row is expensive, because its values are scattered across many files.
+
+This basic difference explains almost everything in the table below. The basics of the columnar model are in the lesson [ClickHouse fundamentals](/course/real-time-analytics/clickhouse-fondamenti/) (in Italian); for the OLAP vs OLTP picture, see [OLAP](/course/data-warehousing/olap/) (in Italian).
+
+## Comparison table
+
+The table lists only documented architectural properties. It contains no benchmarks and no prices: the former depend on the workload, the latter on vendor and configuration.
+
+| Property | PostgreSQL | ClickHouse |
+|---|---|---|
+| Storage model | Row-based (heap) | Columnar, one file per column |
+| Workload it is designed for | OLTP, with good support for analytical queries | OLAP: aggregations over large volumes |
+| Indexes | B-tree, hash, GIN, GiST, BRIN and others; per-row index | Sparse primary index on the `ORDER BY` key, plus skip indexes |
+| Primary key uniqueness | Enforces uniqueness | Does not enforce uniqueness: it is used to sort and skip data |
+| Transactions | ACID, multi-statement, MVCC concurrency control | Much more limited guarantees; not a transactional database |
+| UPDATE / DELETE | Per row, native and frequent | Mutations that rewrite data parts; meant for occasional use |
+| Writes | Efficient single inserts | Batch inserts of many rows |
+| Point reads by key | The natural use case | Possible, but with no shortcut outside the sort key |
+| Joins | Mature planner, normalised schemas | Supported; wide tables and dictionaries are usually preferred |
+| Concurrency | Many connections with short transactions | Fewer concurrent queries, each heavy and parallelised |
+
+For the details of each point, the source is the official documentation: [PostgreSQL](https://www.postgresql.org/docs/) and [ClickHouse](https://clickhouse.com/docs).
+
+## When does PostgreSQL remain the right choice?
+
+It remains the right choice in four situations, more common than the marketing of analytical databases suggests.
+
+1. **The volume is moderate.** With well-chosen indexes, partitioning and a few materialised views, PostgreSQL handles plenty of analysis without trouble. Adding a second system has costs: data replication, monitoring, skills.
+2. **The data changes.** Orders that move from "open" to "shipped", customer records that get updated: the data lives and is modified, and PostgreSQL does that natively.
+3. **You need point reads and transactions** on the same data you analyse.
+4. **The team is small.** A single engine to run is a concrete advantage.
+
+## When does ClickHouse pay off?
+
+It pays off when the data is a stream of facts that never change again (events, logs, closed transactions), the volume grows and analytical queries are the main workload. The typical signal is the pile-up of workarounds on PostgreSQL: more and more precomputed aggregates, dedicated read replicas, queries competing with the application's own. At that point, moving analysis to a columnar engine takes load off the transactional database and simplifies the queries.
+
+## How do the same queries compare?
+
+A concrete example. All the data is synthetic, generated in the example with `numbers()`: two million orders spread across five categories, 40,000 customers and about 700 days starting on 1 January 2025.
+
+```sql
+CREATE TABLE orders
+(
+    order_id UInt64,
+    customer_id UInt32,
+    category LowCardinality(String),
+    created_on Date,
+    total Decimal(10, 2)
+)
+ENGINE = MergeTree
+ORDER BY (category, created_on);
+```
+
+```sql
+INSERT INTO orders
+SELECT
+    number,
+    cityHash64(number) % 40000,
+    ['home', 'sport', 'books', 'tech', 'fashion'][number % 5 + 1],
+    toDate('2025-01-01') + (number % 700),
+    toDecimal64(5 + (cityHash64(number, 7) % 30000) / 100, 2)
+FROM numbers(2000000);
+```
+
+The analytical query: orders, distinct customers, revenue and the 90th percentile of the order value by month, in the `tech` category from 2026.
+
+```sql
+SELECT
+    toStartOfMonth(created_on) AS month,
+    category,
+    count() AS orders,
+    uniqExact(customer_id) AS customers,
+    round(sum(total), 2) AS revenue,
+    round(quantile(0.9)(total), 2) AS p90_order_value
+FROM orders
+WHERE category = 'tech' AND created_on >= '2026-01-01'
+GROUP BY month, category
+ORDER BY month;
+```
+
+Run in chDB 4.5.1, it returns 11 rows, one per month from January to November 2026, and reads 197,760 of the 2,000,000 rows (about 3 MB). The `(category, created_on)` key made it possible to skip everything that is not `tech` or is older than 2026. The monthly values are almost identical because the data is synthetic and uniform: the example shows the read mechanism, not a business trend.
+
+The PostgreSQL equivalent uses a different syntax for the same calculations. I did not run it in this environment, so read it as a syntax translation, not as a measurement:
+
+```text
+-- Equivalent syntax for PostgreSQL (not run here)
+SELECT
+    date_trunc('month', created_on)::date AS month,
+    category,
+    count(*) AS orders,
+    count(DISTINCT customer_id) AS customers,
+    round(sum(total), 2) AS revenue,
+    round((percentile_cont(0.9) WITHIN GROUP (ORDER BY total))::numeric, 2) AS p90_order_value
+FROM orders
+WHERE category = 'tech' AND created_on >= DATE '2026-01-01'
+GROUP BY 1, 2
+ORDER BY 1;
+```
+
+On PostgreSQL the plan depends on the indexes you create, for example one on `(category, created_on)`, and on the fact that the engine, reading whole rows, also reads the unused columns when no index covers the query. How it behaves on your workload is something `EXPLAIN ANALYZE` will tell you, not a general rule.
+
+Now the opposite case: finding all the orders of one customer, a column that is not part of `ORDER BY`.
+
+```sql
+SELECT count() AS orders, round(avg(total), 2) AS average
+FROM orders
+WHERE customer_id = 12345;
+```
+
+It returns 50 orders and reads all 2,000,000 rows of the column. In PostgreSQL a B-tree index on `customer_id` would be enough to go straight to the relevant rows: that is the access pattern a row-based database with indexes is designed for. Deleting those orders in ClickHouse is possible, but it goes through a mutation:
+
+```sql
+ALTER TABLE orders DELETE WHERE customer_id = 12345 SETTINGS mutations_sync = 1;
+```
+
+```sql
+SELECT count() AS remaining FROM orders WHERE customer_id = 12345;
+```
+
+After the mutation the query returns 0 orders. The command rewrote the data parts involved: that is fine for a customer's erasure request, not as an operation run for every cancelled order. The course covers it in [DELETE and UPDATE](/course/real-time-analytics/delete-e-update/) (in Italian).
+
+## When does a hybrid architecture make sense?
+
+It is the most common setup when both workloads are real. PostgreSQL remains the application's source of truth: writes, transactions, updates. ClickHouse receives a copy of the data useful for analysis and answers dashboards and reports without weighing on the operational database.
+
+There are three questions to settle in advance:
+
+- **How the data arrives.** Periodic loads, direct reads from PostgreSQL or continuous replication. The change flow is covered in [CDC pattern](/course/real-time-analytics/cdc-pattern/) (in Italian).
+- **What happens to changes.** If a row changes in PostgreSQL, the copy in ClickHouse has to handle the new version: usually by modelling the data as append-only events.
+- **Which of the two is the truth** when the numbers do not match. Decide it and write it down before someone notices in a meeting.
+
+## When outside help makes sense
+
+The hard part of a hybrid architecture is not the two engines but the boundary between them: sort keys, handling of changes, reconciling the numbers. If you are evaluating whether and how to introduce ClickHouse next to PostgreSQL, the [ClickHouse consulting](/en/clickhouse-consulting/) page describes how I work; the [ClickHouse](/en/clickhouse/) hub collects guides and lessons. To start on your own, the entry point is [what ClickHouse is and when to use it](/en/blog/what-is-clickhouse-when-to-use-it/), followed by [Query optimisation](/course/real-time-analytics/clickhouse-ottimizzazione/) (in Italian).
+
+## Summary
+
+- PostgreSQL optimises rows, transactions and changes; ClickHouse optimises columns, aggregations and batch writes.
+- PostgreSQL's index points to the row; ClickHouse's index is sparse and drives block skipping on the sort key.
+- PostgreSQL stays with moderate volumes, changing data and transactions; ClickHouse fits when data is append-only events and aggregations dominate.
+- A hybrid architecture is common, but it needs explicit decisions on data flow and source of truth.
+- The figures in this article (11 months, 197,760 rows read, 50 orders) come from synthetic data run in chDB 4.5.1; the PostgreSQL part was not run.
