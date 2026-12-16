@@ -102,7 +102,7 @@ const it: AboutCopy = {
     { step: '05 · Azione', name: 'Decisione', text: 'Dashboard, alert, reverse ETL verso i team' },
   ],
   certLabel: 'Certificazioni',
-  certTitle: 'Verificate dai vendor <em>dello stack che uso.</em>',
+  certTitle: 'Rilasciate dai vendor <em>dello stack che uso.</em>',
   chIssuer: 'ClickHouse, Inc.',
   chDate: 'Nov 2026',
   chName: 'ClickHouse Certified Developer',
@@ -110,7 +110,7 @@ const it: AboutCopy = {
   cfIssuer: 'Confluent, an IBM Company',
   cfDate: 'Gen 2026',
   cfName: 'Data Streaming Engineer',
-  viewCertificate: 'Verifica ↗',
+  viewCertificate: 'Visualizza certificato ↗',
   otherCerts: [
     { issuer: 'Databricks', name: 'Azure Databricks Platform Architect', date: '2025 · valida fino 2027' },
     { issuer: 'Anthropic', name: 'Building with the Claude API', date: '2026' },

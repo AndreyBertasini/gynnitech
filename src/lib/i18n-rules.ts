@@ -45,6 +45,7 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/privacy/', en: '/en/privacy/', source: 'src/pages/en/privacy.astro' },
   { it: '/cookie-policy/', en: '/en/cookie-policy/', source: 'src/pages/en/cookie-policy.astro' },
   { it: '/gdpr/', en: '/en/gdpr/', source: 'src/pages/en/gdpr.astro' },
+  { it: '/course/learning-path/', en: '/en/learning-path/', source: 'src/pages/en/learning-path.astro' },
   { it: '/perche-questo-corso/', en: '/en/why-this-course/', source: 'src/pages/en/why-this-course.astro' },
   // Glossary: only the terms that have an English text (src/data/glossary-en/).
   { it: GLOSSARY_IT_INDEX, en: GLOSSARY_EN_INDEX, source: 'src/pages/en/glossary/index.astro' },
