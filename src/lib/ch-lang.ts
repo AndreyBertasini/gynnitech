@@ -49,16 +49,143 @@ export const CH_LANDING_EN: ChPage = {
   faq: faqLandingEn,
 };
 
+export const CH_HUB_EN_PATH = '/en/clickhouse/';
+
+const faqGeneralEn: ChFaq[] = [
+  {
+    q: 'When does ClickHouse make sense?',
+    a: 'When the workload is analytical: lots of append-only data, queries that aggregate millions or billions of rows over a few columns, and a latency target of seconds or less. It does not make sense as a transactional database with frequent single-row updates.',
+  },
+  {
+    q: 'Does ClickHouse replace PostgreSQL?',
+    a: 'Almost never. In sound architectures PostgreSQL stays the transactional system and ClickHouse receives a copy of the events for analysis. Replacing it only makes sense if the workload was already almost entirely analytical.',
+  },
+  {
+    q: 'ClickHouse Cloud or self-hosted?',
+    a: 'Managed reduces operational work (upgrades, backups, scaling); self-hosted gives more control over hardware, network and steady-state cost but needs in-house skills. The choice depends on volumes, data-residency constraints and the team you have, not on a general rule.',
+  },
+  {
+    q: 'How long does a migration from PostgreSQL take?',
+    a: 'It depends on the number of tables, the quality of the data and how many queries need rewriting. A feasibility trial on a narrow use case is measured in weeks; a full migration with dual writes and result comparison takes longer. A serious estimate only comes after reviewing the schema.',
+  },
+  {
+    q: 'Can I check your skills before hiring you?',
+    a: 'Yes: the ClickHouse Certified Developer certificate is public, the technical articles contain runnable SQL, and the GinnyTech course is free to read. The free tools (health check, cost calculator, benchmark) show method and limits.',
+  },
+];
+
+const day = '2026-12-15';
+const enPage = (
+  path: string,
+  source: string,
+  label: string,
+  title: string,
+  description: string,
+  h1: string,
+  kind: ChPage['kind'],
+  faq?: ChFaq[],
+): ChPage => ({ path, source, label, title, description, h1, dateModified: day, kind, ...(faq ? { faq } : {}) });
+
+/** Pagine inglesi del polo ClickHouse (oltre alla landing). Gli strumenti interattivi restano solo in italiano. */
+export const CH_EN_PAGES: ChPage[] = [
+  CH_LANDING_EN,
+  enPage(
+    CH_HUB_EN_PATH,
+    'src/pages/en/clickhouse/index.astro',
+    'ClickHouse',
+    'ClickHouse: services, guides and tools | GinnyTech',
+    'GinnyTech ClickHouse hub: consulting services, technical guides with runnable SQL, a free health check, a cost calculator and reproducible benchmarks.',
+    'ClickHouse: services, guides and free tools',
+    'hub',
+  ),
+  enPage(
+    '/en/clickhouse/implementation/',
+    'src/pages/en/clickhouse/implementation.astro',
+    'Implementation',
+    'ClickHouse implementation in your company | GinnyTech',
+    'How to implement ClickHouse in a company: choosing the use case, MergeTree data model, ingestion, security and observability. A three-phase path with exit criteria.',
+    'ClickHouse implementation in your company',
+    'service',
+  ),
+  enPage(
+    '/en/clickhouse/migration/',
+    'src/pages/en/clickhouse/migration.astro',
+    'Migration',
+    'Migrating to ClickHouse from PostgreSQL | GinnyTech',
+    'Migrating to ClickHouse from PostgreSQL or another data warehouse: dual writes, reconciliation of results, cutover and rollback. Method and deliverables.',
+    'Migrating to ClickHouse from PostgreSQL and other data warehouses',
+    'service',
+  ),
+  enPage(
+    '/en/clickhouse/tuning/',
+    'src/pages/en/clickhouse/tuning.astro',
+    'Tuning',
+    'ClickHouse performance tuning | GinnyTech',
+    'ClickHouse performance tuning: ORDER BY, partitions, data types, slow queries and merges. We start from rows_read and system.parts, not from impressions.',
+    'ClickHouse performance tuning',
+    'service',
+  ),
+  enPage(
+    '/en/clickhouse/cloud/',
+    'src/pages/en/clickhouse/cloud.astro',
+    'ClickHouse Cloud',
+    'ClickHouse Cloud or self-hosted: how to choose',
+    'ClickHouse Cloud or self-hosted? Selection criteria based on workload, team, data-residency constraints and cost, with a checklist to compare the two options.',
+    'ClickHouse Cloud or self-hosted: selection criteria',
+    'service',
+  ),
+  enPage(
+    '/en/clickhouse/training/',
+    'src/pages/en/clickhouse/training.astro',
+    'Training',
+    'ClickHouse training for teams | GinnyTech',
+    'ClickHouse training for teams of analysts and data engineers: the free GinnyTech course with runnable SQL (in Italian) and tailored company workshops.',
+    'ClickHouse training for data teams',
+    'service',
+  ),
+  enPage(
+    '/en/clickhouse/faq/',
+    'src/pages/en/clickhouse/faq.astro',
+    'FAQ',
+    'ClickHouse FAQ: costs, migration, Cloud | GinnyTech',
+    'Straight answers to the most frequent ClickHouse questions: when to use it, how it compares with PostgreSQL, Cloud or self-hosted, migration, costs and consulting.',
+    'ClickHouse: frequently asked questions',
+    'faq',
+    faqGeneralEn,
+  ),
+];
+
+/** Coppie pagina italiana -> pagina inglese (solo le pagine realmente tradotte). */
+export const CH_EN_PAIRS: Array<{ it: string; en: string }> = [
+  { it: '/consulenza/clickhouse/', en: CH_LANDING_EN_PATH },
+  { it: '/clickhouse/', en: CH_HUB_EN_PATH },
+  { it: '/clickhouse/implementazione/', en: '/en/clickhouse/implementation/' },
+  { it: '/clickhouse/migrazione/', en: '/en/clickhouse/migration/' },
+  { it: '/clickhouse/ottimizzazione/', en: '/en/clickhouse/tuning/' },
+  { it: '/clickhouse/cloud/', en: '/en/clickhouse/cloud/' },
+  { it: '/clickhouse/formazione/', en: '/en/clickhouse/training/' },
+  { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/' },
+];
+
+/** Coppia hreflang di una pagina (it o en), se esiste la traduzione. */
+export const chAlternatesFor = (path: string): { it: string; en: string } | undefined =>
+  CH_EN_PAIRS.find((p) => p.it === path || p.en === path);
+
 export const chPageFor = (lang: ChLang, path: string): ChPage => {
   if (lang === 'en') {
-    if (path === CH_LANDING_EN_PATH) return CH_LANDING_EN;
+    const page = CH_EN_PAGES.find((p) => p.path === path);
+    if (page) return page;
     throw new Error(`[ch-lang] pagina inglese non registrata: ${path}`);
   }
   return chPage(path);
 };
 
-export const chCrumbsFor = (lang: ChLang, page: ChPage) =>
-  lang === 'en' ? [{ name: 'Home', path: '/en/' }, { name: page.label, path: page.path }] : chCrumbs(page);
+export const chCrumbsFor = (lang: ChLang, page: ChPage) => {
+  if (lang === 'it') return chCrumbs(page);
+  const hub = CH_EN_PAGES.find((p) => p.path === CH_HUB_EN_PATH)!;
+  if (page.path === CH_HUB_EN_PATH || page.path === CH_LANDING_EN_PATH) return [{ name: 'Home', path: '/en/' }, { name: page.label, path: page.path }];
+  return [{ name: 'Home', path: '/en/' }, { name: hub.label, path: hub.path }, { name: page.label, path: page.path }];
+};
 
 export const chUi = {
   it: {
@@ -117,17 +244,19 @@ export const chUi = {
   },
 } as const;
 
+/** Link «Continua con ClickHouse» della versione inglese: pagine tradotte e strumenti ancora solo italiani. */
 export const chRelatedEn: Array<{ path: string; label: string }> = [
-  { path: '/clickhouse/', label: 'ClickHouse hub: guides and tools (Italian)' },
-  { path: '/clickhouse/implementazione/', label: 'Implementation (Italian)' },
-  { path: '/clickhouse/migrazione/', label: 'Migration (Italian)' },
-  { path: '/clickhouse/ottimizzazione/', label: 'Tuning (Italian)' },
-  { path: '/clickhouse/cloud/', label: 'Cloud or self-hosted (Italian)' },
-  { path: '/clickhouse/formazione/', label: 'Training (Italian)' },
+  { path: CH_LANDING_EN_PATH, label: 'ClickHouse consulting' },
+  { path: CH_HUB_EN_PATH, label: 'ClickHouse hub: guides and tools' },
+  { path: '/en/clickhouse/implementation/', label: 'Implementation' },
+  { path: '/en/clickhouse/migration/', label: 'Migration' },
+  { path: '/en/clickhouse/tuning/', label: 'Tuning' },
+  { path: '/en/clickhouse/cloud/', label: 'ClickHouse Cloud' },
+  { path: '/en/clickhouse/training/', label: 'Training' },
   { path: '/clickhouse/health-check/', label: 'Health check (Italian)' },
   { path: '/clickhouse/costi/', label: 'Cost calculator (Italian)' },
   { path: '/clickhouse/benchmark/', label: 'Benchmarks (Italian)' },
-  { path: '/clickhouse/faq/', label: 'FAQ (Italian)' },
+  { path: '/en/clickhouse/faq/', label: 'FAQ' },
 ];
 
 export const chForm = {

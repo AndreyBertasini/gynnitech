@@ -30,4 +30,11 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/about/', en: '/en/about/', source: 'src/pages/en/about.astro' },
   { it: '/contact/', en: '/en/contact/', source: 'src/pages/en/contact.astro' },
   { it: '/consulenza/clickhouse/', en: '/en/clickhouse-consulting/', source: 'src/pages/en/clickhouse-consulting.astro' },
+  { it: '/clickhouse/', en: '/en/clickhouse/', source: 'src/pages/en/clickhouse/index.astro' },
+  { it: '/clickhouse/implementazione/', en: '/en/clickhouse/implementation/', source: 'src/pages/en/clickhouse/implementation.astro' },
+  { it: '/clickhouse/migrazione/', en: '/en/clickhouse/migration/', source: 'src/pages/en/clickhouse/migration.astro' },
+  { it: '/clickhouse/ottimizzazione/', en: '/en/clickhouse/tuning/', source: 'src/pages/en/clickhouse/tuning.astro' },
+  { it: '/clickhouse/cloud/', en: '/en/clickhouse/cloud/', source: 'src/pages/en/clickhouse/cloud.astro' },
+  { it: '/clickhouse/formazione/', en: '/en/clickhouse/training/', source: 'src/pages/en/clickhouse/training.astro' },
+  { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/', source: 'src/pages/en/clickhouse/faq.astro' },
 ];
