@@ -1,0 +1,258 @@
+---
+enSlug: "funnel-in-sql-sequential-steps-and-conversion-windows"
+translationReviewed: true
+title: "Funnel in SQL: sequential steps and conversion windows"
+description: >-
+  Build a three-step funnel in ClickHouse with windowFunnel, enforce chronological order per user, declare the conversion window and the denominator and exclude from the reading users whose window has not yet matured, with input tables and per-user levels verified.
+module: "Module 14: Advanced SQL for analysis"
+order: 10
+category: Decision
+headerImage: /course-headers/advanced-sql-funnel-e-sessionizzazione-ginnytech-ad.webp
+headerImageAlt: >-
+  Funnel, Sessionization and User Paths - official lesson image
+  on GinnyTech, created by AD
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - advanced-sql/coorti-e-retention
+learningObjectives:
+  - Build an ordered three-step funnel with windowFunnel and read the maximum level reached by each user
+  - Compute step-to-step rates and overall conversion by declaring the conversion window and the denominator
+  - Exclude from the denominator the users whose window is not yet mature and measure the effect on the rate
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: a SaaS product measures onboarding in three steps, `signup_started`, `workspace_created` and `first_report_exported`. The team counts the distinct users for each event in the month: 1,000 at step 1, 620 at step 2 and 710 at step 3. The step rate between the second and third step comes out as 710 / 620 = 114.5%, an impossible value for a funnel. No count is wrong: the flaw is having counted three independent sets of users and read them as three stages of the same path.
+
+> **Key idea:** a funnel isn't three counts side by side but a chain per user; a user advances to the next step only if the event comes after the previous one and within a declared window.
+
+The lesson starts from ten users so that every number can be verified by hand, then shows how the same logic scales to millions of events with a single aggregate function.
+
+## Counting events isn't following a path
+
+The data are 23 events from ten users in the `fct_product_events` table. Some users complete the path on different days, one goes through it in reversed order, others stop halfway.
+
+```sql
+-- Onboarding events of 10 users (example numbers)
+CREATE TABLE fct_product_events
+(
+    user_id String,
+    event_name String,
+    occurred_at DateTime
+) ENGINE = Memory;
+
+INSERT INTO fct_product_events VALUES
+('u1', 'signup_started', '2026-11-01 09:00:00'), ('u1', 'workspace_created', '2026-11-01 09:10:00'),
+('u1', 'first_report_exported', '2026-11-02 10:00:00'),
+('u2', 'signup_started', '2026-11-01 10:00:00'), ('u2', 'workspace_created', '2026-11-01 10:30:00'),
+('u3', 'signup_started', '2026-11-02 08:00:00'), ('u3', 'workspace_created', '2026-11-02 08:05:00'),
+('u3', 'first_report_exported', '2026-11-12 08:00:00'),
+('u4', 'first_report_exported', '2026-11-03 11:00:00'), ('u4', 'signup_started', '2026-11-03 11:30:00'),
+('u4', 'workspace_created', '2026-11-03 11:40:00'),
+('u5', 'signup_started', '2026-11-04 12:00:00'),
+('u6', 'signup_started', '2026-11-05 12:00:00'), ('u6', 'workspace_created', '2026-11-06 12:00:00'),
+('u6', 'first_report_exported', '2026-11-07 12:00:00'),
+('u7', 'signup_started', '2026-11-17 12:00:00'), ('u7', 'workspace_created', '2026-11-17 12:20:00'),
+('u8', 'signup_started', '2026-11-18 09:00:00'),
+('u9', 'signup_started', '2026-11-08 09:00:00'), ('u9', 'workspace_created', '2026-11-08 09:30:00'),
+('u9', 'first_report_exported', '2026-11-09 09:00:00'),
+('u10', 'signup_started', '2026-11-09 09:00:00'), ('u10', 'workspace_created', '2026-11-09 10:00:00');
+```
+
+The loose funnel counts, for each event, the distinct users who generated it at least once.
+
+```sql
+-- Loose funnel: three independent counts, no order, no window
+SELECT
+    countIf(event_name = 'signup_started') AS step1,
+    countIf(event_name = 'workspace_created') AS step2,
+    countIf(event_name = 'first_report_exported') AS step3
+FROM (SELECT DISTINCT user_id, event_name FROM fct_product_events);
+```
+
+The result is 10, 8 and 5. This time the volumes are monotonic, but the 5 hides two flaws: user `u4` exported the report before signing up, and user `u3` exported it ten days after signup. The loose funnel counts both as converted. To choose what to count you need to distinguish three definitions.
+
+| Funnel type | Constraint | Denominator | When to use it |
+| :--- | :--- | :--- | :--- |
+| Loose | No order | Users with event 1 | Rough estimate, never for flow decisions |
+| Ordered, open window | `t1 < t2 < t3` | Users with step 1 | Onboarding with long, variable times |
+| Ordered, closed window | Order and completion within N days of `t1` | Users with matured window | Comparisons between cohorts and weeks |
+
+## windowFunnel: order and window in one function
+
+ClickHouse offers `windowFunnel(window_in_seconds)(time, condition1, condition2, ...)`. For each user the function looks for the longest chain of events satisfying the conditions in the given order, with each subsequent event within the window from the first, and returns the level reached: 0 if not even the first step is present, then 1, 2, 3. Intermediate events not listed are tolerated, exactly what's needed in product funnels, where between two steps the user performs other actions.
+
+```sql
+-- Maximum level reached per user with a 7-day window (604800 seconds)
+SELECT
+    user_id,
+    windowFunnel(604800)(
+        occurred_at,
+        event_name = 'signup_started',
+        event_name = 'workspace_created',
+        event_name = 'first_report_exported'
+    ) AS level
+FROM fct_product_events
+GROUP BY user_id
+ORDER BY toUInt32(replaceOne(user_id, 'u', ''));
+```
+
+```text
+user  level
+u1    3
+u2    2
+u3    2
+u4    2
+u5    1
+u6    3
+u7    2
+u8    1
+u9    3
+u10   2
+```
+
+Read the cases one by one. `u1` completes the three steps in 25 hours: level 3. `u3` reaches the second step but exports after ten days, outside the seven-day window: level 2. `u4` has the export before the signup: the chain starts from `signup_started`, finds `workspace_created` but no later export, so level 2. `u6` takes two days for each step but stays within the overall seven days: level 3.
+
+## From levels to conversion rates
+
+The per-user level is an intermediate datum. The funnel is obtained by counting the users with a level at least equal to the step.
+
+```sql
+-- Volumes per step: a user at level 3 also counts in steps 1 and 2
+SELECT
+    countIf(level >= 1) AS step1,
+    countIf(level >= 2) AS step2,
+    countIf(level >= 3) AS step3
+FROM
+(
+    SELECT
+        user_id,
+        windowFunnel(604800)(
+            occurred_at,
+            event_name = 'signup_started',
+            event_name = 'workspace_created',
+            event_name = 'first_report_exported'
+        ) AS level
+    FROM fct_product_events
+    GROUP BY user_id
+);
+```
+
+The result is 10, 8 and 3, against the 10, 8 and 5 of the loose funnel. The step 1 → step 2 rate is 8 / 10 = 80%; the step 2 → step 3 rate is 3 / 8 = 37.5%; overall conversion is 3 / 10 = 30%. The two users the loose funnel counted in excess, `u3` and `u4`, dropped out, one from the window and the other from the order: the overestimate of the final step was 2 users out of 3, that is 67%.
+
+A check that requires no external data is monotonicity: `step1 >= step2 >= step3` must always hold, by construction, with `windowFunnel`. If you see a rate above 100% you almost certainly have a non-sequential count, like the one in the opening case.
+
+## The window changes the answer
+
+The window isn't a technical detail: it's a business definition. Rerun the same query with 86,400 seconds, a single day. The levels change: `u1`, who exports 25 hours after signup, drops to level 2; only `u9`, who exports exactly after 24 hours, stays at level 3. The volumes become 10, 8 and 1, and overall conversion goes from 30% to 10%. With a 14-day window it would rise to 4 users out of 10, because `u3` (10 days) would come back in.
+
+That's why every funnel number should be written with its window, for example "7-day conversion: 30%". A figure without a window is an opinion, because two teams with different windows can analyse the same product and report conversions far apart.
+
+The choice of window follows real behaviour: look at the distribution of times between the first and last step of converted users and choose a value that captures most of them, for example the 90th percentile. In an e-commerce one hour may be enough, in a B2B product with a free trial you need weeks.
+
+## The denominator: users with an immature window
+
+The most deceptive datum is reading the funnel on the most recent users. Today is 20 November 2026 and the window is 7 days. User `u7` signed up on 17 November and `u8` on the 18th: they haven't yet had seven days to export the report. Counting them in the denominator turns a "not yet" into a "never".
+
+```sql
+-- Only users who signed up at least 7 days before the reading date (20 November 2026)
+SELECT
+    countIf(level >= 1) AS step1,
+    countIf(level >= 2) AS step2,
+    countIf(level >= 3) AS step3
+FROM
+(
+    SELECT
+        user_id,
+        minIf(occurred_at, event_name = 'signup_started') AS signup_at,
+        windowFunnel(604800)(
+            occurred_at,
+            event_name = 'signup_started',
+            event_name = 'workspace_created',
+            event_name = 'first_report_exported'
+        ) AS level
+    FROM fct_product_events
+    GROUP BY user_id
+    HAVING signup_at > toDateTime(0)
+       AND signup_at <= toDateTime('2026-11-20 00:00:00') - INTERVAL 7 DAY
+);
+```
+
+There remain 8 users at step 1, 7 at step 2 and 3 at step 3. Overall conversion rises from 3 / 10 = 30% to 3 / 8 = 37.5%: seven and a half points of difference caused only by two users who hadn't yet had time to convert. Step 2 drops from 8 to 7 because `u7` leaves the count, who had already created the workspace but still had days left to export; `u8` leaves only step 1, because they had stopped at signup.
+
+A weekly funnel on a dashboard that always includes the last week therefore shows an apparent drop every Monday: the users of the current period weigh on the denominator and haven't converted yet. The operating rule is to show weeks with a complete window as final data and mark the last one as provisional.
+
+## Mistakes that produce impossible rates
+
+### Independent counts presented as a funnel
+
+Symptom: step rates above 100% or non-monotonic volumes. It happens because `count(DISTINCT user_id)` for each event is easy to write and gives three plausible numbers. Fix: compute the per-user level with `windowFunnel` or with the chain of ordered `minIf`s, and count afterwards.
+
+### Implicit window
+
+Symptom: two dashboards for the same funnel report different conversions. It happens because one of the two calculations uses the user's entire history, the other seven days. Fix: write the window into the metric name and the model documentation, and pass it as a single parameter.
+
+### Recent cohort in the denominator
+
+Symptom: the conversion of the last week is always the lowest and recovers by itself the week after. It happens because users haven't finished the window. Fix: include in the denominator only the users with `signup_at <= reading_date - window`, as in the previous query, or present the week as provisional.
+
+## Worked numeric example: from raw log to declared rate
+
+Let's redo the calculation as you would on paper, starting from the 10 users in the table. First step, the 7-day levels: three users at level 3 (`u1`, `u6`, `u9`), five at level 2 (`u2`, `u3`, `u4`, `u7`, `u10`), two at level 1 (`u5`, `u8`). Second step, the cumulative volumes: step 1 = 3 + 5 + 2 = 10 users; step 2 = 3 + 5 = 8 users; step 3 = 3 users. Third step, the rates: 8 / 10 = 80% and 3 / 8 = 37.5%, so overall conversion is 80% × 37.5% = 30%.
+
+Fourth step, maturity. Among the 10 users, 2 signed up in the last 3 days and haven't completed the window: 8 users remain, of whom 7 at step 2 and 3 at step 3. The rate becomes 3 / 8 = 37.5%, a difference of 7.5 percentage points from the raw 30%. Fifth step, sensitivity to the window: with 1 day conversion drops to 1 / 10 = 10%, with 7 days it's 30%, with 14 days it's 4 / 10 = 40%. Three windows, three answers, all correct: the metric must always be published with its window.
+
+```mermaid
+flowchart LR
+    A["Raw events<br/>(23 rows)"] --> B["windowFunnel per user<br/>(10 levels)"]
+    B --> C["Volumes per step<br/>(10, 8, 3)"]
+    C --> D["Maturity filter<br/>(8 users)"]
+    D --> E["Declared rate<br/>(37.5% at 7 days)"]
+```
+
+## From funnel to session
+
+The funnel works on the user, but in many products the question is per visit: how many visits reach the cart. To change the unit you just redefine the grouping key. First rebuild the session with the gap technique, that is `lagInFrame` on the timestamp per user, a flag that is 1 when inactivity exceeds 30 minutes and a cumulative sum of the flag that numbers the sessions. Then run `windowFunnel` grouping by `(user_id, session_id)` and with a window equal to the maximum duration of a session. The unit changes the meaning of the rate: with visits in the denominator a user who returns three times counts three times, with users it counts only once.
+
+This choice must be declared like the window. A per-user funnel measures how many users reach the goal in the period, a per-session funnel measures the efficiency of a single visit. The first is the right lens for onboarding and activation, the second for purchase pages and interface tests, where each visit is an independent attempt.
+
+## Check before publishing a funnel
+
+1. A funnel shows 1,000, 620 and 710 users. What does the step from 620 to 710 indicate?
+
+<details>
+<summary>Show answer</summary>
+
+It indicates independent counts. A sequential funnel has monotonic decreasing volumes, so 710 at step 3 with 620 at step 2 means that many users are counted without having passed the previous step, for example because the event came earlier or from another path.
+
+</details>
+
+2. With 10 users at step 1, 8 at step 2 and 3 at step 3, what are the step rates and the overall conversion?
+
+<details>
+<summary>Show answer</summary>
+
+Step 1 → 2: 8 / 10 = 80%. Step 2 → 3: 3 / 8 = 37.5%. Overall: 3 / 10 = 30%. The product of the two rates, 0.8 × 0.375, gives the same 0.30.
+
+</details>
+
+3. Why does removing from the denominator the users who signed up less than 7 days ago change conversion from 30% to 37.5%?
+
+<details>
+<summary>Show answer</summary>
+
+Because those users, 2 out of 10, haven't yet had the whole window to complete the export and appear in the count as not converted. Once removed, the ratio becomes 3 / 8 = 37.5%, which compares only users with the same opportunity to convert.
+
+</details>
+
+4. Which window do you choose and how do you justify it for a product with a 14-day free trial?
+
+<details>
+<summary>Show answer</summary>
+
+A window at least equal to the trial, 14 days, or the observed 90th percentile of conversion times, if lower. The choice must be declared next to the metric, because with 1 day the same table would give 10% instead of the 30% at 7 days.
+
+</details>

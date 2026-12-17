@@ -1,0 +1,271 @@
+---
+enSlug: "logical-execution-order-how-a-query-thinks"
+translationReviewed: true
+title: "Logical execution order: how a query thinks"
+description: >-
+  Reconstruct the logical execution order of a ClickHouse query, see where the window function falls after WHERE, GROUP BY and HAVING, and predict which rows each calculation sees before running it.
+module: "Module 14: Advanced SQL for analysis"
+order: 1
+category: Decision
+headerImage: /course-headers/advanced-sql-indice-window-functions-ginnytech-ad.webp
+headerImageAlt: >-
+  Index - Window Functions mini-series - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: 30 min
+prerequisites:
+  - infrastructure-ops/caso-studio
+learningObjectives:
+  - List the six phases of a query's logical order and place the window function after WHERE, GROUP BY and HAVING
+  - Predict by hand the denominator of a percentage share and fix a query that narrows it with a segment filter
+  - Choose between named CTEs and QUALIFY to filter the result of a window function
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: on an October dashboard the Electronics department appears to account for 100% of company revenue. The department head is happy for five minutes, then someone compares the figure with the financial statements, where Electronics is worth just over half of revenue. The analyst's query is syntactically perfect, runs without errors and returns shares that add up to exactly 100. The number is wrong because the `WHERE category = 'Electronics'` filter was written in the same `SELECT` that computes the denominator with `sum(revenue_eur) OVER ()`.
+
+> **Key idea:** a window function never sees the rows `WHERE` has already discarded, and a `WHERE` can never filter the result of a window function; before writing `OVER`, ask which rows survived.
+
+This lesson opens the window functions mini-series of the module. It gives you the mental map needed for all the others: the order in which the engine evaluates the clauses, which doesn't match the order in which you write them.
+
+## The denominator that shrinks without warning
+
+The opening case can be reproduced with eight orders. The `fct_orders` table has one row per paid order, with category and amount.
+
+| order_id | category | revenue_eur |
+| ---: | :--- | ---: |
+| 1 | Electronics | 400 |
+| 2 | Electronics | 300 |
+| 3 | Home | 200 |
+| 4 | Home | 150 |
+| 5 | Books | 50 |
+| 6 | Electronics | 100 |
+| 7 | Home | 250 |
+| 8 | Books | 100 |
+
+To reproduce the numbers, create the table with the same eight orders.
+
+```sql
+-- Example table with the eight orders from the previous table
+CREATE TABLE fct_orders
+(
+    order_id UInt32,
+    category String,
+    revenue_eur Decimal(10, 2),
+    status String
+) ENGINE = Memory;
+
+INSERT INTO fct_orders VALUES
+(1, 'Electronics', 400, 'paid'), (2, 'Electronics', 300, 'paid'), (3, 'Home', 200, 'paid'),
+(4, 'Home', 150, 'paid'), (5, 'Books', 50, 'paid'), (6, 'Electronics', 100, 'paid'),
+(7, 'Home', 250, 'paid'), (8, 'Books', 100, 'paid');
+```
+
+Total revenue is 400 + 300 + 200 + 150 + 50 + 100 + 250 + 100 = €1,550, of which €800 in Electronics. The department's true weight is therefore 800 / 1,550 = 51.6%. The analyst's query, instead, produces this.
+
+```sql
+-- Wrong query: WHERE runs before OVER, so the "company" total is the Electronics total
+SELECT
+    order_id,
+    category,
+    revenue_eur,
+    sum(revenue_eur) OVER () AS total_company_eur,
+    round(revenue_eur * 100 / sum(revenue_eur) OVER (), 1) AS share_pct
+FROM fct_orders
+WHERE category = 'Electronics'
+ORDER BY order_id;
+```
+
+```text
+order_id  category     revenue_eur  total_company_eur  share_pct
+1         Electronics  400          800                50
+2         Electronics  300          800                37.5
+6         Electronics  100          800                12.5
+```
+
+The three shares add up to 100, and this perfect reconciliation should be exactly what makes you suspicious: a department weighing 100% of the company doesn't exist. The denominator is 800 and not 1,550, because by the phase in which `sum() OVER ()` is computed, the five rows for Home and Books no longer exist.
+
+## The six phases, in the order the engine evaluates them
+
+Reading a `SELECT` from top to bottom is convenient for writing it and misleading for predicting it. The engine reasons in a fixed logical sequence, and each phase receives as input only the output of the previous one. The diagram summarises it.
+
+```mermaid
+flowchart LR
+    A["1. FROM and JOIN<br/>(8 rows)"] --> B["2. WHERE<br/>(filtered rows)"]
+    B --> C["3. GROUP BY<br/>(groups)"]
+    C --> D["4. HAVING<br/>(filtered groups)"]
+    D --> E["5. SELECT and OVER<br/>(window function)"]
+    E --> F["6. QUALIFY, ORDER BY, LIMIT"]
+```
+
+Each arrow is a handover: the next phase can't recover what the previous one eliminated. That's why the order isn't a style convention but a property of the language.
+
+Two consequences follow directly from the design. First: `OVER (...)` sits at phase 5, so it works only on what survived phases 1-4. Second: `WHERE` and `HAVING` sit before phase 5, so they can't refer to the result of a window function. To filter on `row_number() = 1` you need another route, which we'll see later.
+
+A detail for ClickHouse: the engine is more permissive than others about aliases. You can write `HAVING category_eur > 200` using the alias defined in the `SELECT`, and it's handy. Don't confuse syntactic convenience with logical order, though: the alias is resolved, but the filter always acts at phase 4 on the groups, never on window functions.
+
+| Phase | Clause | What it sees | Effect on `OVER` |
+| :--- | :--- | :--- | :--- |
+| 1 | `FROM`, `JOIN` | All rows of the tables | A one-to-many join inflates the rows before any calculation |
+| 2 | `WHERE` | Single rows | Discarded rows no longer exist for the window |
+| 3 | `GROUP BY` | Filtered rows | After grouping, one row per group remains |
+| 4 | `HAVING` | Groups | Cuts groups before the projection |
+| 5 | `SELECT`, `OVER` | Surviving rows or groups | Window functions are computed here |
+| 6 | `QUALIFY`, `ORDER BY`, `LIMIT` | Final result | `QUALIFY` filters after `OVER` |
+
+## Computing the right share, row by row
+
+Let's resume the calculation with the correct query, the one that leaves all rows to the window and filters only afterwards. First look at phase 5 without any filter: each row carries the company total, €1,550.
+
+```sql
+-- Share of the company total, with all 8 rows visible to the window
+SELECT
+    order_id,
+    category,
+    revenue_eur,
+    sum(revenue_eur) OVER () AS total_company_eur,
+    round(revenue_eur * 100 / sum(revenue_eur) OVER (), 1) AS share_pct
+FROM fct_orders
+ORDER BY order_id;
+```
+
+```text
+order_id  category     revenue_eur  total_company_eur  share_pct
+1         Electronics  400          1550               25.8
+2         Electronics  300          1550               19.4
+3         Home         200          1550               12.9
+4         Home         150          1550               9.7
+5         Books        50           1550               3.2
+6         Electronics  100          1550               6.5
+7         Home         250          1550               16.1
+8         Books        100          1550               6.5
+```
+
+Now the hand calculation. Order 1 weighs 400 / 1,550 = 25.8%; order 2 weighs 300 / 1,550 = 19.4%; order 6 weighs 100 / 1,550 = 6.5%. Adding the three Electronics shares gives 25.8 + 19.4 + 6.5 = 51.7%, which differs by a tenth from the exact 51.6% only because of the rounding of each single row. The comparison with the wrong version is stark: order 1 goes from 50% to 25.8%, because the denominator rises from 800 to 1,550 euros, almost double.
+
+To show only Electronics without touching the denominator, the filter moves outside, into a CTE that computes first and filters afterwards.
+
+```sql
+-- First compute (phase 5 inside the CTE), then filter the segment in the outer SELECT
+WITH shares AS (
+    SELECT
+        order_id,
+        category,
+        revenue_eur,
+        sum(revenue_eur) OVER () AS total_company_eur,
+        round(revenue_eur * 100 / sum(revenue_eur) OVER (), 1) AS share_pct
+    FROM fct_orders
+)
+SELECT *
+FROM shares
+WHERE category = 'Electronics'
+ORDER BY order_id;
+```
+
+The difference from the wrong query lies entirely in the position of the filter, and the cost is one extra CTE.
+
+The result shows the same three Electronics rows, with shares 25.8, 19.4 and 6.5 and a denominator of €1,550. The segment filter now acts on an already computed table, and the window has seen all eight rows.
+
+## GROUP BY and OVER in the same query
+
+When a query contains both `GROUP BY` and a window function, phase 3 comes before phase 5. Aggregations collapse rows into groups, and the window then works on the groups. That's why `rank() OVER (ORDER BY sum(revenue_eur) DESC)` is valid: the `sum` already exists when the window starts. Conversely, nesting a window function inside an aggregate, like `sum(rank() OVER (...))`, makes no logical sense, because the aggregate belongs to phase 3 and the window to phase 5.
+
+```sql
+-- GROUP BY (phase 3) creates 3 groups, then OVER (phase 5) ranks them and computes the share
+SELECT
+    category,
+    sum(revenue_eur) AS category_eur,
+    rank() OVER (ORDER BY sum(revenue_eur) DESC) AS rnk,
+    round(sum(revenue_eur) * 100 / sum(sum(revenue_eur)) OVER (), 1) AS share_pct
+FROM fct_orders
+GROUP BY category
+ORDER BY rnk;
+```
+
+```text
+category     category_eur  rnk  share_pct
+Electronics  800           1    51.6
+Home         600           2    38.7
+Books        150           3    9.7
+```
+
+The window here sees three rows, not eight. Read the result as a summary table, not as a list of orders.
+
+The total 800 + 600 + 150 = €1,550 reconciles with the initial count, and the three shares add up to 51.6 + 38.7 + 9.7 = 100.0%. The reconciliation check also works as a test: if the sum of the shares of all categories isn't 100, a filter has ended up in the wrong phase.
+
+## Three order traps that distort reports
+
+### The segment filter that narrows the denominator
+
+The symptom is the one from the opening case: shares that always add up to 100 within each department filter, or cumulative totals that restart from zero in each filtered month. It happens because writing `WHERE` and `OVER` in the same `SELECT` seems natural, and the result is plausible at a glance. The fix is to compute the context metrics in a CTE without the segment filter and apply it only in the final `SELECT`.
+
+### The alias used as if it already existed
+
+Writing `WHERE vat > 10` after defining `revenue_eur * 0.22 AS vat` fails in many dialects, because `WHERE` runs before the `SELECT` creates the alias. ClickHouse tolerates it, and precisely for this reason the query works in development and breaks when you port it to PostgreSQL. The symptom is an unknown-column error after a migration; the fix is to repeat the expression in the `WHERE` or move it into a CTE.
+
+### LIMIT without an order that makes it deterministic
+
+`LIMIT 1` to take the latest event, without `ORDER BY` and without a tiebreaker key, returns a row that depends on the physical order of the blocks and changes between runs. The symptom is a figure that would jump between two consecutive refreshes of the same dashboard. The fix is to order by time descending and add a unique identifier as the last key, or use `QUALIFY row_number() OVER (...) = 1`.
+
+## Named CTEs or QUALIFY
+
+To filter the result of a window function you have two routes. `QUALIFY` is a phase 6 clause and you'll find it in ClickHouse, DuckDB, BigQuery and Snowflake: you write the condition directly next to the window, without a subquery.
+
+```sql
+-- QUALIFY filters after OVER: the largest order of each category, tiebreak on order_id
+SELECT category, order_id, revenue_eur
+FROM fct_orders
+QUALIFY row_number() OVER (PARTITION BY category ORDER BY revenue_eur DESC, order_id) = 1
+ORDER BY category;
+```
+
+The result is three rows: order 7 for Home (€250), order 1 for Electronics (€400) and order 8 for Books (€100). The selection criterion is practical. Use `QUALIFY` for deduplications and simple rankings, where the query has a single level of calculation. Use named CTEs when you need several levels, as in the case of the global denominator computed before the segment filter, or when the query must stay portable to engines that don't support `QUALIFY`. Avoid anonymous nested subqueries instead: a CTE with a name tells the stage of the pipeline, three stacked `SELECT * FROM (...)` don't.
+
+## Where this lesson sits in the module
+
+This is the orientation lesson: the mechanisms it explains come back in all the others. The module proceeds in this dependency order. First come the basics: the set logic of joins, then ranking and deduplication with `row_number`. Next come the sequential functions (`lag`, `lead`, cumulative totals), window aggregations with the cohort matrix and the boundary functions with `first_value`, `last_value` and `ntile`. Then come the sessionization exercises, the date spine with time metrics, paths and cohorts, the funnel, and finally pivot, anomalies and the case study.
+
+A useful navigation criterion: when a query returns a plausible number that differs from the expected one, trace back to the phase where the problem was born. If it's a wrong denominator, reread this lesson. If it's a boundary value that looks like the current row, go to the one on frames. If it's a comparison with the previous period that is shifted, you need the date spine.
+
+The module is designed to be followed in order the first time and consulted in jumps afterwards. Each lesson starts from a concrete failure, shows the input table, the intermediate rows and the result, so you can verify every step by hand.
+
+## Check before running an analytical query
+
+1. A query computes `sum(revenue_eur) OVER ()` and has `WHERE category = 'Home'` in the same `SELECT`. Which total does the denominator refer to?
+
+<details>
+<summary>Show answer</summary>
+
+To the total of the Home category alone. `WHERE` is at phase 2 and the window at phase 5, so the Electronics and Books rows no longer exist when `OVER` computes. With the lesson's data the denominator would be €600 instead of €1,550.
+
+</details>
+
+2. Why can't `HAVING category_eur > 200` filter a `rank() OVER (...)` computed in the same query?
+
+<details>
+<summary>Show answer</summary>
+
+Because `HAVING` belongs to phase 4 and `rank() OVER` to phase 5: when the filter acts, the rank hasn't been computed yet. To filter on rank you need `QUALIFY` or an outer CTE with `WHERE rnk <= N`.
+
+</details>
+
+3. The sum of the shares per category gives 100% in every single query filtered by department. What does it indicate?
+
+<details>
+<summary>Show answer</summary>
+
+It indicates that the department filter is in the same `SELECT` as the window and narrows the denominator. The correct reconciliation is the sum of the shares of all categories over a single denominator: 51.6 + 38.7 + 9.7 = 100.0% over the company's €1,550.
+
+</details>
+
+4. In which case would you choose `QUALIFY` and in which a named CTE?
+
+<details>
+<summary>Show answer</summary>
+
+`QUALIFY` for a deduplication or a ranking with a single level of calculation, on an engine that supports it. Named CTE when you must compute global denominators before segment filters, when the query has several stages or when it must stay portable to PostgreSQL.
+
+</details>
