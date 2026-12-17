@@ -1,0 +1,252 @@
+---
+enSlug: "first-value-last-value-ntile-and-window-frames"
+translationReviewed: true
+title: "FIRST_VALUE, LAST_VALUE, NTILE and window frames"
+description: >-
+  Extract the entry and exit page of a session with FIRST_VALUE and LAST_VALUE by declaring the frame, split users into speed quartiles with NTILE and enforce the order of the steps in a funnel, with input tables and intermediate rows verified in ClickHouse.
+module: "Module 14: Advanced SQL for analysis"
+order: 6
+category: Technical
+headerImage: /course-headers/advanced-sql-frame-first-last-e-ntile-ginnytech-ad.webp
+headerImageAlt: >-
+  FIRST_VALUE, LAST_VALUE, NTILE and window frames - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - advanced-sql/aggregazioni-su-finestra
+learningObjectives:
+  - Explain why LAST_VALUE with the default frame returns the current row and fix it with ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+  - Split 10 users into quartiles with NTILE, compute the bucket sizes by hand and handle ties on the boundary
+  - Verify the chronological order of the steps of a funnel by comparing the minimum timestamps per user
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: an analyst wants to know from which page users leave after seeing the prices. They write `last_value(page_path) OVER (PARTITION BY session_id ORDER BY occurred_at)` and get an `exit_page` column identical, row by row, to the `page_path` column. The report says every page on the site is an exit page 100% of the time. The function isn't broken: it's answering the question it was asked, namely which is the last row visible from the window, and the window ends at the current row.
+
+> **Key idea:** the value of `first_value`, `last_value` and `nth_value` depends on the frame, not on the partition; if you don't declare where the window ends, the engine decides, and it usually decides badly for the last value.
+
+The topic of the lesson is therefore the frame: the stretch of partition each row can see. Once this is clear, `ntile` and the check of step order in a funnel become two applications of the same principle.
+
+## A window that stops at the current row
+
+To see the flaw you need few rows. The `fct_pageviews` table contains two sessions: the first with four pages, the second with three, two of which have the same timestamp. The `utm_source` field is populated only on the first event of the visit, as happens when the parameter appears in the landing URL.
+
+```sql
+-- Events of two sessions; utm_source present only on the first event
+CREATE TABLE fct_pageviews
+(
+    session_id String,
+    user_id String,
+    event_id UInt32,
+    occurred_at DateTime,
+    page_path String,
+    utm_source Nullable(String)
+) ENGINE = Memory;
+
+INSERT INTO fct_pageviews VALUES
+('s1', 'u1', 1, '2026-11-10 09:00:00', '/landing',    'newsletter'),
+('s1', 'u1', 2, '2026-11-10 09:01:10', '/pricing',    NULL),
+('s1', 'u1', 3, '2026-11-10 09:03:40', '/checkout',   NULL),
+('s1', 'u1', 4, '2026-11-10 09:05:00', '/confirmation', NULL),
+('s2', 'u2', 5, '2026-11-10 10:00:00', '/blog/guide', 'google'),
+('s2', 'u2', 6, '2026-11-10 10:02:00', '/pricing',    NULL),
+('s2', 'u2', 7, '2026-11-10 10:02:00', '/contact',    NULL);
+```
+
+When a window has `ORDER BY` and you don't declare the frame, in ClickHouse the default frame is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`: from the start of the partition up to the current row, including ordering peers. For `first_value` this creates no problems, because the first row is always inside. For `last_value` the last visible row is the row itself.
+
+| Function | Default frame with `ORDER BY` | What it returns | Frame to declare |
+| :--- | :--- | :--- | :--- |
+| `first_value(x)` | From the start to the current row | The right value | Optional |
+| `last_value(x)` | From the start to the current row | The current row | `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` |
+| `nth_value(x, n)` | From the start to the current row | `NULL` until row `n` is reached | Same as `last_value` |
+| `ntile(k)` | Whole partition | The bucket, sensitive to ties | Tiebreaker key in `ORDER BY` |
+
+## The explicit frame on a real case
+
+The query places the wrong and the correct version side by side, so the difference can be read row by row.
+
+```sql
+-- entry_page and exit_page with full frame; wrong_exit uses the default frame
+SELECT
+    session_id,
+    event_id,
+    page_path,
+    last_value(page_path) OVER (
+        PARTITION BY session_id
+        ORDER BY occurred_at, event_id
+    ) AS wrong_exit,
+    last_value(page_path) OVER (
+        PARTITION BY session_id
+        ORDER BY occurred_at, event_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS exit_page,
+    first_value(page_path) OVER (
+        PARTITION BY session_id
+        ORDER BY occurred_at, event_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS entry_page
+FROM fct_pageviews
+ORDER BY event_id;
+```
+
+```text
+session  event  page_path      wrong_exit     exit_page      entry_page
+s1       1      /landing       /landing       /confirmation  /landing
+s1       2      /pricing       /pricing       /confirmation  /landing
+s1       3      /checkout      /checkout      /confirmation  /landing
+s1       4      /confirmation  /confirmation  /confirmation  /landing
+s2       5      /blog/guide    /blog/guide    /contact       /blog/guide
+s2       6      /pricing       /pricing       /contact       /blog/guide
+s2       7      /contact       /contact       /contact       /blog/guide
+```
+
+The `wrong_exit` column mirrors `page_path` on every row, while `exit_page` takes a single value per session: `/confirmation` for the first and `/contact` for the second. The consistency test is simple: `uniqExact(exit_page)` for each `session_id` must be 1. If you get a larger number, the explicit frame is missing or the tiebreaker key is missing from the `ORDER BY`.
+
+When you need one value per session and not per event, the window is often superfluous. In aggregation `argMin(page_path, (occurred_at, event_id))` and `argMax(page_path, (occurred_at, event_id))` return the entry and exit page with one row per session, without in-memory sorting of the partition. The result is `/landing` and `/confirmation` for s1, `/blog/guide` and `/contact` for s2. Choose the window when you want to keep the event rows, the `GROUP BY` when you want to summarise.
+
+A practical way to remember the rule is to distinguish two questions. The first is "what value does the starting row of the partition have", and `first_value` answers it well even with the default frame. The second is "what value does the arrival row of the partition have", and the default frame can't answer it, because by construction it doesn't look beyond the current row. Every time the question concerns the end of something, the closing of a session, the last status of an order, the last price of a day, you must widen the frame by hand.
+
+The cost of this precision is minimal. The full frame doesn't force the engine into additional calculations compared with the default frame on the same partition, and the extra line of code documents the intent for whoever reads the query six months from now. In dbt models it's worth wrapping the entry_page and exit_page pair in a single session model, so the frame is written only once.
+
+## Splitting into quartiles with NTILE
+
+`ntile(k)` sorts the rows and distributes them into `k` consecutive buckets of as equal a size as possible. If the rows are `n` and `k` doesn't divide `n`, the first `n mod k` buckets receive one extra row. With 10 converted users and `k = 4`: 10 / 4 = 2 with remainder 2, so the first two quartiles have 3 users and the last two have 2, for a total of 3 + 3 + 2 + 2 = 10.
+
+The data are the seconds each user took to go from signup to first purchase.
+
+```sql
+-- 10 converted users and conversion time in seconds
+CREATE TABLE conv (user_id String, seconds_to_convert UInt32) ENGINE = Memory;
+
+INSERT INTO conv VALUES
+('u01', 45), ('u02', 60), ('u03', 60), ('u04', 60), ('u05', 300),
+('u06', 600), ('u07', 900), ('u08', 3600), ('u09', 7200), ('u10', 86400);
+
+-- Speed quartiles, with user_id as a deterministic tiebreaker
+SELECT
+    user_id,
+    seconds_to_convert,
+    ntile(4) OVER (ORDER BY seconds_to_convert, user_id) AS speed_quartile
+FROM conv
+ORDER BY seconds_to_convert, user_id;
+```
+
+```text
+user_id  seconds_to_convert  speed_quartile
+u01      45                  1
+u02      60                  1
+u03      60                  1
+u04      60                  2
+u05      300                 2
+u06      600                 2
+u07      900                 3
+u08      3600                3
+u09      7200                4
+u10      86400               4
+```
+
+Grouping by quartile with a subquery gives the profile of the buckets: the first contains 3 users with times from 45 to 60 seconds, the second 3 users from 60 to 600 seconds, the third 2 users from 900 to 3,600 seconds and the fourth 2 users from 7,200 to 86,400 seconds. The slowest quartile spans an interval of almost a day, while the fastest spans fifteen seconds: quartiles have equal numerosity, not equal width, and that's exactly what makes them useful for duration distributions, which are notoriously skewed.
+
+## When ties fall on the boundary
+
+Look at users u02, u03 and u04: they all have the same time, 60 seconds, but `ntile` puts two in the first quartile and one in the second. The bucket isn't a threshold on the value, it's a position in the ordering. With the `user_id` tiebreaker the result is at least reproducible; without it, the engine is free to order ties as it prefers and the same query can return different quartiles on each run.
+
+To understand whether the boundary is reliable, compute the true quantiles of the distribution. On the 10 observations, `quantileExact(0.25)`, `quantileExact(0.5)` and `quantileExact(0.75)` return 60, 600 and 3,600 seconds. The first quantile coincides with the value that repeats three times: every "quartile 1" or "quartile 2" label for a 60-second user is an artefact of the ordering. If the business decision depends on the band, for example an offer reserved for the "fastest", define the band with a threshold on the value and not with the position.
+
+## Enforcing the order of steps in a funnel
+
+Quartiles describe how fast a user converts; the funnel describes whether they convert following the intended path. The two analyses are often combined: first you filter the users with a valid path, then you split them into speed bands. Reversing the order produces bands computed also on users whose purchase precedes signup, with negative or null times that skew the first quartile.
+
+The third use of boundary values is the funnel. For each user take the minimum timestamp of each step and check that they are in ascending order. Declaring the events present isn't enough: a user who completed an order before seeing the product, perhaps from a direct link or a test, would enter the count of the final step without having gone through the flow.
+
+```sql
+-- Funnel product_view -> add_to_cart -> order_completed with verified chronological order
+CREATE TABLE ev (user_id String, event_name String, occurred_at DateTime) ENGINE = Memory;
+
+INSERT INTO ev VALUES
+('a', 'product_view',    '2026-11-10 09:00:00'), ('a', 'add_to_cart',     '2026-11-10 09:05:00'),
+('a', 'order_completed', '2026-11-10 09:20:00'),
+('b', 'product_view',    '2026-11-10 10:00:00'), ('b', 'add_to_cart',     '2026-11-10 10:04:00'),
+('c', 'order_completed', '2026-11-10 11:00:00'), ('c', 'product_view',    '2026-11-10 11:10:00'),
+('c', 'add_to_cart',     '2026-11-10 11:15:00'),
+('d', 'product_view',    '2026-11-10 12:00:00'), ('d', 'add_to_cart',     '2026-11-10 12:02:00'),
+('d', 'add_to_cart',     '2026-11-10 12:09:00'), ('d', 'order_completed', '2026-11-10 12:30:00');
+
+-- t1, t2, t3: first timestamp of each step; epoch (1970) if the step is missing
+SELECT
+    user_id,
+    t1, t2, t3,
+    (t1 > toDateTime(0) AND t2 > t1 AND t3 > t2) AS completed_in_order
+FROM
+(
+    SELECT
+        user_id,
+        minIf(occurred_at, event_name = 'product_view') AS t1,
+        minIf(occurred_at, event_name = 'add_to_cart') AS t2,
+        minIf(occurred_at, event_name = 'order_completed') AS t3
+    FROM ev
+    GROUP BY user_id
+)
+ORDER BY user_id;
+```
+
+The result for the four users: `a` and `d` complete the path in order (value 1); `b` stops at the cart, and its `t3` is `1970-01-01 00:00:00`, which isn't greater than `t2` and so fails the check; `c` has all three steps but the order is `t3 = 11:00`, then `t1 = 11:10` and `t2 = 11:15`, so `t3 > t2` is false. An unordered count would give 4, 4 and 3 users for the three steps, a count with order gives 4, 4 and 2: the last step is overestimated by 50% (3 versus 2) if you ignore the sequence.
+
+A dialect detail: `minIf` on a non-nullable column returns the type's default value, that is the epoch, when no row satisfies the condition. That's why the `t2 > t1` check also works as a step existence test. If you prefer an explicit `NULL`, apply `toNullable` to the column before `minIf`.
+
+## Three recurring mistakes with boundary values
+
+### LAST_VALUE without the full frame
+
+Symptom: `exit_page` equal to `page_path` on every row. Why it happens: the default frame stops at the current row and moreover, being of `RANGE` type, it also includes ordering peers. In session s2 events 6 and 7 have the same timestamp: ordering only by `occurred_at`, `last_value` on row 6 returns `/contact`, that is the page of row 7, and the value depends on a tie that nobody checked. Fix: always declare `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` and add `event_id` to the ordering.
+
+### NULLs in FIRST_VALUE and LAST_VALUE
+
+Symptom: the entry channel disappears, or appears in some engines and not in others. Why it happens: standard SQL returns the value of the first row even if `NULL`, while ClickHouse by default skips `NULL`s. On three events with `utm_source` equal to `NULL`, `google`, `NULL`, `first_value(utm_source)` returns `google` in ClickHouse and `NULL` with `RESPECT NULLS` or on PostgreSQL. Fix: decide the semantics you want and write it down, with `RESPECT NULLS` or `argMinIf(utm_source, event_id, utm_source IS NOT NULL)`, and verify the result when you port the query to another engine.
+
+### NTILE on very discrete metrics
+
+Symptom: users with the same value in different bands, like the three users at 60 seconds. Why it happens: the bucket depends on position. Fix: look at the quantiles first with `quantileExact`; if a value occupies more than one boundary, define the bands with explicit thresholds on the value. If you use `ntile`, always add the tiebreaker key and state in the report that ties may fall into different buckets.
+
+## Check before using boundary values
+
+1. In a session with four pages, `last_value(page_path) OVER (PARTITION BY session_id ORDER BY occurred_at)` returns four different values. What's wrong?
+
+<details>
+<summary>Show answer</summary>
+
+The default frame stops at the current row, so each row sees itself as the last. You need `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`; the consistency check is that `uniqExact(exit_page)` per session is 1.
+
+</details>
+
+2. You split 10 users with `ntile(4)`. How many users end up in each bucket and why?
+
+<details>
+<summary>Show answer</summary>
+
+3, 3, 2 and 2. The calculation is 10 / 4 = 2 with remainder 2, so the first two buckets receive an extra row; the sum 3 + 3 + 2 + 2 gives 10.
+
+</details>
+
+3. A funnel counts 3 users at the last step with independent events and 2 with chronological order. Which user is the difference and what did they do?
+
+<details>
+<summary>Show answer</summary>
+
+It's user `c`, who completed the order at 11:00 and only afterwards saw the product at 11:10 and added to cart at 11:15. They have all three events but not the path: `t3 > t2` is false and the order check excludes them.
+
+</details>
+
+4. On an engine that skips `NULL`s in boundary values and one that respects them, how do you make the query identical?
+
+<details>
+<summary>Show answer</summary>
+
+You make the semantics explicit: `RESPECT NULLS` if you want the value of the first row even if empty, or `argMinIf(utm_source, event_id, utm_source IS NOT NULL)` if you want the first value present. Leaving the behaviour implicit produces different results across engines.
+
+</details>

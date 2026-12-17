@@ -1,0 +1,221 @@
+---
+enSlug: "pivot-rollup-and-kpi-tables-for-reporting"
+translationReviewed: true
+title: "Pivot, ROLLUP and KPI tables for reporting"
+description: "Rotate channels into columns with sumIf and a reconciliation column, produce subtotals with ROLLUP and grouping() in ClickHouse, and freeze numerators and denominators in a KPI table that re-aggregates without averaging ratios."
+module: "Module 14: Advanced SQL for analysis"
+order: 11
+category: Decision
+headerImage: /course-headers/advanced-sql-pivot-rollup-e-kpi-table-ginnytech-ad.webp
+headerImageAlt: >-
+  Pivot, ROLLUP and KPI Table for Reporting - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - advanced-sql/funnel-e-sessionizzazione
+learningObjectives:
+  - Build a pivot with sumIf including a residual column and a total column that allow horizontal reconciliation
+  - Generate subtotals and a grand total with GROUP BY ROLLUP and tell them apart from real empty values with grouping()
+  - Design a KPI table with additive components and recompute ratios at every aggregation level
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: every Monday an analyst exports sales by region and channel to a shared sheet, and management compares the sum of the channel columns with the company total. The total says €4,300, the sum of the columns says €3,750, and €550 is missing. No query raised an error. The pivot listed only four channels, and two minor channels, `referral` and direct traffic, simply vanished from the table.
+
+> **Key idea:** a report that rotates or groups data must be able to prove it is complete. The pivot carries along a residual column and a total column, `ROLLUP` labels the subtotals with `grouping()`, and the KPI table keeps numerators and denominators, because ratios are recomputed, not summed.
+
+## Where the €550 disappear: the three mechanisms of reporting
+
+Business reporting revolves around three operations, and each has a characteristic way of failing silently. The pivot moves values of a dimension from rows to columns; it fails when the list of columns is incomplete, because the engine ignores what isn't listed. `ROLLUP` adds subtotals and a grand total to the detail rows; it fails when the subtotal is confused with a real empty value. The KPI table freezes metrics in a single place; it fails when it stores ratios already computed, which someone then sums or averages.
+
+```mermaid
+flowchart TD
+    A["Orders table: one row per paid order"] --> B["Pivot: channels as columns, plus rest and total"]
+    A --> C["ROLLUP: detail, subtotal per region, total"]
+    A --> D["Daily KPI table: sessions, orders, revenue, spend"]
+    B --> E["Check: sum of columns equals total"]
+    C --> F["Check: grouping() separates subtotals and empty values"]
+    D --> G["Ratios recomputed from components at every level"]
+```
+
+The common thread is reconciliation: each operation produces a number that can be compared with another obtained by a different route. In the following sections we build the three mechanisms on the same table of eight rows, so that every check can be done by hand.
+
+## The starting table and the pivot with a reconciliation column
+
+The month's paid orders, already aggregated by region and channel, are these. One row has an empty region (orders without a valid address) and one has an empty channel (direct traffic, without attribution).
+
+```sql
+-- Input: paid revenue by region and channel (example numbers)
+SELECT * FROM values(
+    'region String, channel String, revenue_eur Float64',
+    ('North', 'paid_search', 1200),
+    ('North', 'meta_ads',     800),
+    ('North', 'organic',      500),
+    ('North', 'referral',     300),
+    ('South', 'paid_search',  700),
+    ('South', 'meta_ads',     400),
+    ('South', '',             250),
+    ('',      'organic',      150)
+);
+```
+
+The sum of the eight rows is 1,200 + 800 + 500 + 300 + 700 + 400 + 250 + 150 = €4,300. It's the number the pivot must reproduce. The partial pivot from the opening lists `paid_search`, `meta_ads`, `organic` and `email`; summing the columns by region gives North €2,500, South €1,100 and empty region €150, for a total of €3,750. The difference from 4,300 is €550, which corresponds to €300 of `referral` in the North and €250 of direct traffic in the South. The `email` channel appears with value 0 in every region, which is another warning sign: an always-empty column is a column nobody has looked at.
+
+The corrected version adds a residual column, which collects everything not spelled out, and a total column computed without filters.
+
+```sql
+-- Pivot with residual column and reconciliation total
+SELECT
+    region,
+    sumIf(revenue_eur, channel = 'paid_search') AS rev_paid_search_eur,
+    sumIf(revenue_eur, channel = 'meta_ads')    AS rev_meta_ads_eur,
+    sumIf(revenue_eur, channel NOT IN ('paid_search', 'meta_ads')) AS rev_other_eur,
+    sum(revenue_eur) AS rev_total_eur,
+    -- horizontal check: must be 0 on every row
+    rev_total_eur - (rev_paid_search_eur + rev_meta_ads_eur + rev_other_eur) AS check_eur
+FROM monthly_revenue
+GROUP BY region
+ORDER BY region;
+```
+
+On the North we get 1,200 for `paid_search`, 800 for `meta_ads`, 500 + 300 = 800 in the residual and 2,800 as total, with check 2,800 - (1,200 + 800 + 800) = 0. On the South the values are 700, 400, 250 and 1,350, with check 1,350 - 1,350 = 0. The empty region has 0, 0, 150 and 150. In ClickHouse the conditional function is `sumIf`; in PostgreSQL or DuckDB the standard equivalent is `SUM(revenue_eur) FILTER (WHERE channel = 'meta_ads')`, which reads better and travels everywhere.
+
+The residual column has a second, less obvious advantage. When marketing activates a new channel, the pivot doesn't lose the revenue: it ends up in the residual, the column grows and someone notices. With a closed list and no residual, the new channel would vanish until the next reconciliation.
+
+## ROLLUP and grouping(): subtotals that aren't confused with empty values
+
+`ROLLUP` produces in a single scan the detail rows, a subtotal for each level of the hierarchy and the grand total. With `GROUP BY ROLLUP(region, channel)` you get the groups `(region, channel)`, `(region)` and the empty group: so, with N columns, N + 1 levels. The delicate point is how the engine represents the aggregated column. In ClickHouse, by default, the column of a subtotal doesn't become `NULL` but takes the type's default value, that is the empty string. Since our data contain real empty strings, the row "empty region, channel organic" and the subtotal of the empty region both have the empty key.
+
+The `grouping(col)` function resolves the ambiguity: it is 1 when the column has been aggregated by the subtotal and 0 when it's a real value.
+
+```sql
+-- ROLLUP with grouping() to label detail, subtotals and total
+SELECT
+    multiIf(grouping(region) = 1, 'TOTAL', region = '', 'Unassigned', region) AS region_label,
+    multiIf(grouping(channel) = 1, 'SUBTOTAL', channel = '', '(direct)', channel) AS channel_label,
+    count() AS rows_count,
+    sum(revenue_eur) AS rev_total_eur
+FROM monthly_revenue
+GROUP BY ROLLUP (region, channel)
+-- first the detail, then the subtotals, finally the grand total
+ORDER BY grouping(region), region, grouping(channel), channel;
+```
+
+The result on ClickHouse 26.11 has twelve rows: eight of detail, three region subtotals and one grand total.
+
+| region_label | channel_label | rows | rev_total_eur |
+| :--- | :--- | ---: | ---: |
+| Unassigned | organic | 1 | 150 |
+| Unassigned | SUBTOTAL | 1 | 150 |
+| North | meta_ads | 1 | 800 |
+| North | organic | 1 | 500 |
+| North | paid_search | 1 | 1,200 |
+| North | referral | 1 | 300 |
+| North | SUBTOTAL | 4 | 2,800 |
+| South | (direct) | 1 | 250 |
+| South | meta_ads | 1 | 400 |
+| South | paid_search | 1 | 700 |
+| South | SUBTOTAL | 3 | 1,350 |
+| TOTAL | SUBTOTAL | 8 | 4,300 |
+
+The vertical reconciliation is done by summing the three subtotals: 150 + 2,800 + 1,350 = €4,300, equal to the grand total row. The row count follows the same logic: 1 + 4 + 3 = 8. If you want the subtotal to show `NULL` and not the empty string, ClickHouse offers the setting `group_by_use_nulls = 1`; it's a good choice for exporting to tools that distinguish nulls, but it doesn't remove the need for `grouping()`, because a real missing value stays missing and must remain distinguishable from a subtotal.
+
+A note on cost: `CUBE(region, channel)` generates all combinations, so 2 to the power of the number of columns. On our data it produces 17 rows against the 12 of the `ROLLUP`, because it also adds the subtotals per channel. With four dimensions there would be 16 grouping combinations instead of 5. For natural hierarchies (region, country, channel or year, quarter, month) `ROLLUP` is enough, and `CUBE` is used only when the subtotals for each single dimension really have a reader.
+
+## KPI table: additive components and recomputed ratios
+
+A daily KPI table has one row per day and contains the elementary quantities needed to rebuild every indicator: sessions, orders, revenue and advertising spend. Ratios (conversion rate, average order value, return on spend) are computed from those quantities and aren't stored as columns to aggregate. The reason is arithmetic, and it shows on just two days.
+
+```sql
+-- KPI table: two days of additive components (example numbers)
+SELECT * FROM values(
+    'kpi_date Date, sessions_count UInt32, orders_count UInt32, revenue_eur Float64, ad_spend_eur Float64',
+    ('2026-11-01', 100,  5,  400, 150),
+    ('2026-11-02', 900, 18, 1620, 450)
+);
+```
+
+The first day has a conversion rate of 5 / 100 = 5%, an average order value of 400 / 5 = €80 and a return on spend of 400 / 150 = 2.67. The second day has 18 / 900 = 2%, 1,620 / 18 = €90 and 1,620 / 450 = 3.60. Whoever stores these three columns and averages them over the period gets a conversion of (5 + 2) / 2 = 3.5%. The right value is computed from the components: the period's orders are 5 + 18 = 23, the sessions 100 + 900 = 1,000, so 23 / 1,000 = 2.3%. The gap is 1.2 percentage points, and depends on the fact that the first day, with a tenth of the traffic, weighs as much as the second in the simple average.
+
+```sql
+-- Monthly re-aggregation: sum the components, then divide
+SELECT
+    toStartOfMonth(kpi_date) AS month,
+    sum(sessions_count) AS sessions,
+    sum(orders_count)   AS orders,
+    sum(revenue_eur)    AS revenue_eur,
+    sum(ad_spend_eur)   AS ad_spend_eur,
+    round(100 * orders / sessions, 2)   AS conversion_pct,
+    round(revenue_eur / orders, 2)      AS aov_eur,
+    round(revenue_eur / ad_spend_eur, 2) AS roas
+FROM mart_kpi_daily
+GROUP BY month;
+```
+
+Over the two-day period the query returns 1,000 sessions, 23 orders, €2,020 of revenue and €600 of spend. The average order value is 2,020 / 23 = €87.83, while the average of the two daily values would give (80 + 90) / 2 = €85. The return on spend is 2,020 / 600 = 3.37, against (2.67 + 3.60) / 2 = 3.13 from the simple average. Three indicators, three gaps: none of them is a rounding, they are all consequences of having weighted days of different sizes equally.
+
+That's why the KPI table distinguishes two families of columns and documents them. The additive columns (`sessions_count`, `orders_count`, `revenue_eur`, `ad_spend_eur`) can be summed over any dimension and any interval. The non-additive ratios (conversion, average order value, return on spend) are derived at read time, at any aggregation level. In the model's schema it's useful to annotate the nature of each column, so that whoever connects a BI tool doesn't have to guess.
+
+## Three mistakes that produce plausible but wrong reports
+
+### Pivot without residual or total
+
+The symptom is a sum of the channel columns lower than the company total, often discovered by someone in finance and not by the analyst. It happens because a hand-written list of channels is a snapshot of a moment, and the engine doesn't flag values that match no column. In our case €550 was missing, that is 12.8% of the total (550 / 4,300). It's fixed by adding the residual column and the total, and turning the check `rev_total_eur - sum of columns = 0` into an automatic test that fails when a new channel appears.
+
+### Subtotals confused with empty values
+
+The symptom is a report in which the "empty region" row looks like the total, or in which subtotals get filtered out together with missing data. It happens because, by default, ClickHouse represents the aggregated column with the type's default value and real data contain real empty strings. You avoid it with `grouping()` on every column of the `ROLLUP`, and with explicit labels like `TOTAL`, `SUBTOTAL` and `Unassigned`. A quick check: the number of rows with `grouping(region) = 1` must be exactly 1.
+
+### Ratios stored and then averaged
+
+The symptom is a monthly indicator that doesn't match the one recomputed from raw data, with gaps that grow when traffic is irregular. As seen, conversion drops from 3.5% to 2.3% as soon as days are weighted by traffic. It happens because storing `conversion_pct` seems convenient, and after a few months someone averages it. It's fixed by storing numerator and denominator and computing the ratio at read time, in a single shared view.
+
+## An atomic model and a model for the executive export
+
+The subtotal and total rows are useful for a report read by a person, but harmful for a BI tool that computes its own totals: if you load into a chart a table that already contains `SUBTOTAL` and `TOTAL`, the charting engine sums the same amount three times. The solution is to keep two separate objects: `mart_kpi_daily` as an atomic table, without subtotals, and `rpt_executive_rollup` as a view that applies `ROLLUP` and `grouping()` for the monthly export to management.
+
+The choice between computing pivots and subtotals in SQL or leaving them to the BI tool follows a practical criterion. If the number must be frozen (an export for the finance lead, with rounding rules, fixed labels and guaranteed reconciliation), it's best to compute it in SQL and put it under test. If the reader wants to explore freely, the BI tool's interactive pivot is more suitable, provided it feeds from the atomic table. Mixing the two, that is letting people explore an already grouped table, produces the double count described above.
+
+Status definitions belong upstream. If `status = 'paid'`, the exclusion of returns and the net currency are written in a single model, the pivot, the `ROLLUP` and the KPI table inherit the same rule. If instead each report rewrites them, sooner or later two dashboards show two different totals for the same month, and the discussion that follows is about filters and not about business activity.
+
+## Check on your reporting queries
+
+1. A pivot by channel shows revenue of €9,400 on the sum of the columns and the company total is €10,000. What is the first check to make, and which structural intervention prevents the problem from recurring?
+
+<details>
+<summary>Show answer</summary>
+
+€10,000 - €9,400 = €600 is missing, equal to 6% of the total. The first check is a `GROUP BY channel` without filters, to compare the list of real channels with the pivot's columns and find the one not listed. The structural intervention is to add a residual column with `NOT IN` on the listed channels and a test that fails when `rev_total_eur` differs from the sum of the columns.
+
+</details>
+
+2. A `ROLLUP(region, channel)` on 3 regions and 4 channels each produces how many rows, if every combination exists in the data? And how many would a `CUBE` produce?
+
+<details>
+<summary>Show answer</summary>
+
+`ROLLUP` produces 3 x 4 = 12 detail rows, plus 3 region subtotals and 1 grand total: 16 rows. `CUBE` also adds the 4 subtotals per channel, so 20 rows. The difference grows with the number of dimensions, which is why `ROLLUP` is used on hierarchies.
+
+</details>
+
+3. A KPI table stores `conversion_pct` per day. Monday has 200 sessions and 10 orders, Tuesday 800 sessions and 16 orders. What does the average of the two rates show and what does the recomputation from components show?
+
+<details>
+<summary>Show answer</summary>
+
+The daily rates are 10 / 200 = 5% and 16 / 800 = 2%, so the simple average is 3.5%. From the components: orders 10 + 16 = 26, sessions 200 + 800 = 1,000, rate 26 / 1,000 = 2.6%. The correct value is 2.6%, because Tuesday weighs four times Monday. The numerator must therefore be stored with the denominator, never the ratio.
+
+</details>
+
+4. How do you tell, in a `ROLLUP` result, the subtotal of the region from the detail row of a channel with an empty name?
+
+<details>
+<summary>Show answer</summary>
+
+With `grouping(channel)`: it is 1 on the subtotal, because the column has been aggregated, and 0 on the detail row, even if the channel value is the empty string. Checking the column's text isn't enough, since the engine uses the type's default value for aggregated columns.
+
+</details>

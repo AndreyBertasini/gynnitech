@@ -1,0 +1,291 @@
+---
+enSlug: "cohort-analysis-in-sql-the-retention-matrix"
+translationReviewed: true
+title: "Cohort analysis in SQL: the retention matrix"
+description: "Build a cohort matrix in ClickHouse with the cohort fixed on the entire history, the M0 denominator propagated with a window function and future cells excluded, verifying that every row reconciles."
+module: "Module 14: Advanced SQL for analysis"
+order: 5
+category: Technical
+headerImage: /course-headers/advanced-sql-aggregazioni-su-finestra-ginnytech-ad.webp
+headerImageAlt: >-
+  SUM, COUNT, AVG, MIN and MAX over a window - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: "40 min"
+prerequisites:
+  - advanced-sql/lag-lead-e-analisi-sequenziale
+learningObjectives:
+  - "Assign each customer to a stable cohort computed on the entire order history and derive period_number with dateDiff"
+  - "Propagate the M0 denominator with maxIf over a window and compute the retention of each cell, excluding periods not yet mature"
+  - "Diagnose a wrong matrix by comparing the cohort computed after the filter with the one computed on the full history"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+Constructed scenario with example numbers: an online shop looks every month at the share of customers active in the previous month who still buy. From January to February the share is 60%, from February to March it rises to 62.5%, and the team comments that onboarding is working. Then someone builds the matrix by entry cohort and discovers that the customers who arrived in February come back in 50% of cases, against 60% of those who arrived in January. The aggregate indicator rose because inside the total there is a long-standing customer, registered in November, who buys every month and keeps the average high.
+
+> **Key idea:** retention is measured inside a cohort, that is among people born in the same month, always dividing by the cohort size at M0; an average over all active customers mixes different ages and hides the deterioration of the latest acquisitions.
+
+## Why the aggregate average misleads
+
+Before writing SQL it's worth redoing the example's sums by hand, because it shows the mechanism well. In January 5 customers buy (numbered 1 to 5). In February the paid orders come from 8 customers: 1, 2, 5, 6, 7, 8, 9 and customer 13, the long-standing one. Of the 5 January customers we find 3 again (1, 2 and 5), so the repurchase share is 3 / 5 = 60%. In March 9 customers are active; of the 8 customers active in February, 5 come back (1, 5, 6, 8 and 13), so 5 / 8 = 62.5%.
+
+The rise of 2.5 percentage points looks like good news. But if you remove customer 13 from the February calculation, the active customers become 7 and those who come back in March are 4: 4 / 7 = 57.1%. Without the long-standing customer the share falls below 60%. The total share was pushed up by a single loyal customer, while the cohort matrix separates people by birth month and makes visible what happens to the newcomers.
+
+| What you look at | Value | How it's computed | What it hides |
+| :--- | ---: | :--- | :--- |
+| Repurchase share Jan → Feb | 60% | 3 customers out of 5 active in January | Nothing: it's entirely the January cohort |
+| Repurchase share Feb → Mar, total | 62.5% | 5 customers out of 8 active in February | Customer 13, registered in November, weighs 1 in 8 |
+| Share Feb → Mar without customer 13 | 57.1% | 4 customers out of 7 | Shows the real drop |
+| M1 retention of the February cohort | 50% | 2 customers out of 4 born in February | Nothing to hide: every customer has the same age |
+
+## Three axes to read a matrix
+
+A cohort matrix has one row for each birth month and one column for each distance from the birth month, called `period_number`: M0 is the month of the first purchase, M1 the following month, and so on. The same cells are read in three directions, each with a different question.
+
+```mermaid
+flowchart LR
+    A["Row: one cohort from M0 to Mk"] --> B["How fast we lose that month's customers"]
+    C["Column: different cohorts at the same Mk"] --> D["Is onboarding improving or worsening over time"]
+    E["Diagonal: same calendar month"] --> F["An external event hit everyone (promo, bug, holiday)"]
+```
+
+Along the row you compare the same population with itself over time, so the denominator stays the same. Along the column you compare different populations at the same age, and it's the right reading to understand whether a product or channel change has changed the quality of new customers. Along the diagonal you check the calendar: if all cohorts lose points in the same calendar month, the cause is probably external, and not the ageing of customers.
+
+## The cohort is fixed on the entire history
+
+The first requirement is that each customer belongs to a single cohort, forever. The cohort is the month of the first paid order, computed with `min(order_date)` over all the available history. To prove it we use a table of 24 orders from 13 customers. Note customer 13: they ordered in November 2025, then in February and March 2026. Note also order 7 of customer 3, which is `refunded` and must not count as activity.
+
+```sql
+-- Example orders table: 13 customers, November 2025 - March 2026
+CREATE TABLE fct_orders
+(
+    order_id UInt32,
+    customer_id UInt32,
+    order_date Date,
+    status String
+) ENGINE = MergeTree ORDER BY (customer_id, order_date);
+
+INSERT INTO fct_orders VALUES
+(1, 1, '2026-01-05', 'paid'), (2, 1, '2026-02-10', 'paid'), (3, 1, '2026-03-12', 'paid'),
+(4, 2, '2026-01-09', 'paid'), (5, 2, '2026-02-20', 'paid'),
+(6, 3, '2026-01-15', 'paid'), (7, 3, '2026-02-18', 'refunded'),
+(8, 4, '2026-01-20', 'paid'), (9, 4, '2026-03-03', 'paid'),
+(10, 5, '2026-01-28', 'paid'), (11, 5, '2026-02-02', 'paid'), (12, 5, '2026-03-30', 'paid'),
+(13, 6, '2026-02-03', 'paid'), (14, 6, '2026-03-08', 'paid'),
+(15, 7, '2026-02-11', 'paid'),
+(16, 8, '2026-02-14', 'paid'), (17, 8, '2026-03-01', 'paid'),
+(18, 9, '2026-02-25', 'paid'),
+(19, 10, '2026-03-02', 'paid'),
+(20, 11, '2026-03-09', 'paid'),
+(21, 12, '2026-03-18', 'paid'),
+(22, 13, '2025-11-20', 'paid'), (23, 13, '2026-02-07', 'paid'), (24, 13, '2026-03-14', 'paid');
+```
+
+Now the query that looks reasonable but is wrong: the date filter comes before the computation of the first purchase.
+
+```sql
+-- ERROR: the cohort is computed only on orders from 2026-01-01 onwards
+SELECT
+    toStartOfMonth(first_order) AS wrong_cohort_month,
+    count() AS customers
+FROM
+(
+    SELECT customer_id, min(order_date) AS first_order
+    FROM fct_orders
+    WHERE status = 'paid' AND order_date >= '2026-01-01'
+    GROUP BY customer_id
+)
+GROUP BY wrong_cohort_month
+ORDER BY wrong_cohort_month;
+```
+
+The result is January 5, February 5, March 3. February should have 4 customers: the fifth is customer 13, whom the filter deprived of their November order and who now seems born in February. The correct cohort is computed before any time filter:
+
+```sql
+-- Step 1: immutable cohort, computed on the entire history of paid orders only
+SELECT customer_id, toStartOfMonth(min(order_date)) AS cohort_month
+FROM fct_orders
+WHERE status = 'paid'
+GROUP BY customer_id
+ORDER BY customer_id;
+```
+
+The output assigns customers 1 to 5 to January, 6 to 9 to February, 10 to 12 to March and customer 13 to November 2025. Only at this point can you decide which cohorts to show, for example those from 2026-01-01 onwards.
+
+## From activity rows to period_number
+
+The second step joins each paid order to its customer's cohort and computes the distance in months with `dateDiff('month', ...)`. It counts distinct customers with `uniqExact`, because a customer who orders twice in the same month must weigh only once. This is the intermediate output worth inspecting by eye before building the matrix.
+
+```sql
+-- Step 2: activity per cohort and distance from the birth month
+WITH customer_cohorts AS (
+    SELECT customer_id, toStartOfMonth(min(order_date)) AS cohort_month
+    FROM fct_orders
+    WHERE status = 'paid'
+    GROUP BY customer_id
+)
+SELECT
+    c.cohort_month AS cohort_month,
+    dateDiff('month', c.cohort_month, toStartOfMonth(o.order_date)) AS period_number,
+    uniqExact(o.customer_id) AS active_customers
+FROM fct_orders AS o
+INNER JOIN customer_cohorts AS c ON o.customer_id = c.customer_id
+WHERE o.status = 'paid'
+GROUP BY cohort_month, period_number
+ORDER BY cohort_month, period_number;
+```
+
+The rows returned are nine: the November 2025 cohort appears at M0 (1 customer), M3 (1) and M4 (1); January at M0 with 5, M1 with 3, M2 with 3; February at M0 with 4 and M1 with 2; March at M0 with 3. The November cohort shows that customer 13 has a two-month hole (M1 and M2 are missing): in a matrix by period it's entirely normal, and shouldn't be filled.
+
+Now check two reconciliations. The sum of the activity at M0 must equal the customers with at least one paid order: 1 + 5 + 4 + 3 = 13. Also the January cell at M1 is 3 because customer 3 has only a refunded order in February, which the `status = 'paid'` filter excluded.
+
+## Fixed denominator with a window and final matrix
+
+The retention of the cell (cohort, k) is `active_customers / cohort_size_m0`, where `cohort_size_m0` is the value of the M0 row of the same cohort. To bring it to all rows without a second join you use a window function: `maxIf(active_customers, period_number = 0) OVER (PARTITION BY cohort_month)`. The window groups the cohort's rows, `maxIf` isolates the value of the M0 row and repeats it on every row.
+
+```sql
+-- Step 3: M0 denominator propagated with a window and retention per cell
+WITH customer_cohorts AS (
+    SELECT customer_id, toStartOfMonth(min(order_date)) AS cohort_month
+    FROM fct_orders
+    WHERE status = 'paid'
+    GROUP BY customer_id
+),
+monthly_activity AS (
+    SELECT
+        c.cohort_month AS cohort_month,
+        dateDiff('month', c.cohort_month, toStartOfMonth(o.order_date)) AS period_number,
+        uniqExact(o.customer_id) AS active_customers
+    FROM fct_orders AS o
+    INNER JOIN customer_cohorts AS c ON o.customer_id = c.customer_id
+    WHERE o.status = 'paid'
+      AND c.cohort_month >= '2026-01-01'
+    GROUP BY cohort_month, period_number
+),
+with_size AS (
+    SELECT
+        cohort_month,
+        period_number,
+        active_customers,
+        maxIf(active_customers, period_number = 0) OVER (PARTITION BY cohort_month) AS cohort_size_m0
+    FROM monthly_activity
+)
+SELECT
+    cohort_month,
+    cohort_size_m0,
+    period_number,
+    active_customers,
+    round(active_customers * 100.0 / cohort_size_m0, 1) AS retention_pct
+FROM with_size
+WHERE addMonths(cohort_month, period_number) <= toStartOfMonth(toDate('2026-03-31'))
+ORDER BY cohort_month, period_number;
+```
+
+Here are the six output rows, read as a matrix.
+
+| Cohort | M0 size | M0 | M1 | M2 |
+| :--- | ---: | ---: | ---: | ---: |
+| 2026-01 | 5 | 100.0% (5) | 60.0% (3) | 60.0% (3) |
+| 2026-02 | 4 | 100.0% (4) | 50.0% (2) | not mature |
+| 2026-03 | 3 | 100.0% (3) | not mature | not mature |
+
+Worked numeric example for the January cell at M2: the active customers are 3 (1, 4 and 5), the denominator is 5, so 3 / 5 = 60%. Note that customer 4 didn't buy in February and came back in March: their absence at M1 doesn't remove them from the cohort, which is why retention can stay stable or even rise between two periods. The ratio between the counts of two consecutive periods (3 customers at M2 divided by 3 customers at M1 = 100%) looks like perfect retention but isn't: of the 3 customers at M1, only 2 return at M2 (1 and 5), because the third spot is taken by customer 4 coming back. The true per-step retention is 2 / 3 = 66.7%, a different metric, useful for another question, and not to be mixed in the same table.
+
+## Mature periods and future cells
+
+The final filter `addMonths(cohort_month, period_number) <= toStartOfMonth(toDate('2026-03-31'))` excludes the cells that haven't yet had time to exist. In the previous matrix the February cohort doesn't have M2 yet and the March one doesn't have M1: if you left those cells at zero, the reader would see a total drop-off where in reality only the calendar is missing. In production you replace the fixed date with `today()`; in a lesson a constant date is better, so the result reproduces identically.
+
+If you need the wide format, suited to a spreadsheet or a heatmap chart, turn the periods into columns with `sumIf` and return `NULL` for the non-mature cells, so the visualisation tool leaves them empty.
+
+```sql
+-- Matrix in wide format with non-mature cells as NULL
+WITH customer_cohorts AS (
+    SELECT customer_id, toStartOfMonth(min(order_date)) AS cohort_month
+    FROM fct_orders
+    WHERE status = 'paid'
+    GROUP BY customer_id
+),
+monthly_activity AS (
+    SELECT
+        c.cohort_month AS cohort_month,
+        dateDiff('month', c.cohort_month, toStartOfMonth(o.order_date)) AS period_number,
+        uniqExact(o.customer_id) AS active_customers
+    FROM fct_orders AS o
+    INNER JOIN customer_cohorts AS c ON o.customer_id = c.customer_id
+    WHERE o.status = 'paid' AND c.cohort_month >= '2026-01-01'
+    GROUP BY cohort_month, period_number
+)
+SELECT
+    cohort_month,
+    sumIf(active_customers, period_number = 0) AS m0,
+    sumIf(active_customers, period_number = 1) AS m1,
+    sumIf(active_customers, period_number = 2) AS m2,
+    if(addMonths(cohort_month, 1) <= toDate('2026-03-31'), round(m1 * 100.0 / m0, 1), NULL) AS ret_m1_pct,
+    if(addMonths(cohort_month, 2) <= toDate('2026-03-31'), round(m2 * 100.0 / m0, 1), NULL) AS ret_m2_pct
+FROM monthly_activity
+GROUP BY cohort_month
+ORDER BY cohort_month;
+```
+
+The automatic check worth keeping in every run is simple: at M0 each cohort must be 100%, the sum of the M0s must match the number of new customers in the same period, and no cell can exceed 100%.
+
+## Three mistakes that distort the matrix
+
+### Cohort computed after the time filter
+
+Symptom: the February cohort has 5 customers instead of 4 and its retention looks better than the real one. It happens because `WHERE order_date >= '2026-01-01'` cuts the history before `min(order_date)`, and a November customer who orders in February is mistaken for a new customer. The fix is to compute the cohort on all paid orders, or read it from an already persisted column like `first_order_month`, and filter the cohorts to show only afterwards.
+
+### Moving denominator instead of the M0 size
+
+Symptom: cells that exceed 100% or curves that rise for no reason. It happens when you divide the M3 customers by those of M2, which is a per-step retention: a customer who skips a month and returns the next enters the numerator without being in the denominator. The fix is to always use `cohort_size_m0`, propagated with the window, and reserve the ratio between consecutive periods for a column with a different name.
+
+### Cohort by signup, activity by purchase
+
+Symptom: M1 retention exceeds 100%, or M0 isn't 100%. It happens when the cohort is defined by the registration date and the activity by the purchase date, but the denominator counts only those who bought at M0: someone who signed up in January and bought for the first time in February appears in the M1 numerator without being in the denominator. The fix is to count in the denominator all the cohort's signups, or use the same definition, the first paid purchase, for both birth and activity.
+
+## Signup or first purchase: where to put M0
+
+The choice of M0 depends on the question. If you measure repurchase and economic value (e-commerce, transactional B2B, LTV) use `first_order_month`, because someone who has never bought doesn't yet belong to any economic cohort. If you measure activation and product usage (SaaS with a free trial, freemium apps) use `signup_month` and define activity with a usage event, not a payment. The rule not to violate is consistency: the same customer identity and the same event definition must serve both M0 and the subsequent periods.
+
+For subscription models numeric retention alone can mislead in the opposite direction: 80% of customers still active can coexist with cohort revenue above 110% of the initial, because those who stay upgrade their plan. In that case put alongside the customers column a cohort revenue column, with the same fixed denominator at M0, so the two readings check each other.
+
+## Check before publishing the matrix
+
+1. A customer appears in both the January and February cohorts; which part of the query do you look at first, and why?
+
+<details>
+<summary>Show answer</summary>
+
+You look for the point where `min(order_date)` is computed. The cohort must be one value per customer, obtained with `GROUP BY customer_id` on the entire history. If they appear in two cohorts, the calculation happens after a filter or inside a time window that changes with the query, or the customer identity isn't the same across sources.
+
+</details>
+
+2. The March 2026 cohort has 3 customers at M0 and 0 at M1, evaluated on 31 March 2026. Which retention do you report at M1 and why?
+
+<details>
+<summary>Show answer</summary>
+
+None: the cell is not mature and must be excluded or made `NULL`. The month after March is April, which hasn't started yet; reporting 0 / 3 = 0% would say all customers are lost, while no data exists yet.
+
+</details>
+
+3. In the January cohort 3 customers out of 5 are active at M1 and 3 out of 5 at M2, but the two groups don't fully coincide. How do you explain it and which per-step retention do you derive?
+
+<details>
+<summary>Show answer</summary>
+
+Customer 2 is active at M1 but not at M2, while customer 4 doesn't buy at M1 and returns at M2. The balance between those who leave and those who re-enter is zero, so cohort retention stays at 3 / 5 = 60%. Of the 3 active at M1 only 2 return at M2 (1 and 5), so per-step retention is 2 / 3 = 66.7%, while the ratio between the counts, 3 / 3 = 100%, would be misleading. The two measures answer different questions and must be declared separately.
+
+</details>
+
+4. The sum of the matrix's M0s is 12 but the new customers registered by the CRM in the same period are 13. Where do you look for the difference?
+
+<details>
+<summary>Show answer</summary>
+
+You look for a customer with only unpaid orders (refunded, cancelled) whom the `status = 'paid'` filter excludes from the cohort, or a customer whose cohort falls before the period shown, like customer 13, born in November 2025. You verify both with a query that lists the CRM customers with no row in `customer_cohorts`.
+
+</details>

@@ -1,0 +1,246 @@
+---
+enSlug: "lag-lead-and-running-totals-sequential-analysis"
+translationReviewed: true
+title: "LAG, LEAD and running totals: sequential analysis"
+description: "Compute gaps between orders, changes, running totals and moving averages in ClickHouse with lagInFrame, leadInFrame and ROWS or RANGE frames, and rebuild sessions with a break flag and a cumulative sum."
+module: "Module 14: Advanced SQL for analysis"
+order: 4
+category: Decision
+headerImage: /course-headers/advanced-sql-lag-lead-e-analisi-sequenziale-ginnytech-ad.webp
+headerImageAlt: >-
+  LAG, LEAD and sequential analysis between events - official lesson image
+  on GinnyTech, created by AD
+difficulty: advanced
+duration: "40 min"
+prerequisites:
+  - advanced-sql/ranking-e-deduplicazione
+learningObjectives:
+  - Compute gaps, changes and state-change flags with lagInFrame and leadInFrame on an ordered partition with a stable tiebreaker
+  - Choose between ROWS frames, RANGE frames and a densified series for running totals and moving averages, verifying the result with a reconciliation on the last row
+  - Rebuild sessions from an event stream by combining a break flag and a cumulative sum
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: the product team of an online shop looks every morning at the 7-day moving average of revenue, because the weekend inflates the numbers and Monday dampens them. One day someone writes `avg(revenue) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)` on a daily table in which days without sales don't appear at all. After a two-day holiday bridge the "7-day" window actually covers nine calendar days, the curve flattens and the conversion drop the team was looking for stays hidden for a week.
+
+> **Key idea:** a sequential window function works on rows, not on the calendar. `lagInFrame`, `leadInFrame` and every `ROWS` frame reason by position; only `RANGE` or a densified series reason by days. Before writing `OVER`, decide whether your unit of measure is the row or time.
+
+## What an ordered window really reads
+
+A window is an ordered partition of rows, and every function that uses it looks at a subset of that sequence. The mechanism is the same for all, but the units change. The table summarises the four constructions you'll meet most often, with the behaviour they have when days are missing from the series.
+
+`lagInFrame(col)` and `leadInFrame(col)` read the previous or next row of the partition, and with missing days they jump to the nearest existing row, not to the day before. A `ROWS BETWEEN 3 PRECEDING AND CURRENT ROW` frame reads the 3 physical rows before the current one, so with missing days it goes back more calendar days. A `RANGE BETWEEN 3 PRECEDING AND CURRENT ROW` frame reads the rows whose sort value is within 3 units of the current one: it respects the calendar, but counts only the rows present. Finally `sum(col) OVER (ORDER BY k)` without a frame sums from the start of the partition up to all rows with the same key `k`, and ties are summed together.
+
+The last construction deserves attention because it's the point where many apparently correct queries produce wrong numbers. When the window's `ORDER BY` doesn't contain a unique key and there is no explicit frame, the implicit frame is `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. Two rows with the same date are ties, and each sees the sum of both. Further on we measure it on real data.
+
+In ClickHouse there is a peculiarity that matters for `LAG` and `LEAD`. The functions are called `lagInFrame` and `leadInFrame` and operate on the window frame, not on the whole partition. If you don't declare a frame that reaches the end of the partition, a `leadInFrame` may not see the next row. That's why the examples in this lesson always declare `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` for shift functions and `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` for running totals.
+
+## Gaps between orders with lagInFrame: input, intermediate steps and output
+
+We start from a small table, small enough to follow every row by hand. It contains six orders from two customers, with a deliberately awkward case: customer C1 has two orders on the same day.
+
+```sql
+-- Input table: six paid orders from two customers (example numbers)
+SELECT * FROM values(
+    'customer_id String, order_id UInt32, order_date Date, revenue_eur Float64',
+    ('C1', 1, '2026-09-03',  80),
+    ('C1', 2, '2026-09-20', 120),
+    ('C1', 3, '2026-09-20',  40),
+    ('C1', 4, '2026-10-15', 150),
+    ('C2', 5, '2026-09-10',  60),
+    ('C2', 6, '2026-10-02',  90)
+);
+```
+
+For each order we want the date of the same customer's previous order, the days elapsed and the change in amount. The ordering uses `(order_date, order_id)`: the identifier serves to break the tie on 20 September in a repeatable way.
+
+```sql
+-- Gap in days and amount delta versus the same customer's previous order
+SELECT
+    customer_id,
+    order_id,
+    order_date,
+    lagInFrame(toNullable(order_date)) OVER w AS prev_date,
+    dateDiff('day', prev_date, order_date)      AS gap_days,
+    revenue_eur - lagInFrame(revenue_eur, 1, 0) OVER w AS delta_eur
+FROM orders
+WINDOW w AS (
+    PARTITION BY customer_id
+    ORDER BY order_date, order_id
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+)
+ORDER BY customer_id, order_id;
+```
+
+The result, run on ClickHouse 26.11, is this.
+
+| customer_id | order_id | order_date | prev_date | gap_days | delta_eur |
+| :--- | ---: | :--- | :--- | ---: | ---: |
+| C1 | 1 | 2026-09-03 | NULL | NULL | 80 |
+| C1 | 2 | 2026-09-20 | 2026-09-03 | 17 | 40 |
+| C1 | 3 | 2026-09-20 | 2026-09-20 | 0 | -80 |
+| C1 | 4 | 2026-10-15 | 2026-09-20 | 25 | 110 |
+| C2 | 5 | 2026-09-10 | NULL | NULL | 60 |
+| C2 | 6 | 2026-10-02 | 2026-09-10 | 22 | 30 |
+
+Let's read the steps one at a time. For order 2 the previous one is order 1 of 3 September, so the gap runs from 3 to 20 September, that is 17 days, and the delta is 120 - 80 = €40. For order 3 the previous one is order 2, same date, so gap = 0 days and delta = 40 - 120 = -€80. For order 4 the previous one is order 3: from 20 September to 15 October there are 10 days of September plus 15 of October, that is 25 days, and the delta is 150 - 40 = €110. Customer C2 starts over: the partition isolates their two rows.
+
+Two dialect details aren't obvious. The first is `toNullable`: without it, `lagInFrame` on a non-nullable `Date` column returns the type's default value, that is `1970-01-01`, and `dateDiff` produces 20,699 days on the first row of each customer. The second is the third argument: `lagInFrame(revenue_eur, 1, 0)` replaces the missing value with 0, so the delta of the first row coincides with the amount itself. If you'd rather leave the delta empty on the first order, pass `toNullable` there too.
+
+## Running totals and ties: why the default frame misleads
+
+With the same table we compute the running spend per customer in two ways. In the first we leave the frame implicit and order by date alone. In the second we declare `ROWS` and add `order_id` as a tiebreaker.
+
+```sql
+-- Running total with implicit frame (RANGE) versus running total with ROWS and tiebreaker
+SELECT
+    customer_id, order_id, order_date, revenue_eur,
+    sum(revenue_eur) OVER (PARTITION BY customer_id ORDER BY order_date) AS cum_default,
+    sum(revenue_eur) OVER (
+        PARTITION BY customer_id
+        ORDER BY order_date, order_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cum_rows
+FROM orders
+ORDER BY customer_id, order_id;
+```
+
+| customer_id | order_id | order_date | revenue_eur | cum_default | cum_rows |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| C1 | 1 | 2026-09-03 | 80 | 80 | 80 |
+| C1 | 2 | 2026-09-20 | 120 | 240 | 200 |
+| C1 | 3 | 2026-09-20 | 40 | 240 | 240 |
+| C1 | 4 | 2026-10-15 | 150 | 390 | 390 |
+| C2 | 5 | 2026-09-10 | 60 | 60 | 60 |
+| C2 | 6 | 2026-10-02 | 90 | 150 | 150 |
+
+On order 2 the default running total says €240, while at the time of that order the customer had spent only 80 + 120 = €200. The default `RANGE` considers the two rows of 20 September ties and sums both: 80 + 120 + 40 = 240. The `ROWS` version produces 200 on order 2 and 240 on order 3, and it's the only one that represents a history in which orders happen one after the other. At the end the two running totals coincide (€390 for C1, 150 for C2), which is why the error survives reconciliation checks on the total: it's wrong only at the intermediate points, the ones that end up in a chart.
+
+The practical rule is short. For a running total always write `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` and end the `ORDER BY` with a unique key. The reconciliation check is just as short: for each customer, the running total of the last row must equal `sum(revenue_eur)` computed with `GROUP BY customer_id`. Here 390 = 80 + 120 + 40 + 150 and 150 = 60 + 90, so the check passes.
+
+## Moving average on a series with gaps: ROWS, RANGE and dense series
+
+Back to the opening problem with a shorter window, so we can do the sums by hand: 4 days, that is the current row plus 3 preceding ones. Daily revenue is €120, €100 and €90 on 2, 3 and 4 November; on the 5th and 6th there are no sales and the table has no rows; on 7, 8 and 9 November revenue is €110, €130 and €95.
+
+```mermaid
+flowchart LR
+    A["Series with gaps: 5 and 6 November missing"] --> B["ROWS: last 4 physical rows"]
+    A --> C["RANGE: rows within 3 days"]
+    A --> D["Densified series with zeros"]
+    B --> E["Window longer than 4 calendar days"]
+    C --> F["Divides only by the rows present"]
+    D --> G["Divides by 4 real days"]
+```
+
+We compute the average on 8 November in three ways, all verified on ClickHouse.
+
+With `ROWS BETWEEN 3 PRECEDING AND CURRENT ROW` the four physical rows are 3, 4, 7 and 8 November, so (100 + 90 + 110 + 130) / 4 = €107.50, on a window that is actually six calendar days long. With `RANGE BETWEEN 3 PRECEDING AND CURRENT ROW` the rows with a date between 5 and 8 November come in, that is only the 7th and the 8th: (110 + 130) / 2 = €120, a calendar that is respected but a division by 2 rows and not by 4 days. With the densified series the 5th and 6th of November are worth €0 and the window contains 0, 0, 110, 130: (0 + 0 + 110 + 130) / 4 = €60.
+
+Three different answers to the same question, and each is right with respect to a different definition of "4-day average". If the days without orders really are zero-revenue days, the correct definition is the third. `RANGE` instead represents the average of the days on which something happened, which is a different metric. On 7 November the difference is even clearer: ROWS gives 105, RANGE gives 100, the dense series gives (90 + 0 + 0 + 110) / 4 = €50.
+
+To densify in ClickHouse you can join the real series to a date axis generated with `numbers`, or use `ORDER BY day WITH FILL` on the output of a subquery; the lesson on the date spine shows both variants. What matters is to choose explicitly, because the engine doesn't warn you: all three queries run without errors.
+
+## State changes and sessions: break flag plus cumulative sum
+
+The third use of `lagInFrame` is the reconstruction of episodes. Given a user's event stream, we want to assign each event a session number, with the rule that inactivity over 30 minutes opens a new session. The method has two steps: a flag that is 1 when an event starts a session, then a cumulative sum of the flag.
+
+```sql
+-- Sessionization: break flag with lagInFrame, then cumulative sum
+WITH flagged AS (
+    SELECT
+        user_id, event_id, ts,
+        lagInFrame(toNullable(ts)) OVER w AS prev_ts,
+        -- the first event has prev_ts NULL: it opens the first session
+        if(prev_ts IS NULL OR dateDiff('minute', prev_ts, ts) > 30, 1, 0) AS is_new_session
+    FROM events
+    WINDOW w AS (
+        PARTITION BY user_id
+        ORDER BY ts, event_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    )
+)
+SELECT
+    user_id, event_id, ts, prev_ts, is_new_session,
+    sum(is_new_session) OVER (
+        PARTITION BY user_id ORDER BY ts, event_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS session_idx
+FROM flagged
+ORDER BY event_id;
+```
+
+User u1 generates six events on 10 November 2026 at 09:00, 09:10, 09:25, 10:05, 10:20 and 14:00. The intermediate and final output, row by row, is as follows.
+
+| event_id | ts | prev_ts | gap (min) | is_new_session | session_idx |
+| ---: | :--- | :--- | ---: | ---: | ---: |
+| 1 | 09:00 | NULL | undefined | 1 | 1 |
+| 2 | 09:10 | 09:00 | 10 | 0 | 1 |
+| 3 | 09:25 | 09:10 | 15 | 0 | 1 |
+| 4 | 10:05 | 09:25 | 40 | 1 | 2 |
+| 5 | 10:20 | 10:05 | 15 | 0 | 2 |
+| 6 | 14:00 | 10:20 | 220 | 1 | 3 |
+
+The flag is 1 on events 1, 4 and 6, so the cumulative sum goes from 1 to 2 to 3 and produces three sessions: events 1-3, events 4-5 and event 6 alone. To check, we sum the internal gaps: 10 + 15 = 25 minutes in the first session and 15 in the second, both under the 30-minute threshold. The 40-minute gap between 09:25 and 10:05 and the 220-minute one exceed the threshold, and that's where the breaks are born. The trick works because the cumulative sum turns a sequence of markers into a group label, and the same pattern applies to inactivity episodes, periods with an active plan or runs of consecutive days.
+
+`leadInFrame` is the mirror of `lagInFrame`: it looks forward. It serves to measure how long a state lasts (the date of the next change minus the current date) and to spot the last row of a sequence, because the next value is null if you declare `toNullable`. On the same events table, event 6 has no successor, and without `toNullable` the engine would return `1970-01-01 00:00:00` instead of an empty value.
+
+## Three mistakes that produce plausible but wrong numbers
+
+### Forgetting PARTITION BY in the shift
+
+The symptom is a negative or absurd repurchase time on the first row of each customer. It happens because without `PARTITION BY customer_id` the partition is the whole table and order 5 of customer C2 sits right after order 4 of customer C1: its "previous order" turns out to be 15 October, and the gap with 10 September is -35 days. The query runs without errors and the number looks like a simple outlier. You avoid it by always putting in the window the key of the entity you're analysing, and by verifying with a count that the rows with `prev_date IS NULL` are exactly one per customer: here two rows for two customers.
+
+### Leaving the default value in place of the empty one
+
+The symptom is a spike of enormous values in a histogram of gaps, for example 20,699 days. It happens because in ClickHouse `lagInFrame` on a non-nullable type returns the type's default value, and for `Date` it's 1 January 1970. No error, just a ruined average of gaps. You fix it with `toNullable` on the shifted column, and then with a conscious choice about the first element: for an amount delta the value 0 as the third argument is reasonable, for a repurchase time it's correct to leave it empty and let `avg` ignore the row.
+
+### Relying on the implicit frame and on an ordering without a unique key
+
+The symptom is a stepped running total, with two consecutive rows showing the same total, or a result that changes between two runs because the order of ties depends on how the engine reads the blocks. It happens because the default frame is `RANGE` and a non-unique date creates ties. In our case the running total on order 2 goes from 200 to €240. You avoid it with the pair of explicit `ROWS` plus `ORDER BY date, id`, and with the reconciliation on the last row of each partition.
+
+## When to prefer a window to a self-join
+
+To compare an order with the previous one you can write a self-join on a progressive order number, or a window function. With windows the engine sorts the partition once and reads the neighbours in sequence, at practically linear cost. With the self-join you first have to number the rows, then join the table to itself with `seq = seq + 1`, and the result depends on another window function that you already had to write. The self-join makes sense only when you must compare a row with a set of non-adjacent rows, for example with all orders of the previous 30 days, and at that point a `RANGE` frame often solves it anyway.
+
+A note on costs: on large tables the window function sorts each partition in memory. Filter first by a date range or by the customers you need, then open the window, and pass to the same named window (`WINDOW w AS (...)`) all functions that share the same definition, so the engine builds it only once.
+
+## Check on your sequential queries
+
+1. An events table has 120,000 rows and 8,000 distinct users, and you computed a gap with `lagInFrame(toNullable(ts))` and `PARTITION BY user_id`. How many rows with `prev_ts IS NULL` must you find, and what does it mean if you find 8,050?
+
+<details>
+<summary>Show answer</summary>
+
+You must find exactly 8,000, one per user, because the first row of each partition has no predecessor. With 8,050 empty rows there are 50 extra, that is 50 points where `prev_ts` is null without being a first event: typically events with a null `ts`, or a partition split by a varying key (for example a `user_id` written differently). You investigate by counting the null `ts` and comparing `uniqExact(user_id)` with `count()` on the empty rows.
+
+</details>
+
+2. A customer has three orders of €50, €70 and €30, the first two on the same day, and you order only by date without a frame. Which running totals do you see on the three rows, and which should you see?
+
+<details>
+<summary>Show answer</summary>
+
+The implicit frame is `RANGE`, so the two rows of the same day both see 50 + 70 = €120, and the third sees 120 + 30 = €150: the sequence is 120, 120, 150. With `ROWS` and an identifier tiebreaker you'd see 50, 120, 150. The final total is the same (€150), but the intermediate running total on the first row is wrong by €70.
+
+</details>
+
+3. You have a daily series with empty days omitted. The 4-day moving average on the last day is €120 with `RANGE` and €60 with a densified series, from the same two orders of €110 and €130. Which of the two should you show the sales director, who asks "how much do we sell on average per day"?
+
+<details>
+<summary>Show answer</summary>
+
+You must show €60. The question is about average revenue per calendar day, and two of the four days were at zero: (0 + 0 + 110 + 130) / 4 = €60. The value of €120 is the average over only the days with sales, useful for measuring the average daily basket when there is activity, but it overstates the sales pace by a factor of 2.
+
+</details>
+
+4. In a sessionization with a 30-minute threshold you get three sessions from events at 09:00, 09:10, 09:25, 10:05, 10:20 and 14:00. What changes if you raise the threshold to 45 minutes?
+
+<details>
+<summary>Show answer</summary>
+
+The 40-minute gap between 09:25 and 10:05 falls below the new threshold, so event 4 no longer opens a session. Two breaks remain: event 1 and the 220-minute gap of event 6. The sessions become 2: events 1-5 and event 6. The threshold is a product parameter, not a fact, and it's good to show how many sessions change as the value varies before fixing it.
+
+</details>

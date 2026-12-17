@@ -21,4 +21,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech module on agentic AI for data work: tools, memory, handoff, agentic SQL and analysis, multi-agent design, observability, security and cost control.',
   },
+  'advanced-sql': {
+    title: 'Advanced SQL for analysis',
+    description:
+      'Use SQL as a language of reasoning, not just extraction, with patterns for window functions, cohorts, funnels, sessions, reporting tables and tests.',
+    seoTitle: 'Advanced SQL for analysis | GinnyTech course',
+    seoDescription:
+      'GinnyTech module on advanced SQL for analysis: execution order, joins, window functions, cohorts, funnels, date spines, pivots, anomalies, tests and a case study.',
+  },
 };

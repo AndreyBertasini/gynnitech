@@ -1,0 +1,197 @@
+---
+enSlug: "window-functions-ranking-and-deduplication"
+translationReviewed: true
+title: "Window functions: ranking and deduplication"
+description: "Elect one row per key with row_number and QUALIFY in ClickHouse, with status priority and a unique tiebreaker, and choose between rank, dense_rank and ntile for rankings and bands without inflating counts."
+module: "Module 14: Advanced SQL for analysis"
+order: 3
+category: Decision
+headerImage: /course-headers/advanced-sql-ranking-e-deduplicazione-ginnytech-ad.webp
+headerImageAlt: >-
+  ROW_NUMBER, RANK and per-group deduplication - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: "40 min"
+prerequisites:
+  - advanced-sql/window-functions-avanzate
+learningObjectives:
+  - Deduplicate an event stream with row_number and QUALIFY using an ORDER BY with status priority and a unique tiebreaker key
+  - Tell row_number, rank, dense_rank and ntile apart by reading the values they produce on a ranking with ties
+  - Verify a deduplication with a count check on the keys and compare it with argMax
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: a payment gateway retries sending webhooks on timeout, and in the raw events table order A100 appears three times with the same instant `2026-11-03 10:00:00`, once as `pending` and twice as `paid`. The analyst keeps one row per order with `row_number() OVER (PARTITION BY order_id ORDER BY updated_at DESC) = 1`. Since the instant is identical, the engine picks the row it reads first: today the order shows as paid, after a job restart it shows as pending, and the day's revenue oscillates without any customer having paid anything.
+
+> **Key idea:** deduplicating means choosing one row per key according to a rule that always gives the same answer. The window's `ORDER BY` must therefore end with a unique key, and it must express the business priority among statuses, otherwise the result depends on the physical read order.
+
+## Eight rows, four orders: the table to deduplicate
+
+To see every step we use a table of eight events about four orders. Two orders have identical duplicates (A100 and A103), one has a legitimate transition from paid to refunded (A101) and one is clean (A102).
+
+```sql
+-- Input: order status events from the webhook, with duplicate retries (example numbers)
+SELECT * FROM values(
+    'event_id UInt32, order_id String, customer_id String, status String, updated_at DateTime, amount_eur Float64',
+    (1, 'A100', 'C1', 'pending',  '2026-11-03 10:00:00',  90),
+    (2, 'A100', 'C1', 'paid',     '2026-11-03 10:00:00',  90),
+    (3, 'A100', 'C1', 'paid',     '2026-11-03 10:00:00',  90),
+    (4, 'A101', 'C2', 'paid',     '2026-11-03 11:00:00', 150),
+    (5, 'A101', 'C2', 'refunded', '2026-11-04 09:00:00', 150),
+    (6, 'A102', 'C1', 'paid',     '2026-11-03 12:30:00',  60),
+    (7, 'A103', 'C3', 'paid',     '2026-11-04 08:00:00', 210),
+    (8, 'A103', 'C3', 'paid',     '2026-11-04 08:00:00', 210)
+);
+```
+
+There are 8 rows and 4 distinct orders, so we expect 4 rows after deduplication, with 4 surplus rows to eliminate. This comparison between `count()` and `uniqExact(order_id)` is also the final check: after the cleanup the gap must be 0.
+
+If we sum only the `paid` events without deduplicating we get 90 + 90 + 150 + 60 + 210 + 210 = €810. The orders actually paid and not refunded are A100 (€90), A102 (€60) and A103 (€210), that is €360. The €450 gap comes from two sources: 90 + 210 = €300 of duplicate retries, plus €150 from order A101, which appears as paid but was then refunded.
+
+## The four ranking functions and what they do on ties
+
+`row_number()` assigns all-different numbers, even to rows that are equal on the sort criterion: it's the deduplication function, because it guarantees a single row with value 1 per partition. `rank()` assigns the same number to ties and then skips: with two second places the sequence is 1, 2, 2, 4. `dense_rank()` assigns the same number to ties without skipping: 1, 2, 2, 3. `ntile(n)` doesn't number positions but splits the ordered rows into `n` groups of nearly equal size.
+
+```mermaid
+flowchart TD
+    A["Ordered rows in the partition"] --> B{"Do you need a single row per key?"}
+    B -- "Yes" --> C["row_number() = 1 with unique tiebreaker"]
+    B -- "No, you need a ranking" --> D{"Must ties skip positions?"}
+    D -- "Yes: real position" --> E["rank()"]
+    D -- "No: continuous levels" --> F["dense_rank()"]
+    B -- "No, you need bands" --> G["ntile(n) with stable tiebreaker"]
+```
+
+The difference between `rank()` and `row_number()` is exactly what breaks deduplications. On order A100 the query with `rank()` and ordering by date alone assigns rank 1 to all three rows, because they have the same `updated_at`. Filtering `rnk = 1` lets all three through, and the final table has 3 rows for A100 and 2 for A103 (7 rows in all, with A101 and A102 one row each) instead of 4.
+
+## Deterministic deduplication with row_number and QUALIFY
+
+The rule we use has three levels. First the most recent instant, because the latest status prevails over earlier ones. Then, at equal instants, an explicit business priority: `paid` before `refunded`, `refunded` before `pending`, any other status after. Finally a unique technical key, `event_id DESC`, which makes any residual tie impossible.
+
+```sql
+-- Deduplication: one row per order_id, deterministic rule
+SELECT
+    order_id, customer_id, status, updated_at, amount_eur, event_id
+FROM order_events
+QUALIFY row_number() OVER (
+    PARTITION BY order_id
+    ORDER BY
+        updated_at DESC,
+        multiIf(status = 'paid', 1, status = 'refunded', 2, status = 'pending', 3, 4) ASC,
+        event_id DESC
+) = 1
+ORDER BY order_id;
+```
+
+`QUALIFY` filters on the result of a window function without having to write a subquery. The result, run on ClickHouse 26.11, has four rows.
+
+The rows returned are A100 with status `paid` and event 3, A101 `refunded` with event 5, A102 `paid` with event 6 and A103 `paid` with event 8.
+
+Let's follow the two critical partitions. For A100 the three rows have the same instant, so the status priority decides: the two `paid` rows have value 1, the `pending` has value 3. Between the two `paid` rows `event_id DESC` decides: event 3 wins. For A101 the instant decides on its own, because the refund of 4 November comes after the payment of 3 November, and event 5 with status `refunded` wins. The final check confirms the work: 4 rows and 4 distinct orders, gap 0. Paid revenue is now 90 + 60 + 210 = €360, the expected value, because A101 dropped out of the count when its latest status became `refunded`.
+
+Note on priority: the order among statuses depends on the business meaning. Putting `paid` before `pending` at equal instants is reasonable for a retry; for transitions with different instants, like the refund, the instant rules. If two contradictory statuses have the same instant (a paid and a refunded in the same second) an explicit decision with the product team is needed, to be written into the model and not left to chance.
+
+## Rankings and bands: rank, dense_rank and ntile on a table with ties
+
+Once the orders are clean we move on to customer rankings. Take eight customers with their total spend, three of which have repeated values: C2 and C4 with €150, C7 and C8 with €60.
+
+```sql
+-- Customer ranking: real position, continuous levels and spend quartiles
+SELECT
+    customer_id,
+    total_spent_eur,
+    rank()       OVER (ORDER BY total_spent_eur DESC) AS spend_rank,
+    dense_rank() OVER (ORDER BY total_spent_eur DESC) AS spend_dense_rank,
+    ntile(4)     OVER (ORDER BY total_spent_eur DESC) AS spend_quartile
+FROM customer_totals
+ORDER BY spend_rank, customer_id;
+```
+
+| customer_id | total_spent_eur | spend_rank | spend_dense_rank | spend_quartile |
+| :--- | ---: | ---: | ---: | ---: |
+| C3 | 300 | 1 | 1 | 1 |
+| C1 | 210 | 2 | 2 | 1 |
+| C2 | 150 | 3 | 3 | 2 |
+| C4 | 150 | 3 | 3 | 2 |
+| C5 | 100 | 5 | 4 | 3 |
+| C6 | 80 | 6 | 5 | 3 |
+| C7 | 60 | 7 | 6 | 4 |
+| C8 | 60 | 7 | 6 | 4 |
+
+After the two customers tied in third place, `rank()` jumps straight to 5, while `dense_rank()` continues with 4. If the business asks for "the customers in the top three positions", the answer with `rank() <= 3` is C3, C1, C2 and C4, that is 4 customers; with `dense_rank() <= 3` they're the same 4, but with `dense_rank() <= 4` C5 also comes in. The specification must state which of the two semantics is needed, because they change the cardinality of the result.
+
+`ntile(4)` splits 8 rows into 4 groups of 2: the first two customers in quartile 1, the next two in 2 and so on. In our case the boundaries fall between different values (210 and 150, 150 and 100, 80 and 60), so the result is stable. If the boundary cut a tie, for example between C2 and C4, the engine would assign them to different quartiles arbitrarily, and two runs might swap them. Adding `customer_id` at the end of the window's `ORDER BY` makes the assignment repeatable, provided you accept that two customers with the same spend end up in different bands.
+
+## Three deduplication and ranking mistakes
+
+### Deduplicating with rank instead of row_number
+
+The symptom is a "deduplicated" table that still contains several rows for the same key, and an order count higher than expected: in our example 7 rows against 4. It happens because `rank()` assigns 1 to all ties, and `WHERE rnk = 1` lets them through. You avoid it by using `row_number()` for every deduplication and reserving `rank()` for rankings. The check is the one already seen: `count()` equal to `uniqExact(key)`.
+
+### Ordering only by timestamp without a tiebreaker key
+
+The symptom is an incremental model that changes value on every run, with oscillations in daily revenue. It happens because the same instant appears on several rows (typical of retries and batches) and the physical order isn't guaranteed. You avoid it by always closing the `ORDER BY` with a unique key like `event_id DESC` and, when needed, with an explicit status priority. The cost is one line of code, the benefit is a reproducible result.
+
+### Aggregating before deduplicating
+
+The symptom is a customer in the wrong quartile or an inflated total. With the raw rows, C1 is worth 90 + 90 + 60 = €240, while the correct value is 90 + 60 = €150, and C3 goes from 210 to €420. It happens because `sum()` and `ntile()` work on what they receive: if an order retried three times comes in three times, the customer rises artificially in the ranking and shifts everyone else's thresholds. You avoid it by separating the phases: first deduplication, then aggregation, then ranking.
+
+## row_number with QUALIFY versus argMax and ReplacingMergeTree
+
+In ClickHouse there are two ways to take the latest value per key. `row_number() ... QUALIFY = 1` keeps the entire coherent row and works in a very similar way in other engines, so the model is portable. `argMax(column, criterion)` is an aggregation, faster on billions of rows, but returns one column at a time.
+
+```sql
+-- Equivalent with argMax: the same sort tuple on every column
+SELECT
+    order_id,
+    argMax(status,   (updated_at, -multiIf(status = 'paid', 1, status = 'refunded', 2, status = 'pending', 3, 4), event_id)) AS status,
+    argMax(event_id, (updated_at, -multiIf(status = 'paid', 1, status = 'refunded', 2, status = 'pending', 3, 4), event_id)) AS event_id
+FROM order_events
+GROUP BY order_id
+ORDER BY order_id;
+```
+
+On our input it returns A100 paid with event 3, A101 refunded with event 5, A102 paid with event 6 and A103 paid with event 8, the same result as the window. The minus sign in front of the priority is there because `argMax` looks for the maximum and we want the numerically lowest priority. The typical mistake is using different criteria on different columns, taking the status from one row and the amount from another: always keep the same tuple.
+
+A warning about `ReplacingMergeTree`: it deduplicates only during background merges, so an immediate read can still return duplicate rows. For a financial report you apply `FINAL` or the window in the staging query, without relying on asynchronous cleanup. On large tables, finally, filter by date range first: the window should sort only what's needed.
+
+## Check on your ranking queries
+
+1. After deduplicating a table of 12,000 events you get 9,500 rows, but the distinct orders are 9,400. What went wrong and how do you find it?
+
+<details>
+<summary>Show answer</summary>
+
+There are 9,500 - 9,400 = 100 surplus rows, so for 100 keys you have more than one row. Typical causes are using `rank()` instead of `row_number()` or a window with a partition key different from the logical key. To find them you group by key, with `HAVING count() > 1`, and look at the rows of those keys.
+
+</details>
+
+2. Four customers have spend of €500, €300, €300 and €100. Which values do `rank()` and `dense_rank()` produce, and how many customers does `rank() <= 3` return compared with `dense_rank() <= 3`?
+
+<details>
+<summary>Show answer</summary>
+
+`rank()` gives 1, 2, 2, 4 and `dense_rank()` gives 1, 2, 2, 3. The filter `rank() <= 3` returns 3 customers (500, 300, 300), because the €100 customer has rank 4. The filter `dense_rank() <= 3` returns 4, because the €100 customer has rank 3. The choice depends on the question: real positions or distinct spend levels.
+
+</details>
+
+3. An order has two events with the same instant, one `paid` for €80 and one `refunded` for €80. Your rule puts `paid` before `refunded`. What number ends up in revenue and why is it a decision not to leave to the code?
+
+<details>
+<summary>Show answer</summary>
+
+The order shows as paid and brings €80 into revenue. But a payment and a refund in the same second are almost certainly a real sequence in which the refund comes later, and the right result might be €0. The status priority is a business rule: it must be agreed with whoever knows the payment process and documented in the model, for example with a more precise ingestion timestamp to use as a criterion.
+
+</details>
+
+4. You have 10 customers ordered by spend and apply `ntile(4)`. How many rows does each quartile have?
+
+<details>
+<summary>Show answer</summary>
+
+Ten rows don't split into four equal groups: 10 = 4 x 2 + 2, so the first two quartiles receive 3 rows and the other two receive 2, for a total of 3 + 3 + 2 + 2 = 10. The engine distributes the remainder over the first groups, and it's another reason not to interpret quartiles as exact percentiles when the numbers are small.
+
+</details>

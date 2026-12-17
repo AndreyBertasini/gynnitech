@@ -1,0 +1,262 @@
+---
+enSlug: "cohorts-attribution-and-paths-in-sql"
+translationReviewed: true
+title: "Cohorts, attribution and paths in SQL"
+description: "Compute in ClickHouse last click, linear and time decay attribution credits with window functions, verify that they reconcile to the cent with revenue, rebuild conversion paths and fix the acquisition channel of a cohort."
+module: "Module 14: Advanced SQL for analysis"
+order: 9
+category: Decision
+headerImage: /course-headers/advanced-sql-coorti-e-retention-ginnytech-ad.webp
+headerImageAlt: >-
+  Cohort Analysis and Retention in SQL - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: "45 min"
+prerequisites:
+  - advanced-sql/date-spine-e-metriche-temporali
+learningObjectives:
+  - "Compute position, number of touches and time decay weight of each touchpoint with row_number, count and sum over a window partitioned by order"
+  - "Compare last click, linear and time decay and verify with a zero-row test that the credits of each order sum to revenue"
+  - "Rebuild the conversion path of each order with an ordered groupArray and assign each customer a stable cohort with the first-touch channel"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+Constructed scenario with example numbers: a marketing team adds up the conversions declared by Meta Ads, Google Ads and its own multi-touch attribution model, and gets €185,000 of revenue attributed to channels. In the same month the ERP collected €112,000. The difference is €73,000, equal to 65% of what was collected: each platform assigns itself 100% of an order when the user touched its ad, and the same order is counted several times. The internal model falls into the same error if it assigns the whole revenue to every touchpoint of the session.
+
+> **Key idea:** an attribution model is correct when, for each order, the sum of the credits assigned to channels equals the order's revenue; models differ only in how they split that revenue, never in the amount to be split.
+
+## Starting data: orders and touchpoints
+
+To see every step we use four orders, for a total revenue of €360, and nine touchpoints ordered in time. Customer 1 makes two purchases (orders 1 and 4), and this will serve us for the cohort. The touch dates are chosen so that the distance from the purchase is 0, 2 or 4 days.
+
+```sql
+-- Orders (1 row per order) and advertising touches (1 row per touch before the purchase)
+CREATE TABLE orders (order_id UInt32, customer_id UInt32, order_date Date, revenue_eur Decimal(10,2)) ENGINE = MergeTree ORDER BY order_id;
+INSERT INTO orders VALUES (1, 1, '2026-10-05', 120.00), (2, 2, '2026-10-02', 80.00), (3, 3, '2026-10-10', 100.00), (4, 1, '2026-10-14', 60.00);
+
+CREATE TABLE touchpoints (order_id UInt32, touch_date Date, channel String) ENGINE = MergeTree ORDER BY (order_id, touch_date);
+INSERT INTO touchpoints VALUES
+(1, '2026-10-01', 'Meta'), (1, '2026-10-03', 'Google'), (1, '2026-10-05', 'Email'),
+(2, '2026-10-02', 'Google'),
+(3, '2026-10-06', 'Meta'), (3, '2026-10-08', 'Meta'), (3, '2026-10-10', 'Google'),
+(4, '2026-10-12', 'Email'), (4, '2026-10-14', 'Google');
+```
+
+The grain of the `touchpoints` table is one row per touch, while that of `orders` is one row per order.
+
+Before writing a single query it's worth declaring this asymmetry, because all the errors of the lesson derive from it. Joining the two tables multiplies the rows of `orders` by the number of touches, and that is exactly the source of double counting: credits must be born from a division of revenue, not from a sum of duplicated rows.
+
+```mermaid
+flowchart LR
+    A["Order (revenue €120)"] --> B["Touches of the order"]
+    B --> C["Last click: 100% to the last"]
+    B --> D["Linear: revenue divided by the number of touches"]
+    B --> E["Time decay: weight 0.5 raised to days distance divided by 2"]
+    C --> F["Sum of credits = revenue"]
+    D --> F
+    E --> F
+```
+
+## Position and weight of each touch with window functions
+
+The three attribution rules require three pieces of information on each touch: its position in the path, the total number of touches of the order and its distance in days from the purchase. The first two come from `row_number()` and `count()` with `PARTITION BY order_id`; the third from `dateDiff`. The time decay weight is `pow(0.5, days / 2)`: a touch at the moment of purchase weighs 1, one from 2 days earlier weighs 0.5, one from 4 days earlier 0.25. Dividing the touch's weight by the sum of the weights of the same order gives the share of revenue.
+
+```sql
+-- Intermediate rows: position, number of touches, distance, weight and time decay share
+SELECT
+    t.order_id AS order_id, t.channel AS channel, t.touch_date AS touch_date,
+    row_number() OVER (PARTITION BY t.order_id ORDER BY t.touch_date) AS pos,
+    count() OVER (PARTITION BY t.order_id) AS touches,
+    dateDiff('day', t.touch_date, o.order_date) AS days_before,
+    pow(0.5, days_before / 2) AS w,
+    round(w / sum(w) OVER (PARTITION BY t.order_id), 4) AS share,
+    o.revenue_eur AS revenue_eur
+FROM touchpoints AS t INNER JOIN orders AS o ON t.order_id = o.order_id
+ORDER BY order_id, pos;
+```
+
+The nine rows returned, in abbreviated form for orders 1, 3 and 4, are these.
+
+| Order | Channel | Position | Touches | Days before | Weight | Share |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Meta | 1 | 3 | 4 | 0.25 | 0.1429 |
+| 1 | Google | 2 | 3 | 2 | 0.50 | 0.2857 |
+| 1 | Email | 3 | 3 | 0 | 1.00 | 0.5714 |
+| 3 | Meta | 1 | 3 | 4 | 0.25 | 0.1429 |
+| 3 | Meta | 2 | 3 | 2 | 0.50 | 0.2857 |
+| 3 | Google | 3 | 3 | 0 | 1.00 | 0.5714 |
+| 4 | Email | 1 | 2 | 2 | 0.50 | 0.3333 |
+| 4 | Google | 2 | 2 | 0 | 1.00 | 0.6667 |
+
+Worked numeric example for order 1: the weights are 0.25 + 0.50 + 1.00 = 1.75, so Meta's share is 0.25 / 1.75 = 0.1429, Google's is 0.50 / 1.75 = 0.2857 and Email's is 1.00 / 1.75 = 0.5714. Multiplied by the revenue of €120 they give €17.14, €34.29 and €68.57, which added together make €120.00.
+
+The same calculation for order 4, which has two touches with weights 0.50 and 1.00, gives a sum of 1.50: Email takes 0.50 / 1.50 = 33.33% of revenue, that is €20.00, and Google the remaining 66.67%, that is €40.00, for a total of €60.00.
+
+The choice of a 2-day half-life is a business decision, not a property of the data. A product with a one-week purchase cycle will use a longer half-life, and it's best to declare the parameter at the top of the query so that anyone can change it and reread the credits.
+
+## Last click, linear and time decay compared
+
+With the three support columns, the three models are computed in a single pass. Last click assigns the entire revenue to the touch with position 1 counting from the end, and for this reason the window orders descending. The linear model divides the revenue by the number of touches. Time decay multiplies the revenue by the share computed above. Revenues are converted to `Float64`: the next section explains why we do it.
+
+```sql
+-- Credits per channel with three attribution models
+WITH credited AS (
+    SELECT
+        t.order_id AS order_id, t.channel AS channel, toFloat64(o.revenue_eur) AS revenue_eur,
+        row_number() OVER (PARTITION BY t.order_id ORDER BY t.touch_date DESC) AS pos_from_end,
+        count() OVER (PARTITION BY t.order_id) AS touches,
+        pow(0.5, dateDiff('day', t.touch_date, o.order_date) / 2) AS w,
+        w / sum(w) OVER (PARTITION BY t.order_id) AS decay_share
+    FROM touchpoints AS t INNER JOIN orders AS o ON t.order_id = o.order_id
+)
+SELECT
+    channel,
+    round(sumIf(revenue_eur, pos_from_end = 1), 2) AS last_click_eur,
+    round(sum(revenue_eur / touches), 2) AS linear_eur,
+    round(sum(revenue_eur * decay_share), 2) AS time_decay_eur
+FROM credited
+GROUP BY channel
+ORDER BY channel;
+```
+
+| Channel | Last click | Linear | Time decay |
+| :--- | ---: | ---: | ---: |
+| Email | 120.00 | 70.00 | 88.57 |
+| Google | 240.00 | 183.33 | 211.43 |
+| Meta | 0.00 | 106.67 | 60.00 |
+| Total | 360.00 | 360.00 | 360.00 |
+
+Each column adds up to €360, that is the real revenue of the four orders: it's the sign that the division is correct.
+
+The differences between columns are instead information, and the first thing to look at is who gains and who loses moving from one model to another. Meta opens two paths but never closes a purchase, so for last click it's worth €0; the linear model assigns it €106.67, of which 40 from order 1 and 66.67 from order 3 (100 / 3 for two touches); time decay brings it to €60, because its touches are far from the purchase. Whoever decided the budget with last click alone would switch off Meta, and none of the three columns says whether sales would really disappear: for that you'd need an experiment with a control group.
+
+## The reconciliation test on credits
+
+The check that turns an attribution table into reliable data is a zero-row test: for each order, revenue minus the sum of the credits must be null within a cent. The query returns only the orders that violate the rule.
+
+```sql
+-- Zero-row test: the credits of each order must sum to the order's revenue
+WITH credited AS (
+    SELECT
+        t.order_id AS order_id, toFloat64(o.revenue_eur) AS revenue_eur,
+        pow(0.5, dateDiff('day', t.touch_date, o.order_date) / 2) AS w,
+        revenue_eur * w / sum(w) OVER (PARTITION BY t.order_id) AS credit_eur
+    FROM touchpoints AS t INNER JOIN orders AS o ON t.order_id = o.order_id
+)
+SELECT order_id, any(revenue_eur) AS order_revenue_eur, round(sum(credit_eur), 2) AS credited_eur
+FROM credited
+GROUP BY order_id
+HAVING abs(order_revenue_eur - sum(credit_eur)) > 0.01;
+```
+
+On the example data the query returns zero rows.
+
+Zero rows, here, is the desired result: it means that for all four orders revenue and the sum of the credits coincide within a cent. The test has an instructive history: with revenues in `Decimal(10,2)` the linear model gave Meta €106.66, because the division truncates 100 / 3 to 33.33, and the sum of the three channels came out at €359.99 instead of €360.00. One missing cent, which no eye notices in a table and which a test with a €0.01 threshold detects only if the tolerance is tight. The solution adopted here is to compute in floating point and round only on output; in an accounting ledger you prefer to assign the rounding remainder to the largest credit of the order, so the cents sum exactly.
+
+## Conversion paths
+
+Beyond the share per channel, you often need to know which sequences of touches lead to a purchase. To build each order's path you collect the date and channel pairs with `groupArray`, sort them by date with `arraySort` and join them into a string. The order inside `groupArray` isn't guaranteed, so explicit sorting is indispensable. The grouping by path happens in an outer query: doing it in the same query as the touches would repeat the revenue for each touch, that is the same fan-out as before.
+
+```sql
+-- Conversion paths: one row per order, then grouping by sequence
+SELECT
+    path,
+    count() AS orders,
+    sum(revenue_eur) AS revenue_eur
+FROM (
+    SELECT
+        t.order_id AS order_id,
+        arrayStringConcat(arrayMap(x -> x.2, arraySort(x -> x.1, groupArray((t.touch_date, t.channel)))), ' > ') AS path,
+        any(o.revenue_eur) AS revenue_eur
+    FROM touchpoints AS t INNER JOIN orders AS o ON t.order_id = o.order_id
+    GROUP BY t.order_id
+)
+GROUP BY path
+ORDER BY revenue_eur DESC, path;
+```
+
+The number of rows changes a lot from case to case, but the structure of the result stays the same.
+
+The result lists four paths, each with one order: `Meta > Google > Email` with €120, `Meta > Meta > Google` with €100, `Google` with €80 and `Email > Google` with €60. The sum is €360, the reconciliation again. In a real case the frequent paths number in the hundreds and are grouped by length or by first and last channel, but the method is identical. Note also that two consecutive touches of the same channel, like `Meta > Meta`, are a signal to evaluate: linear rewards them twice, last click not at all.
+
+## The stable cohort and the acquisition channel
+
+To link attribution to cohorts you need an assignment that doesn't change with the filter. A customer's cohort is the month of their first order and the acquisition channel is the channel of the first touch of that order, obtained with `argMin` ordered by order date and touch date. Customer 1 has two orders: the second, closed by Google, doesn't change their acquisition channel, which stays Meta.
+
+```sql
+-- Stable cohort: month of the first order and channel of that order's first touch
+WITH first_touch AS (
+    SELECT
+        o.customer_id AS customer_id,
+        toStartOfMonth(min(o.order_date)) AS cohort_month,
+        argMin(t.channel, (o.order_date, t.touch_date)) AS acquisition_channel
+    FROM orders AS o INNER JOIN touchpoints AS t ON o.order_id = t.order_id
+    GROUP BY o.customer_id
+)
+SELECT * FROM first_touch ORDER BY customer_id;
+```
+
+The result is a small table, but it's the one that makes all the others comparable.
+
+The three rows assign customer 1 to October with channel Meta, customer 2 to October with Google and customer 3 to October with Meta. From here the retention matrix by acquisition channel is built as in the lesson on the cohort matrix: the cohort is `(cohort_month, acquisition_channel)`, the denominator is its size at M0 and future cells are excluded. The advantage is comparing the retention of customers born from different channels, not only from different months.
+
+## Three mistakes to recognise
+
+### Revenue assigned in full to every touch
+
+Symptom: attributed revenue exceeds collected revenue, like the €185,000 against €112,000. It happens because the join between orders and touches repeats the revenue on every row and a sum per channel counts it once per touch. It's fixed by dividing the revenue by a normalised share inside a window partitioned by order, and confirming with the zero-row test that the credits sum to revenue.
+
+### Unnormalised weights
+
+The second error is more silent, because the result is still a number with two decimals.
+
+Symptom: the time decay credits of an order sum to more or less than revenue, for example €210 on €120. It happens when you multiply the revenue by the weight `pow(0.5, days / 2)` alone without dividing by the sum of the order's weights. It's fixed with `w / sum(w) OVER (PARTITION BY order_id)`, which guarantees shares that sum to 1.
+
+### Cohort that changes with the filter
+
+The third error concerns the link with retention and shows up in comparisons between periods.
+
+Symptom: the same customer appears with different acquisition channels in different reports. It happens when the first touch is computed after a date filter, and a long-standing customer is mistaken for a new one. It's fixed by computing cohort and channel on the entire history and filtering the cohorts only in the result.
+
+## Check before publishing the model
+
+The following questions are solved with the numbers of the extract, without running queries.
+
+1. An order of €120 has three touches with weights 0.25, 0.50 and 1.00. What is the credit of the most recent touch worth?
+
+<details>
+<summary>Show answer</summary>
+
+The sum of the weights is 1.75, so the share of the most recent touch is 1.00 / 1.75 = 0.5714 and the credit is 120 × 0.5714 = €68.57.
+
+</details>
+
+2. With last click Meta gets €0 and with linear €106.67. What can you conclude about the decision to switch off Meta?
+
+<details>
+<summary>Show answer</summary>
+
+Nothing definitive: the two models are rules for splitting the same revenue, not measures of causality. The comparison indicates that Meta often appears at the start of paths; to know whether sales would disappear you need a test with a control group or an incremental analysis.
+
+</details>
+
+3. A reconciliation test returns order 3 with revenue €100 and credits €133.33. Which error do you look for first?
+
+<details>
+<summary>Show answer</summary>
+
+You look for a double count: the credits exceed revenue by €33.33, that is a third, and the path has 3 touches. It's likely that a touch is duplicated in the touchpoint table, or that the share isn't normalised over the order's partition.
+
+</details>
+
+4. Why are the paths grouped in an outer query and not in the query that builds the path string?
+
+<details>
+<summary>Show answer</summary>
+
+In the inner query there is one row per touch, and the order's revenue would be summed once per touch. With one row per order in the inner query, the outer grouping sums each revenue only once and the sum goes back to €360.
+
+</details>

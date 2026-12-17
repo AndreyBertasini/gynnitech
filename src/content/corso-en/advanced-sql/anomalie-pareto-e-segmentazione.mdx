@@ -1,0 +1,255 @@
+---
+enSlug: "anomalies-pareto-and-rfm-segmentation-in-sql"
+translationReviewed: true
+title: "Anomalies, Pareto and RFM segmentation in SQL"
+description: "Compute in ClickHouse the Pareto curve on net margin, the z-score on a moving baseline that excludes the current day and RFM scores with NTILE, reserving a deterministic control group for campaigns."
+module: "Module 14: Advanced SQL for analysis"
+order: 12
+category: Decision
+headerImage: /course-headers/advanced-sql-anomalie-pareto-e-segmentazione-ginnytech-ad.webp
+headerImageAlt: >-
+  Anomalies, Pareto and Segmentation with SQL - official lesson image
+  on GinnyTech, created by AD
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - advanced-sql/pivot-rollup-e-kpi-table
+learningObjectives:
+  - "Compute the cumulative Pareto curve on net margin with a sum over an ordered window and verify that it closes at 100%"
+  - "Build a z-score on a moving baseline that excludes the current row and explain why a contaminated baseline hides the anomaly"
+  - "Assign RFM scores with NTILE respecting the direction of each axis and isolate a deterministic control group with cityHash64"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+Constructed scenario with example numbers: a sales director looks at monthly revenue, finds it stable and decides on a 15% discount for all active customers. Before launching the campaign an analyst sorts the customers by net margin and does the cumulative sum: on the 10 customers of the extract we'll use here, the top 2 (20%) produce 68% of the margin, the top 3 79%. Those customers already buy at full price, and the discount would be a cost with no additional revenue, while the 4 customers at the tail, with 5% of the margin, would absorb most of the promotional budget.
+
+> **Key idea:** before acting on a customer base, sort the customers by real value (net margin) and compare each day with its recent history; aggregate averages hide both concentration and anomalies.
+
+## Three techniques, three questions
+
+The three techniques of the lesson answer different operational questions and share the same tool, the window function. The table lays out what each measures and where mistakes are usually made.
+
+| Technique | What it computes | Question it answers | Typical mistake |
+| :--- | :--- | :--- | :--- |
+| Pareto curve | Cumulative share of margin, sorting customers from most to least profitable | How many customers it takes to reach 80% of margin | Sorting by gross revenue and ignoring returns and costs |
+| Z-score on moving baseline | The day's deviation from the average of previous days, in standard deviation units | Is today's drop noise or an anomaly | Including the current day in the baseline |
+| RFM segmentation | Recency, Frequency, Monetary turned into scores from 1 to 5 | Who are the best customers and who is slipping away | Giving a high score to whoever hasn't bought for longest |
+
+Used together, the three lenses let you decide where to put the budget: the curve says how much each customer weighs, the z-score says whether the daily rhythm has broken, and RFM says what kind of action each group needs.
+
+## Pareto on net margin with a window sum
+
+The starting data is a per-customer summary: date of the last order, number of orders and net margin in euros (revenue minus cost, returns and discounts). In production you get it by aggregating the orders table; here we insert it directly so that every number can be checked.
+
+```sql
+-- Per-customer summary: last order, number of orders, net margin in euros
+CREATE TABLE customer_metrics
+(
+    customer_id UInt32,
+    last_order_date Date,
+    orders_count UInt32,
+    net_margin_eur Decimal(10,2)
+) ENGINE = MergeTree ORDER BY customer_id;
+
+INSERT INTO customer_metrics VALUES
+(1, '2026-11-10', 14, 4200.00), (2, '2026-11-02', 9, 2600.00), (3, '2026-03-02', 5, 1100.00),
+(4, '2026-10-20', 6, 700.00), (5, '2026-06-30', 3, 500.00), (6, '2026-11-05', 4, 400.00),
+(7, '2026-03-12', 2, 200.00), (8, '2026-08-01', 2, 150.00), (9, '2026-02-20', 1, 100.00),
+(10, '2026-11-12', 1, 50.00);
+```
+
+The curve is obtained by ordering by descending margin and summing from the first row up to the current row. The frame `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` must be declared explicitly, and the ordering has a second criterion (`customer_id`) that makes the result deterministic even when two customers have the same margin.
+
+```sql
+-- Pareto curve: cumulative sum of margin in descending order
+SELECT
+    customer_id,
+    net_margin_eur,
+    sum(net_margin_eur) OVER (
+        ORDER BY net_margin_eur DESC, customer_id ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cum_margin_eur,
+    round(cum_margin_eur * 100.0 / sum(net_margin_eur) OVER (), 1) AS cumulative_margin_pct,
+    round(row_number() OVER (ORDER BY net_margin_eur DESC, customer_id ASC) * 100.0 / count() OVER (), 0) AS customers_pct
+FROM customer_metrics
+ORDER BY net_margin_eur DESC, customer_id ASC;
+```
+
+Here are the rows returned, read from top to bottom.
+
+| Customer | Net margin | Cumulative sum | Cumulative margin | Cumulative customers |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | €4,200 | €4,200 | 42.0% | 10% |
+| 2 | €2,600 | €6,800 | 68.0% | 20% |
+| 3 | €1,100 | €7,900 | 79.0% | 30% |
+| 4 | €700 | €8,600 | 86.0% | 40% |
+| 5 | €500 | €9,100 | 91.0% | 50% |
+| 6 | €400 | €9,500 | 95.0% | 60% |
+| 7 | €200 | €9,700 | 97.0% | 70% |
+| 8 | €150 | €9,850 | 98.5% | 80% |
+| 9 | €100 | €9,950 | 99.5% | 90% |
+| 10 | €50 | €10,000 | 100.0% | 100% |
+
+Read the table with a precise question: where the curve stops rising fast. Here the first two customers add 42 and 26 points, the third 11, and from the sixth on each customer is worth less than 5 points. This shape, with a pronounced elbow, is typical of real customer bases and justifies different treatments for the head and the tail.
+
+Worked numeric example: total margin is 4,200 + 2,600 + 1,100 + 700 + 500 + 400 + 200 + 150 + 100 + 50 = €10,000. At the second row the cumulative sum is 4,200 + 2,600 = €6,800, so 6,800 / 10,000 = 68%. To exceed 80% you need 4 customers, that is 40% of the base, because at 3 customers you stop at 79%. The last row is exactly 100.0%: it's the closing check, and if it doesn't add up it means a row was excluded or that the margin contains `NULL` values.
+
+## Z-score on a baseline that excludes today
+
+The z-score answers the question of whether today's value is compatible with what happened in previous days. It's computed as (today's value minus baseline average) divided by the baseline's standard deviation. The baseline can't contain the day you're judging: if you include it, the anomalous value drags the mean and inflates the deviation, and the anomaly attenuates itself.
+
+```sql
+-- Daily revenue: on 8 November a checkout bug halves sales
+CREATE TABLE daily_revenue (day Date, revenue_eur Float64) ENGINE = MergeTree ORDER BY day;
+INSERT INTO daily_revenue VALUES
+('2026-11-01', 1000), ('2026-11-02', 1040), ('2026-11-03', 980), ('2026-11-04', 1020),
+('2026-11-05', 1010), ('2026-11-06', 990), ('2026-11-07', 1060), ('2026-11-08', 540), ('2026-11-09', 1030);
+```
+
+The query compares two named windows: `w_prev`, which goes up to the previous row, and `w_curr`, which includes the current row. In production the baseline is 28 days; here it's 7 to keep the table readable.
+
+```sql
+-- Z-score with correct baseline (w_prev) and with contaminated baseline (w_curr)
+SELECT
+    day,
+    revenue_eur,
+    round(avg(revenue_eur) OVER w_prev, 2) AS baseline_avg,
+    round(stddevPop(revenue_eur) OVER w_prev, 2) AS baseline_std,
+    round((revenue_eur - avg(revenue_eur) OVER w_prev) / nullIf(stddevPop(revenue_eur) OVER w_prev, 0), 2) AS z_score,
+    round((revenue_eur - avg(revenue_eur) OVER w_curr) / nullIf(stddevPop(revenue_eur) OVER w_curr, 0), 2) AS wrong_z
+FROM daily_revenue
+WINDOW w_prev AS (ORDER BY day ROWS BETWEEN 7 PRECEDING AND 1 PRECEDING),
+       w_curr AS (ORDER BY day ROWS BETWEEN 7 PRECEDING AND CURRENT ROW)
+ORDER BY day;
+```
+
+| Day | Revenue | Baseline mean | Std. dev. | Correct z-score | Contaminated z-score |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-11-06 | €990 | 1,010.00 | 20.00 | -1.00 | -0.85 |
+| 2026-11-07 | €1,060 | 1,006.67 | 19.72 | 2.70 | 1.75 |
+| 2026-11-08 | €540 | 1,014.29 | 26.11 | -18.17 | -2.61 |
+| 2026-11-09 | €1,030 | 948.57 | 168.73 | 0.48 | 0.45 |
+
+Worked numeric example for 8 November: the baseline is the mean of the 7 previous days, (1,000 + 1,040 + 980 + 1,020 + 1,010 + 990 + 1,060) / 7 = 7,100 / 7 = €1,014.29, with standard deviation €26.11. The deviation is 540 - 1,014.29 = -€474.29, and -474.29 / 26.11 = -18.17 standard deviations: an obvious block. With the contaminated baseline the mean drops to €955 and the deviation rises, so the z-score stops at -2.61: still below a threshold of -2.5, but barely, and a more prudent threshold would let it pass.
+
+The operational reading is simple: below a preset alarm threshold, for example -3 or +3, the day ends up in a list to check; above it, normal noise disturbs nobody. What matters is that the threshold is applied on a clean baseline.
+
+Two cautions the table makes visible. The first: on 7 November the correct z-score is 2.70 for a revenue of €1,060, just €53 above the mean, because the baseline has only 6 rows and a small dispersion. With a 28-day window this oscillation is absorbed, and in any case it's best to require a minimum number of points, for example `count() OVER w_prev >= 14`, before emitting an alarm. The second: on 9 November the baseline contains the day of the failure, so the standard deviation jumps from 26 to €169, and a second drop a few days later would be hard to see. A common practice is to mark the days already recognised as anomalies and exclude them from the baseline with a conditional average (`avgIf`).
+
+## RFM with NTILE and the direction of scores
+
+RFM segmentation describes each customer with three numbers: Recency, the days since the last order; Frequency, the number of orders; Monetary, the total spend or margin. `NTILE(5)` splits customers into five bands of equal size, numbered from 1 to 5 according to the window's ordering, and band 5 is the last in the order. This fixes the direction: for Frequency and Monetary, where a high value is good, you order ascending so that the best receive 5; for Recency, where a low value is good, you must order descending.
+
+```sql
+-- RFM with NTILE(5): Recency ordered DESC, Frequency and Monetary ASC; deterministic holdout
+SELECT
+    customer_id,
+    dateDiff('day', last_order_date, toDate('2026-11-15')) AS recency_days,
+    orders_count,
+    net_margin_eur,
+    ntile(5) OVER (ORDER BY recency_days DESC, customer_id ASC) AS r_score,
+    ntile(5) OVER (ORDER BY orders_count ASC, customer_id ASC) AS f_score,
+    ntile(5) OVER (ORDER BY net_margin_eur ASC, customer_id ASC) AS m_score,
+    multiIf(
+        r_score >= 4 AND f_score >= 4 AND m_score >= 4, 'Champions',
+        r_score >= 3 AND f_score >= 3, 'Loyal',
+        r_score <= 2 AND m_score >= 4, 'At Risk High Value',
+        r_score <= 2 AND f_score <= 2, 'Hibernating',
+        'Developing'
+    ) AS rfm_segment,
+    cityHash64(customer_id) % 5 = 0 AS is_holdout_control
+FROM customer_metrics
+ORDER BY customer_id;
+```
+
+The result is one row per customer with three scores and a label, ready to be saved in a snapshot.
+
+With 10 customers each band contains 2 people. Customer 3 is the instructive case: they ordered 5 times and produced €1,100 of margin, so F and M are 4, but the last order dates from 2 March (258 days), so R is 1 and the rule classifies them as `At Risk High Value`. It's a customer worth recalling with attention. Customers 1 and 2, with R equal to 5 and 4 and F and M equal to 5, are `Champions`: they get a treatment other than the discount, because they don't need it. Customers 7 and 9, with all scores at 1 or 2, are `Hibernating`.
+
+The labels are business rules and must be chosen together with the team that will use the segment: a rule that doesn't produce different actions isn't useful. The set of rules must also be checked, because with the sum of the segments you must find all customers again, with no gaps or overlaps, and `multiIf` guarantees that each row receives a single label, the first that matches.
+
+The `is_holdout_control` column uses the hash of `customer_id`, so the same customer always falls in the same group, on every run and on any machine. On a large base the remainder of the division by 5 is 0 for about 20% of customers, while on the 10 rows of the example the exact number of customers in the control may deviate from 2; in production use `% 10` to hold out about 10%.
+
+## The control group measures the true effect
+
+The difference between correlation and effect shows only with a comparison. Sending a coupon to all `At Risk High Value` customers doesn't tell you how many of them would have repurchased anyway. The control group, that is a subset that doesn't receive the campaign, answers this question. Worked numeric example with example numbers on a segment of 2,000 customers: 10% is set aside, so the treated group has 1,800 customers and the control 200. After 30 days 396 treated customers have repurchased, equal to 396 / 1,800 = 22.0%, while in the control 30 have repurchased, equal to 30 / 200 = 15.0%. The effect of the campaign is 22.0% - 15.0% = 7.0 percentage points, that is 1,800 × 7.0% = 126 additional orders. Without the control you would have attributed all 396 orders to the campaign, and the cost per incremental order would have come out about three times lower than the real one.
+
+The following diagram summarises the experiment flow, from the choice of segment to the comparison between the two groups.
+
+```mermaid
+flowchart LR
+    A["RFM segment (2,000 customers)"] --> B["cityHash64(customer_id) % 10"]
+    B -->|"remainder 0"| C["Control: 200 customers"]
+    B -->|"other remainders"| D["Treated: 1,800 customers"]
+    C --> E["Repurchase 15.0%"]
+    D --> F["Repurchase 22.0%"]
+    E --> G["Effect: 7.0 pp"]
+    F --> G
+```
+
+## Three mistakes to recognise
+
+Each of the following three mistakes produces plausible numbers, and that's what makes them dangerous: no query fails and no value looks absurd.
+
+### Recency with the wrong ordering
+
+Symptom: customers who disappeared years ago come out among the `Champions` and those who bought yesterday end up in `Hibernating`. It happens because `ntile(5) OVER (ORDER BY recency_days ASC)` assigns 1 to small values, that is the most recent customers: it seems natural to order ascending as for the other two dimensions. You avoid it by ordering Recency descending, and you verify with a spot check: in the results table the customers with the lowest `recency_days` must have `r_score` equal to 5.
+
+### Baseline that includes the current row
+
+Symptom: an obvious drop generates a modest z-score, and the alarm doesn't fire. It happens because the window `... AND CURRENT ROW` brings the anomalous value into the mean and the standard deviation. You avoid it by stopping the window at `1 PRECEDING`, as in the `w_prev` window of the example, where 8 November goes from -2.61 to -18.17.
+
+### Campaign to an entire segment without a control
+
+Symptom: the campaign shows a 22% repurchase and nobody knows whether it's due to the discount. It happens because `At Risk High Value` customers have a probability of coming back anyway, and without a group excluded in advance you can't separate that share from the campaign's effect. You avoid it by assigning the control before sending with a deterministic function like `cityHash64`, and storing the assignment in the segment's snapshot.
+
+## NTILE or fixed thresholds
+
+The choice between the two strategies concerns stability over time more than statistical quality.
+
+The quintiles of `NTILE` guarantee that each band contains 20% of customers, and for this reason they're excellent for a first exploration. They have a flaw for automations, however: the numeric thresholds shift on each run, because they depend on the current distribution. A customer with 30 days of recency can be in band 4 this week and in 3 next week only because other customers have bought. To feed a daily CRM flow use fixed thresholds decided by the business (for example recency within 30 days, at least 5 orders), and reserve `NTILE` for exploratory analysis and distribution checking.
+
+## Check before activating segments or alarms
+
+Before publishing any segment or alarm a final closing check is worthwhile: the sum of customers in the segments must equal the total of customers with positive margin, and the last row of the curve must be 100%.
+
+The following questions use the numbers of the extract and can be solved without running anything, recomputing the main steps by hand.
+
+1. The Pareto curve of the example rises to 68% with 20% of customers. Which check tells you the cumulative sum is correct?
+
+<details>
+<summary>Show answer</summary>
+
+The last ordered row must have `cumulative_margin_pct = 100.0`, that is €10,000 cumulated over €10,000 total. A lower value indicates rows excluded by the filter or `NULL` margins; a higher value indicates duplicate rows in the starting table.
+
+</details>
+
+2. On the 12th of the month a checkout block brings revenue to €540 against an average of €1,014.29 and a deviation of €26.11. Which z-score do you get with the correct baseline and what changes if you include the current row?
+
+<details>
+<summary>Show answer</summary>
+
+With the correct baseline the deviation is 540 - 1,014.29 = -€474.29, so the z-score is -474.29 / 26.11 = -18.17. With the window that includes the current row the mean drops to €955 and the deviation rises, so the z-score is reduced to about -2.61 and the anomaly looks much weaker.
+
+</details>
+
+3. Two customers have the same Recency, 40 days: can they receive different R scores with `NTILE`? How do you avoid the ambiguity?
+
+<details>
+<summary>Show answer</summary>
+
+Yes: `NTILE` splits the rows into groups of equal size, so two equal values can fall in different bands if the boundary passes between them. You avoid it by adding a second criterion, like `customer_id`, which makes the assignment deterministic, or by using fixed thresholds when the score feeds an automation.
+
+</details>
+
+4. A segment of 2,000 customers has a 10% control: 396 repurchases out of 1,800 treated and 30 out of 200 in the control. How many additional orders do you attribute to the campaign?
+
+<details>
+<summary>Show answer</summary>
+
+Repurchase is 22.0% in the treated and 15.0% in the control, a difference of 7.0 percentage points. The additional orders are 1,800 × 7.0% = 126, about a third of the 396 observed repurchases: the remainder would have happened without the campaign.
+
+</details>

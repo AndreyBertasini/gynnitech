@@ -1,0 +1,262 @@
+---
+enSlug: "case-study-analytical-sql-end-to-end"
+translationReviewed: true
+title: "Case study: three questions on the same dirty tables"
+description: "ClickHouse lab on two raw tables from an omnichannel retailer: deduplication with status priority, quarantine of anomalies, reconciliation with the ERP via FULL OUTER JOIN, omnichannel segments and cohorts by channel."
+module: "Module 14: Advanced SQL for analysis"
+order: 14
+category: Lab
+headerImage: /course-headers/advanced-sql-caso-studio-ginnytech-ad.webp
+headerImageAlt: >-
+  Case Study - Window Functions for an Omnichannel Retailer - official lesson
+  image on GinnyTech, created by AD
+difficulty: advanced
+duration: "45 min"
+prerequisites:
+  - advanced-sql/cheat-sheet
+learningObjectives:
+  - "Deduplicate transactions with status priority through row_number and isolate in a quarantine view the records with no key or with a negative amount"
+  - "Reconcile the warehouse with the ERP using a FULL OUTER JOIN and explain every gap in euros"
+  - "Build omnichannel segments and cohorts by channel from a single clean layer, checking that the totals add up"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+Constructed scenario with example numbers: a retailer with an online shop and a few physical stores receives two raw tables. The first, `raw_transactions`, contains payment events arriving from webhooks, with duplicates, out-of-order statuses and till receipts with no customer. The second, `raw_erp_settlements`, contains the net collections recorded by the ERP. Management asks three questions about the same data: what is the net revenue reconciled with the ERP, what share of customers come back the month after their first purchase for each channel, and who buys both online and in store. Marketing, product and finance each answer with a different query directly on the raw tables, and they get three conflicting numbers.
+
+> **Key idea:** the three questions share a single cause of error, dirty data; you build a clean, deduplicated and tested layer once, and every analysis reads from it, so the answers depend on the business rules and not on the filter each analyst happened to write.
+
+## One pipeline, four steps
+
+The work splits into one cleanup and three analyses. The cleanup produces an intermediate layer with one row per transaction; the analyses are views that read only from that layer. The boundary is sharp: no analysis cleans the data on its own.
+
+```mermaid
+flowchart LR
+    A["raw_transactions"] --> B["Deduplication with status priority"]
+    A --> Q["Quarantine (missing tx_id, negative amount)"]
+    B --> C["int_clean_transactions"]
+    C --> D["Reconciliation with raw_erp_settlements"]
+    C --> E["Omnichannel segments"]
+    C --> F["Cohorts by acquisition channel"]
+```
+
+| Step | Input | Rule | Guaranteed output |
+| :--- | :--- | :--- | :--- |
+| Deduplication | `raw_transactions` | `row_number()` per `tx_id` with status priority | One row per `tx_id` |
+| Quarantine | `raw_transactions` | Empty `tx_id` or negative amount | View with the reason for the rejection |
+| Reconciliation | clean layer and ERP | `FULL OUTER JOIN` on `tx_id` | List of gaps in euros |
+| Analysis | clean layer | Customer filter only here | Segments and cohorts |
+
+Choosing a shared layer instead of ad hoc queries has a practical reason. Three analysts who each clean the data their own way produce three different revenue figures, and the meeting is spent working out which one is right. If the cleaning lives in a single model, a rule change, for example a new `chargeback` status, is made in one place and propagates to every analysis.
+
+## The starting tables
+
+The tables contain 16 events and 10 collections, few enough to follow every row. Events 1 and 2 are the same payment (`pending` then `paid`). Events 4 and 5 are a refund that arrived before a `paid` retry. Events 6 and 7 are an identical duplicate webhook. Event 8 is a till receipt with no customer, 13 has no `tx_id` and 14 has a negative amount.
+
+```sql
+-- Raw payment events: duplicates, out-of-order statuses, missing keys
+CREATE TABLE raw_transactions
+(
+    event_id UInt32, tx_id String, customer_id String, channel String,
+    status String, amount_eur Decimal(10,2), updated_at DateTime
+) ENGINE = MergeTree ORDER BY event_id;
+
+INSERT INTO raw_transactions VALUES
+(1, 'T1', 'C1', 'web', 'pending', 50.00, '2026-01-10 10:00:00'),
+(2, 'T1', 'C1', 'web', 'paid', 50.00, '2026-01-10 10:01:00'),
+(3, 'T2', 'C1', 'pos', 'paid', 30.00, '2026-02-12 17:30:00'),
+(4, 'T3', 'C7', 'web', 'refunded', 60.00, '2026-01-18 11:00:00'),
+(5, 'T3', 'C7', 'web', 'paid', 60.00, '2026-01-18 11:05:00'),
+(6, 'T4', 'C6', 'web', 'paid', 45.00, '2026-01-15 09:00:00'),
+(7, 'T4', 'C6', 'web', 'paid', 45.00, '2026-01-15 09:00:00'),
+(8, 'T5', '', 'pos', 'paid', 20.00, '2026-02-05 12:10:00'),
+(9, 'T6', 'C2', 'pos', 'paid', 80.00, '2026-01-20 15:00:00'),
+(10, 'T7', 'C2', 'web', 'paid', 60.00, '2026-02-03 20:15:00'),
+(11, 'T8', 'C3', 'web', 'paid', 40.00, '2026-01-25 08:40:00'),
+(12, 'T9', 'C3', 'web', 'paid', 25.00, '2026-01-30 19:05:00'),
+(13, '', 'C8', 'web', 'paid', 35.00, '2026-02-01 10:00:00'),
+(14, 'T11', 'C8', 'web', 'paid', -15.00, '2026-02-02 10:00:00'),
+(15, 'T12', 'C4', 'web', 'paid', 90.00, '2026-01-08 14:00:00'),
+(16, 'T14', 'C5', 'web', 'paid', 35.00, '2026-02-02 09:30:00');
+
+-- Net collections recorded by the ERP
+CREATE TABLE raw_erp_settlements (tx_id String, settled_eur Decimal(10,2)) ENGINE = MergeTree ORDER BY tx_id;
+INSERT INTO raw_erp_settlements VALUES
+('T1', 50.00), ('T2', 30.00), ('T4', 45.00), ('T5', 20.00), ('T6', 80.00), ('T7', 60.00),
+('T8', 40.00), ('T9', 25.00), ('T12', 85.00), ('T13', 70.00);
+```
+
+## Deduplication with status priority
+
+In a distributed system messages arrive out of order. If you sort only by `updated_at` descending, the `paid` retry of event 5, which arrived 5 minutes after the refund, beats the `refunded` and the refund disappears from revenue. That's why the rule has an explicit priority: a terminal status like `refunded` counts for more than `paid`, which counts for more than `pending`, and only on equal status does the timestamp decide. The last criterion, `event_id`, breaks identical ties like the two duplicate webhooks.
+
+```sql
+-- Clean layer: one row per tx_id, terminal status prevails, net amount collected
+CREATE VIEW int_clean_transactions AS
+WITH ranked AS (
+    SELECT
+        tx_id, customer_id, channel, status, amount_eur, updated_at,
+        row_number() OVER (
+            PARTITION BY tx_id
+            ORDER BY multiIf(status = 'refunded', 3, status = 'paid', 2, 1) DESC,
+                     updated_at DESC, event_id DESC
+        ) AS rn
+    FROM raw_transactions
+    WHERE tx_id != '' AND amount_eur >= 0
+)
+SELECT tx_id, customer_id, channel, status, updated_at,
+       if(status = 'paid', amount_eur, toDecimal64(0, 2)) AS net_paid_eur
+FROM ranked
+WHERE rn = 1;
+```
+
+Worked numerical example: the 16 raw events, minus the 2 rows in quarantine, are 14 valid rows; deduplication removes `T1 pending`, `T3 paid` and a duplicate `T4`, so 14 - 3 = 11 distinct transactions. Net revenue is the sum of `net_paid_eur`: T1 50 + T12 90 + T14 35 + T2 30 + T3 0 + T4 45 + T5 20 + T6 80 + T7 60 + T8 40 + T9 25 = €475. T3 contributes zero because it was refunded, and if you had let the `paid` retry win the total would be €535, that is €60 of non-existent revenue.
+
+Note that the T5 receipt, with no customer, appears in revenue: the missing customer matters for per-person analyses, not for the money collected.
+
+## Quarantine instead of silent discard
+
+Rows with an empty `tx_id` or a negative amount can't enter the clean layer, because they can't be identified or summed without ambiguity. Silently discarding them is worse: nobody ever finds out that a source has a problem. The solution is a quarantine view that keeps the row and the reason for the rejection.
+
+```sql
+-- Quarantine: rows excluded from the clean layer, with the reason
+CREATE VIEW quarantine_transactions AS
+SELECT event_id, tx_id, customer_id, amount_eur,
+       multiIf(tx_id = '', 'missing tx_id', 'negative amount') AS reason
+FROM raw_transactions
+WHERE tx_id = '' OR amount_eur < 0;
+```
+
+Two rows come back: event 13 for €35 from customer C8 with a missing `tx_id`, and event 14 for -€15 with a negative amount. A zero-row test on the clean layer, looking for `tx_id = ''` or `net_paid_eur < 0`, must pass; the quarantine view, instead, should be monitored over time: if it grows from 2 to 200 rows overnight, there's a fault in the source.
+
+## Reconciliation with the ERP
+
+The comparison with the accounts is done with a `FULL OUTER JOIN`, because you need to see the orphans on both sides: transactions present only in the warehouse, only in the ERP, or in both with different amounts. An `INNER JOIN` would make the most serious cases disappear. In ClickHouse you must add `join_use_nulls = 1`: without this setting the missing columns of one side hold the empty string or zero, and `coalesce` can't tell a missing value from a real one.
+
+```sql
+-- Warehouse - ERP reconciliation: returns only the transactions with a gap
+SELECT
+    coalesce(w.tx_id, e.tx_id) AS tx_id,
+    ifNull(w.net_paid_eur, 0) AS warehouse_eur,
+    ifNull(e.settled_eur, 0) AS erp_eur,
+    warehouse_eur - erp_eur AS delta_eur
+FROM int_clean_transactions AS w
+FULL OUTER JOIN raw_erp_settlements AS e ON w.tx_id = e.tx_id
+WHERE abs(warehouse_eur - erp_eur) > 0.01
+ORDER BY tx_id
+SETTINGS join_use_nulls = 1;
+```
+
+The output has three rows: `T12` with €90 in the warehouse and €85 in the ERP (gap of €5), `T13` present only in the ERP for €70 (gap of -€70) and `T14` present only in the warehouse for €35 (gap of €35). The overall check confirms the result: the warehouse is worth €475, the ERP is worth 50 + 30 + 45 + 20 + 80 + 60 + 40 + 25 + 85 + 70 = €505, and 475 - 505 = -€30, which matches 5 - 70 + 35 = -€30. Every euro of difference is explained by a row, and that's the property to demand from a reconciliation.
+
+The three rows suggest three different investigations: T12 is an amount error (a fee or a rounding), T13 is a collection the warehouse never received, T14 is a sale not yet credited. The query doesn't solve the cases, it makes them searchable.
+
+## Omnichannel segments and cohorts by channel
+
+Now the filter on the customer is legitimate, because the questions concern people. A customer is `web_only`, `pos_only` or `omnichannel` depending on the channels in which they have at least one successful payment.
+
+```sql
+-- Omnichannel segments on identified customers with at least one successful payment
+SELECT
+    customer_segment,
+    count() AS customers,
+    sum(customer_net_eur) AS segment_net_eur
+FROM (
+    SELECT
+        customer_id,
+        countIf(channel = 'web') AS web_orders,
+        countIf(channel = 'pos') AS pos_orders,
+        sum(net_paid_eur) AS customer_net_eur,
+        multiIf(web_orders > 0 AND pos_orders > 0, 'omnichannel',
+                web_orders > 0, 'web_only', 'pos_only') AS customer_segment
+    FROM int_clean_transactions
+    WHERE customer_id != '' AND status = 'paid'
+    GROUP BY customer_id
+)
+GROUP BY customer_segment
+ORDER BY segment_net_eur DESC;
+```
+
+The result is `web_only` with 4 customers and €235, and `omnichannel` with 2 customers and €220. The two omnichannel customers (C1 with 50 + 30 = €80 and C2 with 80 + 60 = €140) are worth €110 each against €58.75 for the `web_only` customers: 235 / 4 = €58.75. The check is 235 + 220 = €455, plus €20 from the anonymous T5 receipt makes €475, exactly the revenue of the clean layer. Customer C7 doesn't appear because their only payment was refunded.
+
+The cohorts by channel use the same layer. A customer's cohort is the month of their first successful payment, and the acquisition channel is that of that payment, obtained with `argMin(channel, updated_at)`.
+
+```sql
+-- Cohorts by acquisition channel: customers at M0 and customers returning at M1
+WITH first_orders AS (
+    SELECT
+        customer_id,
+        toStartOfMonth(min(updated_at)) AS cohort_month,
+        argMin(channel, updated_at) AS acquisition_channel
+    FROM int_clean_transactions
+    WHERE customer_id != '' AND status = 'paid'
+    GROUP BY customer_id
+)
+SELECT
+    f.acquisition_channel AS acquisition_channel,
+    f.cohort_month AS cohort_month,
+    uniqExact(f.customer_id) AS m0,
+    uniqExactIf(f.customer_id, toStartOfMonth(t.updated_at) = addMonths(f.cohort_month, 1)) AS m1
+FROM first_orders AS f
+INNER JOIN int_clean_transactions AS t ON t.customer_id = f.customer_id AND t.status = 'paid'
+GROUP BY acquisition_channel, cohort_month
+ORDER BY acquisition_channel, cohort_month;
+```
+
+There are three rows: `pos` in January with 1 customer at M0 and 1 at M1, `web` in January with 4 at M0 and 1 at M1, `web` in February with 1 at M0 and 0 at M1. The calculation gives 100% for the store and 1 / 4 = 25% for the web, but the sample is five customers and the February cohort doesn't yet have a month of history, so the difference isn't a result: it only serves to prove that the pipeline works. On real data the same query, with thousands of customers, gives readable percentages.
+
+For the time to the second purchase, that is a simple survival curve, you use the same layer: the difference in days between the first and the second payment, with customers who haven't yet purchased again treated as censored observations, that is with a duration known only up to the extraction date.
+
+## Three mistakes on dirty data
+
+### Filtering out anonymous customers before revenue
+
+Symptom: the warehouse revenue is lower than the ERP's by a stable amount. It happens because in stores many people pay without a loyalty card and a `customer_id != ''` filter placed in the initial cleanup deletes those receipts. You avoid it by applying the filter only in the per-customer analyses, as in the examples above, where the T5 receipt of €20 stays in the €475 total.
+
+### Deduplicating by timestamp with no status hierarchy
+
+Symptom: refunds that disappear and inflated revenue. It happens because a webhook retry can arrive after the terminal event, and when sorting by `updated_at` the later payment prevails. You avoid it with an explicit status priority, like `multiIf` in the clean view, and with a test that looks for transactions having both a `paid` and a `refunded` status in the raw data but `paid` in the layer.
+
+### INNER JOIN in the reconciliation
+
+Symptom: the comparison with the ERP looks clean, but the totals don't add up. It happens because an `INNER JOIN` keeps only the transactions present in both sources and hides T13 and T14, which are the most important gaps. You avoid it with a `FULL OUTER JOIN`, together with the check that the sum of the deltas explains the difference between the totals, in our case -€30.
+
+## Checks before handing in the case
+
+1. Deduplication discards 3 rows out of the 14 valid ones and keeps `T3` as `refunded`. What revenue would you get by letting the `paid` retry win?
+
+<details>
+<summary>Show answer</summary>
+
+Revenue would be 475 + 60 = €535, because T3 would go from 0 to €60. The €60 difference is non-existent revenue created by sorting on timestamp alone.
+
+</details>
+
+2. The sum of the reconciliation deltas is 5 - 70 + 35 = -€30. What other check confirms that no gap has been omitted?
+
+<details>
+<summary>Show answer</summary>
+
+The difference between the totals: the warehouse is worth €475, the ERP €505, and 475 - 505 = -€30. If the two numbers didn't match, at least one transaction would have been excluded by the filter on the delta or by the join.
+
+</details>
+
+3. A colleague proposes putting `WHERE customer_id != ''` in the clean view to simplify the per-customer analyses. What effect would it have on revenue?
+
+<details>
+<summary>Show answer</summary>
+
+Revenue would fall from €475 to €455, because the anonymous T5 receipt of €20 would leave the layer. The total would no longer match the ERP, which records that collection. The filter should be applied only in the per-customer queries.
+
+</details>
+
+4. Why does a `FULL OUTER JOIN` in ClickHouse require `join_use_nulls = 1` for this reconciliation?
+
+<details>
+<summary>Show answer</summary>
+
+Without the setting the missing values of one side are not `NULL` but empty strings or zero, so `coalesce(w.tx_id, e.tx_id)` returns an empty string for T13 and the transaction identifier is lost. With `join_use_nulls = 1` the missing columns are `NULL` and `coalesce` and `ifNull` work as expected.
+
+</details>

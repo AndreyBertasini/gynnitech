@@ -1,0 +1,236 @@
+---
+enSlug: "date-spine-and-time-metrics-in-sql"
+translationReviewed: true
+title: "Date spine and time metrics in SQL"
+description: >-
+  Generate a date spine in ClickHouse, densify the series with LEFT JOIN and selective COALESCE, compute 7-day moving averages and week-over-week and year-over-year comparisons with a fixed offset, and verify calendar continuity with a test.
+module: "Module 14: Advanced SQL for analysis"
+order: 8
+category: Technical
+headerImage: /course-headers/advanced-sql-date-spine-e-metriche-temporali-ginnytech-ad.webp
+headerImageAlt: >-
+  Date Spine, Rolling Metrics and OHLC - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - advanced-sql/esercizi-guidati-window-functions
+learningObjectives:
+  - Generate a continuous date spine with numbers() and densify a sparse series with LEFT JOIN, applying COALESCE only to additive metrics
+  - Compute a 7-day moving average and a comparison with the previous week using ROWS frames, verifying the result by hand on the closing days
+  - Choose the 364-day offset for the year-over-year comparison and write a calendar continuity test
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario, with example numbers: a B2B distributor is closed on weekends. The analyst computes the 7-day moving average of revenue directly on the orders table, with `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`, and on Monday morning the curve shows a stable, reassuring value. The value is however the average of the last seven working days, which cover nine calendar days, and nobody knows it. When management compares that average with a budget built on seven solar days, the number turns out inflated by almost 40%.
+
+> **Key idea:** `ROWS` and `lag(x, N)` count rows, not days; if the table doesn't have a row for every day, the calendar you think you're measuring isn't the one you measure.
+
+The defence is a date spine: a continuous grid of dates, with one row per day, from which to start the series. Only after densification do positional window functions become calendar metrics.
+
+## When a row no longer corresponds to a day
+
+The `daily_orders` table aggregates paid orders by date. On closing days there is no row at all, because a `GROUP BY order_date` doesn't invent groups for what isn't there. The result is a sparse series: ten rows for twelve calendar days.
+
+The following table compares what the two versions of the series do with the same functions.
+
+| Operation | Sparse series (10 rows) | Dense series (12 rows) |
+| :--- | :--- | :--- |
+| `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` | Reads seven days with sales, up to nine solar days | Reads exactly seven calendar days |
+| `lag(revenue_eur, 7)` | Jumps back seven rows, that is up to nine days | Compares with the same weekday of the previous week |
+| Closing days | Invisible | Explicit rows with revenue 0 |
+| Chart in BI | Line that skips the weekend | Visible gap and correct average |
+
+The same data serve for the rest of the lesson. The block creates the table and inserts two working weeks with the weekend missing.
+
+```sql
+-- Sparse series: no rows for Saturday 7 and Sunday 8 November
+CREATE TABLE daily_orders
+(
+    order_date Date,
+    orders_count UInt32,
+    revenue_eur Decimal(10, 2),
+    avg_order_value Decimal(10, 2)
+) ENGINE = Memory;
+
+INSERT INTO daily_orders VALUES
+('2026-11-02', 10, 1000, 100), ('2026-11-03', 8, 960, 120), ('2026-11-04', 9, 900, 100),
+('2026-11-05', 7, 840, 120), ('2026-11-06', 12, 1200, 100),
+('2026-11-09', 10, 1100, 110), ('2026-11-10', 9, 990, 110), ('2026-11-11', 8, 880, 110),
+('2026-11-12', 10, 1200, 120), ('2026-11-13', 11, 1210, 110);
+```
+
+## The moving average on the sparse series
+
+We compute the seven-row moving average on the table as it is and look at the last row, Friday 13 November.
+
+```sql
+-- Moving average over 7 rows: on the sparse series it covers up to 9 calendar days
+SELECT
+    order_date,
+    revenue_eur,
+    round(avg(revenue_eur) OVER (
+        ORDER BY order_date
+        ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ), 2) AS ma7_sparse
+FROM daily_orders
+ORDER BY order_date;
+```
+
+On the last row the window contains the seven rows from Thursday 5 to Friday 13: 840 + 1,200 + 1,100 + 990 + 880 + 1,200 + 1,210 = €7,420, divided by 7 gives €1,060. The value is the average of seven working days, but the window extends over nine calendar days and the weekend, with its two closures, has simply vanished from the calculation.
+
+## Generating the date spine and densifying
+
+The mechanism has three steps. The first is generating the grid: in ClickHouse you don't need a calendar table, `numbers(N)` and `addDays` are enough. The second is a `LEFT JOIN` from the grid towards the aggregated data, so every day appears at least once. The third is deciding what to do with the empty cells, and here the choice isn't uniform.
+
+Additive flow metrics, like orders and revenue, are zero on a closing day: on that day you really sold zero. Ratio or state metrics, like average order value, have no value on that day. Putting zero there means declaring that customers paid on average zero euros, which is false and drags down every average built on top of it.
+
+A ClickHouse-specific detail decides whether the step works: with the default setting, a `LEFT JOIN` without a match produces not `NULL` but the type's default value, that is 0 for numbers. To preserve `NULL`s you must enable `join_use_nulls = 1`. Without this setting the selective `COALESCE` has nothing to select, because all the gaps have already become zeros.
+
+```sql
+-- 12-day date spine, densification and 7-day moving metrics
+WITH date_spine AS (
+    SELECT addDays(toDate('2026-11-02'), number) AS calendar_date
+    FROM numbers(12)
+),
+dense AS (
+    SELECT
+        s.calendar_date AS calendar_date,
+        coalesce(d.orders_count, 0) AS orders_count,       -- additive: 0 on closing days
+        coalesce(d.revenue_eur, toDecimal64(0, 2)) AS revenue_eur,
+        d.avg_order_value AS aov                            -- ratio: stays NULL
+    FROM date_spine AS s
+    LEFT JOIN daily_orders AS d ON s.calendar_date = d.order_date
+)
+SELECT
+    calendar_date,
+    orders_count,
+    revenue_eur,
+    aov,
+    round(avg(revenue_eur) OVER (
+        ORDER BY calendar_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ), 2) AS ma7_revenue_eur,
+    round(avg(aov) OVER (
+        ORDER BY calendar_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ), 2) AS ma7_aov_eur,
+    round(avg(coalesce(aov, 0)) OVER (
+        ORDER BY calendar_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ), 2) AS ma7_aov_zero_filled,
+    lagInFrame(revenue_eur, 7) OVER (
+        ORDER BY calendar_date ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS revenue_prev_week_eur
+FROM dense
+ORDER BY calendar_date
+SETTINGS join_use_nulls = 1;
+```
+
+The result shows the weekend rows that have appeared in the series.
+
+```text
+calendar_date  orders  revenue  aov   ma7_revenue  ma7_aov  ma7_aov_zero  prev_week
+2026-11-05     7       840      120   925          110      110           0
+2026-11-06     12      1200     100   980          108      108           0
+2026-11-07     0       0        NULL  816.67       108      90            0
+2026-11-08     0       0        NULL  700          108      77.14         0
+2026-11-09     10      1100     110   714.29       110      78.57         1000
+2026-11-10     9       990      110   718.57       108      77.14         960
+2026-11-11     8       880      110   715.71       110      78.57         900
+2026-11-12     10      1200     120   767.14       110      78.57         840
+2026-11-13     11      1210     110   768.57       112      80            1200
+```
+
+The comparison with the sparse series is instructive. On Friday 13 the moving average is no longer €1,060 but €768.57: the window covers from Saturday 7 to Friday 13 and is worth 0 + 0 + 1,100 + 990 + 880 + 1,200 + 1,210 = €5,380, divided by 7 gives 768.57. The difference, 1,060 - 768.57 = €291.43, is 27.5% of the sparse value: that's how much the metric was inflated against the true calendar. The two values answer different questions and only the second answers the question "how much do we sell per day, on average, in a solar week".
+
+The `prev_week` column confirms the other half of the mechanism. Monday 9 November shows €1,000, which is the revenue of Monday 2: the offset of seven rows is finally an offset of seven days. Friday 13 compares 1,210 with the €1,200 of Friday 6, a growth of €10 equal to +0.8%. The rows without a week behind them return 0, the default value of `lagInFrame`, which must not be read as data: in the report it's best to exclude them.
+
+## Average order value: NULL and zero give different results
+
+The two columns `ma7_aov_eur` and `ma7_aov_zero_filled` show the cost of the indiscriminate `COALESCE`. On Friday 13 the seven-day window contains two closing days and five with sales, with order values 110, 110, 110, 120, 110. The average that ignores `NULL`s is (110 + 110 + 110 + 120 + 110) / 5 = 560 / 5 = €112. The average with zero imposed is 560 / 7 = €80: 28.6% less than an order value no customer ever paid.
+
+The technical reason is that `avg` ignores `NULL`s and counts zeros. Leaving the `NULL` doesn't mean hiding the gap: it means saying that on that day the quantity doesn't exist, and so the denominator must count only the days with observations. In the dbt model, document in the YAML schema which columns use zero and which stay `NULL`, so that whoever reads the table downstream doesn't apply the wrong average.
+
+## Three recurring mistakes with series and windows
+
+### Filling with zero also ratios, rates and prices
+
+The symptom is a moving average of price or rate that collapses every time a closure or a holiday bridge appears, then rises again. It happens because `COALESCE(x, 0)` on all columns seems a tidy way of eliminating `NULL`s. The fix is the distinction already seen: zero for orders, revenue and sessions, `NULL` for average order value, unit price and conversion rates, recomputing ratios as a ratio of sums when you need a weighted average.
+
+### CROSS JOIN between the grid and thousands of products
+
+If you need to densify per product, the grid becomes the Cartesian product of days and SKUs. With 730 days and 50,000 SKUs you produce 730 × 50,000 = 36,500,000 rows, almost all at zero because a product is sold only during part of its life. The symptom is a query that used to take seconds and now saturates memory. The fix is to limit the grid to each product's active window, between the first and the last sale: with an average active window of 120 days the rows drop to 120 × 50,000 = 6,000,000, 84% fewer.
+
+### The comparison with 365 days earlier
+
+`lag(revenue_eur, 365)` seems the natural comparison with last year. But 365 days before Friday 13 November 2026 is Thursday 13 November 2025: the weekday effect, in B2B and retail, can weigh tens of percentage points and overlaps with the change you wanted to measure. The symptom is a yearly growth that oscillates from day to day for no business reason. The fix is the 364-day offset, that is 52 weeks: the date 364 days before Friday 13 November 2026 is Friday 14 November 2025, same weekday. The price is that the date shifts by one day in the calendar year each year, and by two in leap years; for pure calendar comparisons you need a join on the date with `addYears` instead.
+
+## Verifying continuity before trusting
+
+The dense series has a property you can test with a query: the number of rows must coincide with the number of distinct values and with the extent in days. If one of the three figures diverges, there is a gap or a duplicate and every fixed-offset window is unreliable. The second block also verifies the choice of the yearly offset.
+
+```sql
+-- Continuity test: rows, distinct dates and extent must coincide
+WITH date_spine AS (
+    SELECT addDays(toDate('2026-11-02'), number) AS calendar_date
+    FROM numbers(12)
+)
+SELECT
+    count() AS rows_count,
+    uniqExact(calendar_date) AS distinct_days,
+    dateDiff('day', min(calendar_date), max(calendar_date)) + 1 AS span_days
+FROM date_spine;
+
+-- Weekday at 365 and at 364 days from Friday 13 November 2026 (1 = Monday, 5 = Friday)
+SELECT
+    toDayOfWeek(toDate('2026-11-13')) AS today_dow,
+    toDayOfWeek(toDate('2026-11-13') - 365) AS dow_365,
+    toDayOfWeek(toDate('2026-11-13') - 364) AS dow_364;
+```
+
+On the example calendar the first check returns 12, 12 and 12; the second returns 5 for today, 4 for the 365-day offset and 5 for the 364-day offset. Include the first as an automatic test on the time model: a single missing day in the table is enough to shift every moving average and every downstream comparison, with an error no chart shows.
+
+## Date spine in the model or filling in the BI tool
+
+You can let the visualisation tool fill the missing days on the axis, or build the spine in the SQL model. The choice depends on what you compute. If you only need a chart without gaps, visual filling is enough. If you compute moving averages, cumulative totals or fixed-offset changes, the grid must live in the model, because the BI tool draws the axis but doesn't correct formulas that have already counted the wrong rows.
+
+The typical confusion is seeing a continuous line and concluding that the upstream calculation is correct. A seven-row average on a sparse series stays wrong even if Metabase or Looker draw it without breaks. When you need to extend the spine to more dimensions, for example channel or country, generate the grid only for the combinations active in the period and put the result in a single `fct_daily_metrics` model, so every dashboard shares the same time semantics.
+
+## Check before publishing a rolling series
+
+1. A table has 10 rows for 12 calendar days. What does `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` cover on the last row?
+
+<details>
+<summary>Show answer</summary>
+
+It covers seven rows with sales, which in the example extend over nine calendar days, from Thursday 5 to Friday 13. The average comes out as 7,420 / 7 = €1,060 instead of the €768.57 of a complete solar week.
+
+</details>
+
+2. Why must the average order value of closing days stay `NULL` while orders and revenue become 0?
+
+<details>
+<summary>Show answer</summary>
+
+Orders and revenue are additive quantities: on a closed day they are really zero. The order value is a ratio that doesn't exist on that day, and an imposed zero would lower the moving average from 112 to €80 in the example, an invented drop of 28.6%.
+
+</details>
+
+3. In ClickHouse the closing days come out as zero also in the order value column after a `LEFT JOIN`. What is the probable cause?
+
+<details>
+<summary>Show answer</summary>
+
+`SETTINGS join_use_nulls = 1` is missing. With the default setting the rows without a match receive the type's default value, that is 0, and the selective `COALESCE` can no longer tell a missing datum from a zero.
+
+</details>
+
+4. For a comparison with the previous year in retail, which offset do you use and why not 365?
+
+<details>
+<summary>Show answer</summary>
+
+You use 364 days, that is 52 weeks. 13 November 2026 is a Friday and 364 days earlier is Friday 14 November 2025, while 365 days earlier falls on a Thursday and mixes the weekday effect with yearly growth.
+
+</details>
