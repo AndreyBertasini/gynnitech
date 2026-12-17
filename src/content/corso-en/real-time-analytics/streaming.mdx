@@ -1,0 +1,383 @@
+---
+enSlug: "stream-processing-fundamentals"
+translationReviewed: true
+title: 'Stream processing fundamentals'
+description: >-
+  Tell event time from arrival time, compute tumbling, sliding and session windows in SQL, decide when a window is final and neutralize at-least-once duplicates with an idempotency key.
+module: "Module 12: Real-time analytics with ClickHouse"
+order: 1
+category: Technical
+headerImage: /course-headers/real-time-analytics-streaming-ginnytech-ad.webp
+headerImageAlt: "Stream processing fundamentals - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 45 min
+prerequisites: []
+learningObjectives:
+  - Tell events that need an immediate reaction from those that tolerate batch
+  - Choose between event time and arrival time and compute tumbling, sliding and session windows in SQL
+  - Size a watermark from observed delays and say at which instant a window becomes final
+  - Define a deterministic event_id and a deduplication query to neutralize retries and replays
+formato: "didattica-v2"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-29
+---
+
+A food-delivery app groups orders into fifteen-minute slots using the clock of the server that receives them. Six hundred customers complete their orders in a shopping-mall gallery between 19:41 and 19:45, and their phones only manage to transmit at 19:51. On top of that, several phones never receive the confirmation and send the same order twice. The dashboard shows a 19:30 slot emptier than the truth, a 19:45 slot much fuller, and a total inflated by duplicates. It is a constructed scenario with sample numbers, which the SQL below reproduces in chDB, the in-process ClickHouse engine for Python.
+
+> **Key idea:** a stream produces the same numbers as the accounting batch only if windows are anchored to the time the fact happened, if you tolerate delays within a declared limit, and if you neutralize duplicates with a deterministic key.
+
+> **Exam objectives covered:** none, context lesson
+
+This is the first stop in the real-time analytics module, which also prepares for the [ClickHouse Certified Developer](https://clickhouse.com/learn/certification) exam, a hands-on test on a ClickHouse service. The path continues with [MergeTree tables](/en/course/real-time-analytics/clickhouse-mergetree-fundamentals/), [loading from files and S3](/en/course/real-time-analytics/loading-data-files-s3/), [ingestion](/en/course/real-time-analytics/ingestion-patterns/), [functions and aggregations](/en/course/real-time-analytics/functions-and-aggregations/), [dictionaries](/en/course/real-time-analytics/dictionaries/), [materialized views](/en/course/real-time-analytics/materialized-views/), [change data capture](/en/course/real-time-analytics/cdc-pattern/) and [delete and update](/en/course/real-time-analytics/delete-and-update/); then it moves on to [dashboards](/en/course/real-time-analytics/dashboards/) and [anomaly detection](/en/course/real-time-analytics/anomaly-detection/), and closes with the [cheat sheet](/en/course/real-time-analytics/cheat-sheet/) and the [final project](/en/course/real-time-analytics/final-project/).
+
+## Mall orders and fourteen percent duplicates
+
+The platform collects checkout events from phones, publishes them through a gateway to a Kafka topic and feeds a ClickHouse table that sets the dynamic delivery price neighborhood by neighborhood. During the rush hour two phenomena are normal on mobile networks.
+
+The first is delay. The mall orders arrive from about seven to about ten minutes after being placed. The pipeline groups on the instant of receipt, so the 19:30-19:45 window loses those orders and the 19:45-20:00 window gets them as a gift, and the system wrongly triggers the high-demand surcharge.
+
+The second is the retry. If the phone does not receive the confirmation within two seconds, it resends the same packet. By default Kafka guarantees *at-least-once* delivery: with a suitable configuration messages are not lost, but they can be repeated. Its idempotent producer discards the retries that the producer itself makes toward the broker ([Kafka delivery semantics](https://kafka.apache.org/41/design/design/)), not a second request from the phone, which for the gateway is a new message. A `count()` counts that order twice.
+
+The two anomalies stem from three distinctions. Two come from the Dataflow model ([Akidau et al., 2015](https://www.vldb.org/pvldb/vol8/p1792-Akidau.pdf)): event time versus processing time, and windows with an estimate of completeness, the watermark. The third concerns delivery: whoever reads must absorb duplicates.
+
+## Event time, windows and idempotency
+
+Processing an endless stream without distortions requires three mechanisms.
+
+The first is the distinction between **event time**, meaning the instant the fact happened on the device (in the table, `occurred_at`), and **processing time**, meaning the time shown by the machine running the computation ([Apache Flink documentation](https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/)). Here the instant the pipeline receives the event (`ingested_at`) stands in for it, because it stays written in the table and can be queried. The network introduces variable delays and reordering, so business, billing and funnel metrics are anchored to `occurred_at`. The difference `ingested_at - occurred_at` is monitored separately, as infrastructure latency.
+
+The second is cutting the stream into finite windows governed by a watermark. In Flink the watermark is an event-time instant that travels with the stream and advances: when it equals `t`, the system assumes that no more events with time up to `t` will arrive, and can close the windows ending within that instant. The formula "end of the window plus N minutes", measured on the clock, is the simplified form used here: N is the margin granted to latecomers. The watermark is an estimate, not a guarantee: the Dataflow paper observes that it can be too fast, leaving out late data, or too slow, delaying results because of a few events.
+
+| Window type | How it cuts the stream | When to use it |
+|---|---|---|
+| Tumbling | Contiguous non-overlapping blocks (19:30-19:45, 19:45-20:00) | Accounting counts, each event in exactly one interval |
+| Sliding (hopping) | Last 15 minutes recomputed at a fixed step, for example every 5 | Moving averages and alert thresholds |
+| Session | Events of the same user until 30 minutes of silence pass | Browsing behavior |
+
+The third is idempotency. To avoid losing messages in case of failure, the producer must be able to resend them, and the destination must absorb duplicates with a deterministic key (`event_id`, or the pair `(order_id, version)`). In ClickHouse the typical tool is the `ReplacingMergeTree` engine, or an aggregation that counts each key only once.
+
+```mermaid
+flowchart LR
+    A["Phone (occurred_at, event_id)"] -->|"delay 0-10 min"| B["Gateway (ingested_at)"]
+    B --> C["Kafka (at-least-once)"]
+    C --> D["ClickHouse"]
+    D --> E["Window on occurred_at"]
+    D --> F["Deduplication by event_id"]
+    E --> G["Dashboard after the watermark"]
+    F --> G
+```
+
+## The failure reproduced locally
+
+The following block builds the scenario. It generates 6,000 orders in two 15-minute slots; in the first, 600 orders are received at 19:51. Then it retries about 14% of the events: same `event_id`, received 4 seconds after the first copy. Merges are stopped, so the duplicates stay visible. On a server `ReplacingMergeTree` removes them only during background merges, at a moment you cannot predict ([ReplacingMergeTree](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/replacingmergetree)).
+
+```sql
+CREATE DATABASE lab ENGINE = Atomic;
+USE lab;
+
+CREATE TABLE checkout_events
+(
+    occurred_at DateTime,
+    ingested_at DateTime,
+    event_id String,
+    district_id LowCardinality(String),
+    amount_eur Decimal(12, 2)
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+ORDER BY (district_id, toStartOfHour(occurred_at), event_id);
+
+-- Merges stay stopped: the two copies of a retry coexist in the table.
+SYSTEM STOP MERGES checkout_events;
+
+-- Six thousand orders in two 15-minute slots; 600 of the first arrive at 19:51 (mall gallery).
+INSERT INTO checkout_events
+WITH
+    intDiv(number, 3000) AS block_no,
+    number % 3000 AS n,
+    toDateTime('2026-03-06 19:30:00') + toIntervalMinute(block_no * 15) + toIntervalSecond(intDiv(n * 29, 100)) AS ts,
+    (block_no = 0 AND n >= 2400) AS in_mall
+SELECT
+    ts AS occurred_at,
+    if(in_mall, toDateTime('2026-03-06 19:51:00') + toIntervalSecond(n % 60), ts + toIntervalSecond(2)) AS ingested_at,
+    concat('ord-', toString(number)) AS event_id,
+    if(n % 2 = 0, 'downtown', 'suburbs') AS district_id,
+    toDecimal64(10 + n % 40, 2) AS amount_eur
+FROM numbers(6000);
+
+-- The retry: same event_id and same data, received 4 seconds later.
+INSERT INTO checkout_events
+SELECT occurred_at, ingested_at + toIntervalSecond(4), event_id, district_id, amount_eur
+FROM checkout_events
+WHERE cityHash64(event_id) % 100 < 14;
+```
+
+The first check counts rows against unique orders.
+
+```sql
+-- Rows, unique orders and percentage of duplicates.
+SELECT count() AS row_count, uniqExact(event_id) AS unique_orders, round((count() - uniqExact(event_id)) * 100 / uniqExact(event_id), 1) AS duplicates_pct FROM checkout_events;
+```
+
+The result is 6,847 rows for 6,000 unique orders, so 847 duplicates, that is 14.1% overcount. The configured share was 14%, and the gap depends on how the hash picks the orders to retry.
+
+Now the wrong panel, which groups on arrival time and counts rows. The third column also counts unique orders, to separate the two errors.
+
+```sql
+-- The wrong panel: window on arrival time and raw count().
+SELECT
+    toStartOfFifteenMinutes(ingested_at) AS wrong_window,
+    count() AS orders_counted,
+    uniqExact(event_id) AS unique_orders,
+    sum(amount_eur) AS revenue_eur
+FROM checkout_events
+GROUP BY wrong_window
+ORDER BY wrong_window;
+```
+
+It returns 2,743 orders for the 19:30 window and 4,104 for the 19:45 window, against a true value of 3,000 in both: -8.6% in the first, +36.8% in the second. The unique column breaks the gap down. The delay alone brings the orders to 2,400 and 3,600, that is -20% and +20%, because 600 orders change window. The duplicates then add 343 rows to the first (2,743 - 2,400) and 504 to the second (4,104 - 3,600), about 14% each. In the 19:30 window the two errors partly offset each other, and the number looks less wrong than it is.
+
+Revenue follows: €81,195 and €121,083, for a total of €202,278 against the real €177,000, 14.3% more.
+
+## Three design mistakes
+
+### Grouping business metrics on processing time
+
+**Symptom:** sales at zero for ten minutes and then a spike far higher than normal.
+
+**Why it happens:** `ingested_at` is convenient, because your system assigns it, it does not depend on the phones' clocks and it carries no data into the past. But it confuses the history of the business with the health of the network: if a connector stops for maintenance and then dumps the queue in thirty seconds, the chart shows the void and then the explosion.
+
+**How to fix it:** window on `occurred_at`, with `ingested_at` used to measure the delay.
+
+### Assuming every message is unique
+
+**Symptom:** inflated totals with no visible cause. In the constructed case, 14% more orders.
+
+**Why it happens:** `count()` and `sum()` presuppose that each fact arrives once from the phone to the disk. A client that retries an HTTP call after a disconnection breaks the assumption, and no column flags the copy.
+
+**How to fix it:** an `event_id` generated at the source and deduplication on that key. ClickHouse insert deduplication is not enough: it recognizes an identical batch, or one with the same token, resent by the writer, while here the copy travels in another batch with another `ingested_at`. The difference is explained in the lesson on [ingestion patterns](/en/course/real-time-analytics/ingestion-patterns/).
+
+### Closing the window with no margin
+
+**Symptom:** the last events of each slot are missing from the results table.
+
+**Why it happens:** between the click, the producer buffer, the broker and the consumer flush, several seconds pass even when everything works. Closing the window at second zero loses the tail, and in the mall case the tail lasts minutes.
+
+**How to fix it:** consider final only the windows closed for longer than the watermark margin, computed from a high percentile of the observed delay, and flag the others as provisional.
+
+## Event-time windows with deduplication
+
+The criteria, in priority order:
+
+1. Every event carries `occurred_at`, generated at the source in UTC, `ingested_at`, added on arrival, and a deterministic `event_id`.
+2. All business windows are anchored to `occurred_at`; `ingested_at - occurred_at` is used for monitoring.
+3. The table uses `ReplacingMergeTree` with `event_id` in the sort key, and the query deduplicates on read anyway, with `FINAL` or with `argMax` grouping by `event_id`.
+4. The dashboard distinguishes final windows, closed for longer than the watermark margin, from provisional ones.
+
+The third point needs care. `ReplacingMergeTree` treats rows with the same values in all `ORDER BY` columns as duplicates, so the two copies of an order merge only if they have the same `district_id`, the same hour of `occurred_at` and the same `event_id`. A retry must therefore resend the original message, not rebuild it with a new timestamp. And until the merge has run, only the query guarantees the right count.
+
+The correct query on the reconstructed case:
+
+```sql
+-- The right window: event time, one record per event_id, delay on the first arrival.
+WITH unique_events AS (
+    SELECT
+        event_id,
+        min(occurred_at) AS event_time,
+        argMax(amount_eur, ingested_at) AS amount,
+        dateDiff('second', min(occurred_at), min(ingested_at)) AS lag_seconds
+    FROM checkout_events
+    GROUP BY event_id
+)
+SELECT
+    toStartOfFifteenMinutes(event_time) AS window_start,
+    count() AS unique_orders,
+    sum(amount) AS revenue_eur,
+    round(quantile(0.99)(lag_seconds)) AS lag_p99_sec,
+    max(lag_seconds) AS lag_max_sec,
+    countIf(lag_seconds > 30) AS over_30_sec,
+    countIf(lag_seconds > 600) AS over_10_minutes
+FROM unique_events
+GROUP BY window_start
+ORDER BY window_start;
+```
+
+The result is 3,000 orders and €88,500 in each window, exactly the true value. The delay is measured on the first copy to arrive, because from that moment the order is available: the retry does not make it any later. The `lag_max_sec` column shows the cause of the failure, 606 seconds in the 19:30 window against 2 seconds in the 19:45 one. The 99th percentile of the 19:30 window is 587 seconds.
+
+On the producer side, the identifier derives from the operation: the same order with the same version always produces the same `event_id`. The time of the fact enters as a parameter, fixed when the order happens, so a second send carries the same content.
+
+```python
+# Building the event on the producer side: deterministic event_id and timestamp fixed at the source.
+import json
+import uuid
+from datetime import datetime, timezone
+
+NAMESPACE = uuid.UUID("6f1c2a3e-0000-4000-8000-000000000001")  # service constant
+
+def build_event(order_id: int, version: int, occurred_at: datetime, amount_eur: str, district: str) -> str:
+    # Same pair (order_id, version) -> same event_id, even after a retry.
+    event_id = str(uuid.uuid5(NAMESPACE, f"{order_id}:{version}"))
+    event = {
+        "event_id": event_id,
+        "occurred_at": occurred_at.isoformat(),  # instant of the fact, never the sending time
+        "order_id": order_id,
+        "district_id": district,
+        "amount_eur": amount_eur,
+    }
+    return json.dumps(event)
+
+confirmed = datetime.now(timezone.utc)  # read once, when the order happens
+first_send = build_event(1042, 1, confirmed, "24.90", "downtown")
+retry = build_event(1042, 1, confirmed, "24.90", "downtown")
+print(first_send == retry)  # True
+```
+
+Event time is born on the device, and the phone's clock can be wrong. One remedy is to correct it once, on the device: before the first send the app compares its own clock with a reference time from the server, computes the offset and writes the corrected time into the event too, in a separate field that windows will use. From then on the event no longer changes, and every retry resends the same bytes: same `occurred_at`, same corrected time. Whichever copy survives the merge, the result is identical. The limit is that you need a reference obtained before the first send; without it, the event leaves with the uncorrected time. The table on this page assumes correct clocks and has no second field.
+
+## Sliding and session in SQL
+
+The previous query uses tumbling windows, obtained by rounding the time with `toStartOfFifteenMinutes`. A sliding window needs one more step, because each event belongs to several intervals. With a width of 15 minutes and a step of 5, each order falls into three windows: `arrayMap` computes the three start instants and `arrayJoin` produces one row for each.
+
+```sql
+-- Sliding windows: 15-minute width, step of 5; each event enters three windows.
+SELECT
+    start_ts,
+    start_ts + toIntervalMinute(15) AS end_ts,
+    uniqExact(event_id) AS unique_orders
+FROM
+(
+    SELECT
+        event_id,
+        arrayJoin(arrayMap(k -> toStartOfFiveMinutes(occurred_at) - toIntervalMinute(5 * k), range(3))) AS start_ts
+    FROM checkout_events
+)
+GROUP BY start_ts
+ORDER BY start_ts;
+```
+
+There are eight windows, from 19:20 to 19:55. The four inner ones, from 19:30 to 19:45 as start, count 3,000 orders; those at the edges count fewer (1,035, 2,069, 1,965, 931) because they partly cover instants with no data. The sum of all of them is 18,000, that is 3 × 6,000: a sliding column is never summed to get a total.
+
+A session has no fixed boundaries: it closes when a user stays silent beyond a threshold. In SQL you mark with 1 every event at least 30 minutes away from the previous one, then the running sum of those marks numbers the sessions. The `lagInFrame` function reads the previous row within each user's window; for the first row the fallback value is the timestamp itself, so the distance is zero.
+
+```sql
+-- Sessions with 30 minutes of silence, on six clicks from two users (constructed example).
+SELECT user_name, session_idx + 1 AS session_number, min(ts) AS start_ts, max(ts) AS end_ts, count() AS clicks
+FROM
+(
+    SELECT user_name, ts, sum(is_new) OVER (PARTITION BY user_name ORDER BY ts) AS session_idx
+    FROM
+    (
+        SELECT
+            user_name,
+            ts,
+            dateDiff('second', lagInFrame(ts, 1, ts) OVER (PARTITION BY user_name ORDER BY ts), ts) >= 1800 AS is_new
+        FROM values('user_name String, ts DateTime',
+            ('alice', '2026-03-06 19:00:00'), ('alice', '2026-03-06 19:10:00'), ('alice', '2026-03-06 19:35:00'),
+            ('alice', '2026-03-06 20:20:00'), ('bob', '2026-03-06 19:05:00'), ('bob', '2026-03-06 19:50:00'))
+    )
+)
+GROUP BY user_name, session_idx
+ORDER BY user_name, session_idx;
+```
+
+Four sessions come out. Alice has two: the first runs from 19:00 to 19:35 with three clicks, because the pauses of 10 and 25 minutes stay under the threshold, and the second is the 20:20 click. Bob's two clicks are 45 minutes apart, so they form two sessions. Alice's first session lasts 35 minutes: the threshold limits the silence, not the duration. And a late event that falls into a gap can merge two sessions that were already published.
+
+## The latency budget of a window
+
+Each stage of the chain adds a delay, and the sum decides when the dashboard can show a reliable number. A calculation with sample numbers, under normal conditions:
+
+| Stage | Typical delay |
+|---|---:|
+| Producer buffer on the phone | 2 s |
+| Mobile network and gateway | 1.5 s |
+| Kafka broker | 0.5 s |
+| Consumer flush to ClickHouse | 5 s |
+| Insert and visibility in the table | 1 s |
+| Total | 10 s |
+
+The total is 2 + 1.5 + 0.5 + 5 + 1 = 10 seconds: with a shorter watermark even regular events would be left out, those that happened in the last seconds of the window. With a 30-second watermark, 30 - 10 = 20 seconds remain for ordinary hiccups. If the dashboard refreshes every 10 seconds, the final number appears at the latest 30 + 10 = 40 seconds after the window ends. With a 60-second requirement, the margin is 60 - 40 = 20 seconds.
+
+The budget holds as long as the network is normal. In the mall case, 600 orders out of 6,000, 10%, exceed 30 seconds of delay (the `over_30_sec` column of the correct query). Extending the watermark to 10 minutes, a round-up of the 587 observed seconds, changes what the dashboard can declare. The next query reconstructs three instants: it considers only the rows that have already arrived and marks a window as final when 10 minutes have passed since its end.
+
+```sql
+-- What the dashboard sees at three instants, with a 10-minute watermark.
+SELECT
+    arrayJoin([toDateTime('2026-03-06 19:50:00'), toDateTime('2026-03-06 19:55:00'), toDateTime('2026-03-06 19:56:00')]) AS now_ts,
+    toStartOfFifteenMinutes(occurred_at) AS window_start,
+    uniqExact(event_id) AS orders_seen,
+    if(now_ts >= window_start + toIntervalMinute(15) + toIntervalMinute(10), 'final', 'provisional') AS state
+FROM checkout_events
+WHERE ingested_at <= now_ts
+GROUP BY now_ts, window_start
+ORDER BY now_ts, window_start;
+```
+
+At 19:50 the 19:30 window shows 2,400 orders and is provisional: anyone reading it as final would see 20% less. At 19:55 it shows 3,000 orders and is final. The 19:45 window goes from 1,032 to 2,066 and then to 2,273 orders, always provisional. The `over_10_minutes` column flags 9 orders with a delay above 600 seconds, yet they fit, because the watermark is counted from the end of the window and those orders had happened minutes before it closed.
+
+A long watermark costs freshness: every final number arrives with ten minutes of delay, too much for a dynamic price. The alternative is to publish the provisional value right away, labeled, and correct it when the latecomers arrive; the destination must then accept rewrites, or recompute the window on read as the queries on this page do. In both cases you measure the share of events that arrive after their own window has closed. If it exceeds the threshold you declared, for example 1%, the watermark is too short or the source has a problem to fix upstream.
+
+## Continuous streaming or micro-batch
+
+Before windows, you must decide whether you really need streaming. The criterion: **use continuous stream processing only when a machine or an operator makes a decision within a few seconds of the event (fraud blocking, dynamic pricing, alerts on checkout failures); use micro-batch or scheduled batch for executive reporting, accounting, attribution and cohorts.**
+
+The typical mistake is building a Kafka, Flink and ClickHouse pipeline with 500 milliseconds of latency for a report the director looks at on Monday at nine. Getting this choice wrong multiplies infrastructure costs and on-call work (offsets, consumer rebalancing, out-of-order events) with no economic advantage.
+
+Left out here are engines with distributed state such as Apache Flink, with their checkpoints, and joins between two streams with a time buffer. In ClickHouse the approach is the one seen above: store the raw events and compute windows on read, or keep them updated with [materialized views](/en/course/real-time-analytics/materialized-views/). A view, however, processes every block that enters the source table, retry copies included, so plain `count` and `sum` count twice: in an incremental view the only safe states are those a copy does not alter, such as `uniqExactState` on `event_id` for counts or `maxState`. The view sees only the inserted block and does not know whether an event has already arrived, so for sums you compute on read over the deduplicated table with `FINAL`, or use a refreshable view that reruns that query at intervals, or accept the limit and declare it.
+
+## Check before releasing a pipeline
+
+1. A report shows 4,104 orders for a window that has 3,000 and 2,743 for the previous one that has 3,000. Which two causes do you identify and how do you tell them apart?
+
+<details>
+<summary>Show answer</summary>
+
+The delay moves orders from one window to the other: in the example 600 orders move from the 19:30 window to the 19:45 one. The duplicates inflate both by about 14%. To tell them apart you compare `count()` with `uniqExact(event_id)` in the same query, then group the unique orders first on arrival time and then on event time.
+
+</details>
+
+2. The 99th percentile of the delay is 587 seconds and you use it as the watermark. At what time does the 19:30-19:45 window become final?
+
+<details>
+<summary>Show answer</summary>
+
+To the upper bound, 19:45:00, you add 587 seconds, that is 9 minutes and 47 seconds, and you get 19:54:47. Before then the window is provisional and must be shown as such.
+
+</details>
+
+3. Why does a `uuid4()` generated at every send not work as `event_id`?
+
+<details>
+<summary>Show answer</summary>
+
+A retry generates a different identifier, so deduplication does not recognize the copy. You need an identifier derived from the operation, for example `uuid5` on `(order_id, version)`, identical on every attempt.
+
+</details>
+
+4. For which cases do you choose continuous streaming: fraud blocking on a payment, monthly attribution report, dynamic delivery price?
+
+<details>
+<summary>Show answer</summary>
+
+Fraud blocking and dynamic pricing, because an automatic decision changes within a few seconds. Monthly attribution tolerates batch and costs much less.
+
+</details>
+
+5. Exam-style task: on the `lab.checkout_events` table, return for each district and 15-minute event-time window the number of orders and the revenue, counting repeated rows only once even if no merge has run yet. Which query do you write?
+
+<details>
+<summary>Show answer</summary>
+
+`FINAL` applies the `ReplacingMergeTree` logic on read: for each sort-key value the copy with the highest `ingested_at` remains. Here the copies of an order share the whole key, so the count is exact: 1,500 orders for each pair, with €43,500 for downtown and €45,000 for the suburbs in each window.
+
+```sql
+SELECT
+    district_id,
+    toStartOfFifteenMinutes(occurred_at) AS window_start,
+    count() AS unique_orders,
+    sum(amount_eur) AS revenue_eur
+FROM lab.checkout_events FINAL
+GROUP BY district_id, window_start
+ORDER BY district_id, window_start;
+```
+
+</details>

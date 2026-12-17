@@ -37,4 +37,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech module on analytics engineering with dbt: staging, marts, tests, contracts, incremental models, Git workflow, deployment, performance and Reverse ETL.',
   },
+  'real-time-analytics': {
+    title: 'Real-time analytics with ClickHouse',
+    description:
+      'Turn real-time from a slogan into a robust system with ClickHouse: ingestion, MergeTree, materialized views and dashboards, with preparation for the ClickHouse Certified Developer exam.',
+    seoTitle: 'Real-time analytics with ClickHouse | GinnyTech course',
+    seoDescription:
+      'GinnyTech module on real-time analytics with ClickHouse: streams, MergeTree, ingestion, aggregations, dictionaries, materialized views, CDC, dashboards and alerting.',
+  },
 };

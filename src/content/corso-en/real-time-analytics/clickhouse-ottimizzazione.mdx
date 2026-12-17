@@ -1,0 +1,448 @@
+---
+enSlug: "ingestion-patterns"
+translationReviewed: true
+title: "Real-time ingestion patterns"
+description: >-
+  Size insert batches, choose the partition, make retries idempotent with the deduplication window and insert_deduplication_token, and decide between client-side batching and async_insert, on by default since ClickHouse 26.2.
+module: "Module 12: Real-time analytics with ClickHouse"
+order: 4
+category: Technical
+headerImage: /course-headers/real-time-analytics-clickhouse-ottimizzazione-ginnytech-ad.webp
+headerImageAlt: >-
+  Real-time ingestion patterns - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 45 min
+prerequisites:
+  - real-time-analytics/caricare-dati-file-s3
+learningObjectives:
+  - Compute how many parts per minute an insert stream creates and compare them with the parts_to_delay_insert and parts_to_throw_insert thresholds
+  - Size a writer's batch given the load in rows per second and the tolerated read latency
+  - Make the retry of a batch idempotent with the deduplication window and insert_deduplication_token, knowing when an INSERT … SELECT is deduplicated and when it is not
+  - Choose between client-side batching and async_insert, with the right value of wait_for_async_insert and the defaults of your own version
+formato: "didattica-v2"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-29
+---
+
+Two hundred producers each write one row per second to a ClickHouse table. After a few minutes inserts slow down, then start failing with "Too many parts". The disk has space, the CPU is under the limit, the data to write is small: the cluster refuses a job that looks light. It is a reconstructed case with sample numbers, and the lesson's code blocks reproduce it locally with chDB 4.5.1, the in-process ClickHouse 26.11 engine for Python.
+
+> **Key idea:** every synchronous insert creates at least one part on disk and background merges have a limited speed. What decides whether the system holds up is the number of inserts per second, not the number of rows.
+
+> **Exam objectives covered:** none, context lesson
+
+## Two hundred inserts per second
+
+The calculation is short. Two hundred producers with one row per second make 200 inserts per second, so 12,000 new parts per minute, because each synchronous insert writes a part. The table is a measurements table with one partition per day, so all the parts fall in the same partition, today's.
+
+The limit lies in two `MergeTree` engine settings, counted per partition. At 1,000 active parts ClickHouse slows inserts down (`parts_to_delay_insert`), at 3,000 it rejects them with error 252, `TOO_MANY_PARTS` (`parts_to_throw_insert`). These are the default values ([MergeTree settings](https://clickhouse.com/docs/reference/settings/merge-tree-settings)), and you can read them from `system.merge_tree_settings`. If merges did not keep up, 1,000 parts would be reached in 1,000 / 200 = 5 seconds and 3,000 parts in 15 seconds.
+
+The usual reaction is a bigger cluster or a faster disk. It helps for a while, because merges run faster, then traffic grows and the limit comes back. The number that matters is not how many rows you write: it is how many inserts you make. A hundred thousand rows in a single insert are one part, or a few if they span several partitions. A hundred thousand rows in a hundred thousand inserts are a hundred thousand parts. The cause is not the cluster's capacity, it is the batch size.
+
+A version note, because it changes the end of the story. Before 26.2 every insert was synchronous, unless you asked otherwise. Since 26.2 the server has `async_insert = 1` by default ([Settings.cpp of 26.11](https://github.com/ClickHouse/ClickHouse/blob/v26.11.1.2942-stable/src/Core/Settings.cpp), entry "Enable async inserts by default"): small inserts end up in a server buffer, which writes them together. Some documentation pages still describe inserts as synchronous by default. The opening case therefore remains that of every earlier version and of every client or profile that sets `async_insert = 0`, and the server buffer has its own costs, which we see in the dedicated section.
+
+This table lines up four ways of writing the same load, 20,000 rows per second, with synchronous inserts and the values derived from dividing rows per second by rows per insert.
+
+| Strategy | Rows per insert | Inserts per second | Parts created per minute |
+|---|---:|---:|---:|
+| One row per insert | 1 | 20,000 | 1,200,000 |
+| One hundred rows per insert | 100 | 200 | 12,000 |
+| One-second batch | 20,000 | 1 | 60 |
+| Ten-second batch | 200,000 | 0.1 | 6 |
+
+Between the first and last row there are five orders of magnitude of parts, for the same rows written. Throughput in rows per second is identical in all four cases, and that is why it is not a useful metric for diagnosing this problem.
+
+## Why parts are the problem
+
+Three facts are enough, and the order matters.
+
+The first: each insert writes a part, that is a folder of immutable files, sorted according to the `ORDER BY` key. Whether the insert has one row or a million, the part exists, with its files and its metadata. If the rows fall in several partitions, there is one part per partition.
+
+The second: parts shrink in number through merges. They run in the background, merge parts of the same partition, never of different partitions, and have a speed limited by disk and CPU. If more parts arrive than the merge consumes, the number grows.
+
+The third: to stop parts from piling up, the server first slows inserts down and then rejects them, partition by partition. The slowdown is an artificial delay the engine adds to each insert, and it is the symptom the client sees first as growing write latency.
+
+```mermaid
+flowchart LR
+    A["Producer (200 inserts/s)"] --> B["New parts in the partition"]
+    Q["Server async_insert buffer"] -->|"one flush, one part"| B
+    B --> C{"Active parts"}
+    C -->|"< 1,000"| D["Normal insert"]
+    C -->|"1,000 - 3,000"| E["Slowed insert"]
+    C -->|">= 3,000"| F["TOO_MANY_PARTS (error 252)"]
+    G["Background merge"] -->|"reduces parts"| B
+```
+
+The table to look at is `system.parts`: one row per part, with the partition, the number of rows and the state ([system.parts](https://clickhouse.com/docs/reference/system-tables/parts)). If rows per part are few and active parts are many, the problem is already there. The documentation indicates batches of at least 1,000 rows, ideally between 10,000 and 100,000, and about one insert per second per table ([insert strategies](https://clickhouse.com/docs/concepts/best-practices/selecting-an-insert-strategy)). You can insert at a hundred thousand rows per second, as long as it is a single insert.
+
+The format in which data arrives, CSV, TSV or Parquet, and the transformations during loading do not change this count: they are the topic of [Loading data from files, S3 and other tables](/en/course/real-time-analytics/loading-data-files-s3/). Here the only thing that matters is how many times the `INSERT` statement fires.
+
+## Three mistakes that lead to the wall
+
+The following block produces the wall. It stops merges, to simulate the moment when they cannot keep up, then writes like the producers in the example. The `repeat` directive belongs to the runner that executes the page: it repeats the statement as a thousand clients would. Each insert carries `async_insert = 0`, that is the synchronous behavior of versions before 26.2.
+
+```sql
+CREATE TABLE measurements_v1
+(
+    ts DateTime,
+    device_id UInt32,
+    value Float32
+)
+ENGINE = MergeTree
+PARTITION BY toDate(ts)
+ORDER BY (device_id, ts);
+
+SYSTEM STOP MERGES measurements_v1;
+
+-- async_insert = 0: synchronous insert, one part per insert.
+-- repeat: 1000
+INSERT INTO measurements_v1 SETTINGS async_insert = 0 VALUES (toDateTime('2026-03-01 10:00:00'), 42, 0.5);
+
+-- A thousand one-row inserts: a thousand parts, one row per part.
+SELECT count() AS parts, sum(rows) AS row_count FROM system.parts WHERE active AND table = 'measurements_v1';
+
+-- A single 100,000-row batch spanning 58 days: 58 more parts.
+INSERT INTO measurements_v1
+SELECT toDateTime('2026-01-01 00:00:00') + number * 50, number % 200, 0.5
+FROM numbers(100000);
+
+SELECT count() AS parts, sum(rows) AS row_count FROM system.parts WHERE active AND table = 'measurements_v1';
+
+-- The retry of the same batch, after a timeout: the rows double.
+INSERT INTO measurements_v1
+SELECT toDateTime('2026-01-01 00:00:00') + number * 50, number % 200, 0.5
+FROM numbers(100000);
+
+SELECT count() AS row_count FROM measurements_v1;
+
+-- A batch over 116 days exceeds 100 partitions per insert: rejected.
+-- expected error: TOO_MANY_PARTS
+INSERT INTO measurements_v1
+SELECT toDateTime('2026-01-01 00:00:00') + number * 100, number % 200, 0.5
+FROM numbers(100000);
+```
+
+### One insert per row
+
+**Symptom:** write latency that grows over time, then 252 errors. In the block above, a thousand one-row inserts produce a thousand one-row parts.
+
+**Why it happens:** it seems reasonable. The event arrives, you write it, the data is immediately visible and there is no buffering code to maintain. It is the worst mistake because in development it works: inserts are ten per minute, and the problem shows up only with production traffic.
+
+**How to fix it:** group before writing. The improvised remedy, an `OPTIMIZE TABLE ... FINAL` now and then, adds merge work to a system that already cannot keep up, and the documentation advises against it in most cases.
+
+### One partition per day
+
+**Symptom:** a single batch produces dozens of parts, and the total number of parts does not go down with bigger batches.
+
+**Why it happens:** time is the axis of all queries, and partitioning by day seems the natural consequence. But parts are counted per partition: a batch of 100,000 rows distributed at a 50-second step covers 100,000 × 50 = 5,000,000 seconds, that is about 58 days, and writes 58 parts, not one. The count in the block confirms it: from 1,000 to 1,058 parts. Beyond 100 partitions in a single insert the server rejects it altogether, with the same error code: it is the `max_partitions_per_insert_block` limit, which is 100 by default.
+
+**How to fix it:** partition by month, or by a longer period. Partitions exist to delete and archive old data, and for that a monthly granularity is almost always enough.
+
+### The blind retry
+
+**Symptom:** totals grow without the traffic having changed, and no column flags the duplicate. In the block the rows go from 101,000 to 201,000.
+
+**Why it happens:** an insert times out and the client relaunches it. But a timeout does not tell you whether the batch was written. If it was, it is now there twice. The `measurements_v1` table has no deduplication window, so the server has no way to recognize the second send.
+
+**How to fix it:** give the table a deduplication window and each batch a stable identity, as seen in the section on the idempotent retry.
+
+With the default thresholds the wall arrives at 3,000 parts. To see it without waiting, we lower one table's threshold to 50.
+
+```sql
+-- This version's thresholds, as number of active parts per partition: 1000 and 3000.
+SELECT name, value FROM system.merge_tree_settings WHERE name IN ('parts_to_delay_insert', 'parts_to_throw_insert') ORDER BY name;
+
+CREATE TABLE measurements_threshold
+(
+    ts DateTime,
+    value UInt8
+)
+ENGINE = MergeTree
+ORDER BY ts
+SETTINGS parts_to_throw_insert = 50;
+
+SYSTEM STOP MERGES measurements_threshold;
+
+-- repeat: 60
+-- expected error: TOO_MANY_PARTS
+INSERT INTO measurements_threshold SETTINGS async_insert = 0 VALUES (now(), 1);
+```
+
+The error arrives at insert number 51, with a message that begins with "Too many parts" and goes on to say that merges are proceeding much more slowly than inserts.
+
+## Sizing the batch with a worked example
+
+The batch is computed, not guessed. The starting data is the load: a stream of sensors writes 20,000 rows per second, all in the current partition. Whoever reads the dashboard tolerates 10 seconds of delay between the event and its visibility.
+
+The first step is the ceiling of inserts per second: we grant one per table. With 20,000 rows per second the minimum batch is 20,000 / 1 = 20,000 rows, and the maximum wait in the writer's buffer is 1 second.
+
+The second step exploits the tolerance. If reads can bear 10 seconds, the writer can accumulate 10 seconds of traffic: 20,000 × 10 = 200,000 rows per insert, one every ten seconds, that is 0.1 inserts per second. The parts created drop from 60 to 6 per minute, a tenth.
+
+The third step is checking that the batch fits in memory. A measurement row takes about 40 bytes in write format, so 200,000 rows weigh 200,000 × 40 = 8,000,000 bytes, about 8 MB. The buffer is negligible, and there is room for bigger batches if the tolerated latency allows it.
+
+The fourth step is the margin against the threshold. At 6 parts per minute, with merges consuming even just 2 per minute, the balance is 4 parts per minute accumulating: reaching 1,000 parts would take 1,000 / 4 = 250 minutes. In practice merges are much faster and the balance is negative, but the calculation shows that even in the worst case there is a margin of hours. With the 100-row batch of the previous comparison, 12,000 parts per minute exceed the slowdown threshold in less than a minute.
+
+The price of the large batch is the wait in the buffer: the maximum visibility latency is the length of the collection window, plus the write time. It is a calculation example with constructed numbers: the real values are those of your traffic and your tolerance.
+
+```python
+# Writer with client-side batching: accumulates rows and writes them in a single insert.
+import time
+import clickhouse_connect
+
+client = clickhouse_connect.get_client(host="clickhouse.internal", database="lab")
+COLUMNS = ["ts", "device_id", "value"]
+WINDOW_SEC = 10            # tolerated read latency
+MAX_ROWS = 200_000         # safety cap on the buffer memory
+
+def write_batch(buffer, topic, partition, offset_from, offset_to):
+    # Stable token: same batch, same token, even after a retry.
+    token = f"{topic}:{partition}:{offset_from}-{offset_to}"
+    client.insert("measurements_v2", buffer, column_names=COLUMNS,
+                  settings={"async_insert": 0, "insert_deduplication_token": token})
+
+def run_loop(source):
+    buffer, start = [], time.monotonic()
+    for row, offset in source:
+        buffer.append(row)
+        expired = time.monotonic() - start >= WINDOW_SEC
+        if expired or len(buffer) >= MAX_ROWS:
+            write_batch(buffer, "measurements", 3, offset - len(buffer) + 1, offset)
+            buffer, start = [], time.monotonic()
+```
+
+The writer sets `async_insert = 0` because the batch is already large: going through the server's buffer would only add the wait for the flush.
+
+## Large batches, few partitions, one token
+
+The criteria, in priority order:
+
+1. Group before writing: 10,000 to 100,000 rows per insert, about one insert per second per table. The upper limit is the latency that whoever reads tolerates.
+2. Partition by month, or by a longer period. Every partition touched by a batch is one more part.
+3. Give the table a deduplication window and each batch a stable identity, passed as `insert_deduplication_token`. On a self-managed server, in non-replicated `MergeTree` tables `non_replicated_deduplication_window` is 0 and deduplication is off; in `ReplicatedMergeTree` it is on by default.
+4. Leave merges to the server: no routine `OPTIMIZE FINAL`.
+
+The same 100,000-row batch, written well:
+
+```sql
+CREATE TABLE measurements_v2
+(
+    ts DateTime,
+    device_id UInt32,
+    value Float32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (device_id, ts)
+SETTINGS non_replicated_deduplication_window = 1000;
+
+SYSTEM STOP MERGES measurements_v2;
+
+INSERT INTO measurements_v2
+SELECT toDateTime('2026-01-01 00:00:00') + number * 50, number % 200, 0.5
+FROM numbers(100000)
+SETTINGS insert_deduplication_token = 'measurements:partition-3:offset-0-99999';
+
+-- The retry with the same token is discarded.
+INSERT INTO measurements_v2
+SELECT toDateTime('2026-01-01 00:00:00') + number * 50, number % 200, 0.5
+FROM numbers(100000)
+SETTINGS insert_deduplication_token = 'measurements:partition-3:offset-0-99999';
+
+-- Two parts, one per month, and no duplicates.
+SELECT count() AS parts, sum(rows) AS row_count, round(sum(rows) / count()) AS rows_per_part FROM system.parts WHERE active AND table = 'measurements_v2';
+```
+
+The result reads in one line: 2 parts, 100,000 rows, 50,000 rows per part. Before it was 1,058 parts for 101,000 rows, so about 95 rows per part. One part every 95 rows against one part every 50,000: the ratio between the two densities is 50,000 / 95, about 520 times. Merges have nothing left to recover.
+
+The batch is reversible, because it is producer configuration. The partition is not: changing it means a new table and a copy of the data.
+
+## The idempotent retry: window, hash and token
+
+Insert deduplication depends on three things: a window on the table, an identity for each block and a session setting that enables it ([retry deduplication](https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries)).
+
+The window is a table property: how many recent block identifiers the server remembers. In `MergeTree` it is set by `non_replicated_deduplication_window`, with default 0, that is no memory. In `ReplicatedMergeTree` the window is on by default; replication stays outside this module. All of this holds on a self-managed server: in ClickHouse Cloud the same DDL creates a `SharedMergeTree`, which [supports insert deduplication](https://clickhouse.com/docs/integrations/language-clients/python/advanced-inserting) with the window [`replicated_deduplication_window`](https://clickhouse.com/docs/integrations/clickpipes/kafka/best-practices).
+
+The block's identity is, absent other indications, a hash of the insert's content. A retry that resends the same data in the same order has the same hash and is discarded, and the client still receives a positive outcome. With `insert_deduplication_token` the identity becomes a string chosen by you: two inserts with the same token are the same insert, whatever they contain.
+
+The session setting `deduplicate_insert` decides whether deduplication applies. In 26.11 it is `enable` for synchronous and asynchronous inserts, and takes precedence over the older `insert_deduplicate` and `async_insert_deduplicate`. For an `INSERT … SELECT`, `deduplicate_insert_select` counts first, which by default is `enable_when_possible`: the block is deduplicated only if the `SELECT` is stable, that is it has `ORDER BY ALL` and a single output stream, or if there is a token. The setting's description in `system.settings`, generated from the source, says so.
+
+The block tests the five cases on a table with window 100.
+
+```sql
+CREATE TABLE batches
+(
+    batch_id UInt32,
+    value UInt32
+)
+ENGINE = MergeTree
+ORDER BY batch_id
+SETTINGS non_replicated_deduplication_window = 100;
+
+-- 1. Identical retry of a VALUES: same hash, discarded.
+INSERT INTO batches SETTINGS async_insert = 0 VALUES (1, 10), (1, 20);
+INSERT INTO batches SETTINGS async_insert = 0 VALUES (1, 10), (1, 20);
+SELECT count() AS row_count FROM batches;
+
+-- 2. Retry of an INSERT ... SELECT without ORDER BY ALL: not stable, goes through twice.
+INSERT INTO batches SETTINGS async_insert = 0 SELECT 2, number FROM numbers(1000);
+INSERT INTO batches SETTINGS async_insert = 0 SELECT 2, number FROM numbers(1000);
+SELECT count() AS row_count FROM batches;
+
+-- 3. The same SELECT with ORDER BY ALL: stable, the retry is discarded.
+INSERT INTO batches SETTINGS async_insert = 0 SELECT 3, number FROM numbers(1000) ORDER BY ALL;
+INSERT INTO batches SETTINGS async_insert = 0 SELECT 3, number FROM numbers(1000) ORDER BY ALL;
+SELECT count() AS row_count FROM batches;
+
+-- 4. Same token, different data: the second insert vanishes without error.
+INSERT INTO batches SETTINGS async_insert = 0, insert_deduplication_token = 'batch-4' VALUES (4, 1);
+INSERT INTO batches SETTINGS async_insert = 0, insert_deduplication_token = 'batch-4' VALUES (4, 2);
+SELECT count() AS row_count, sumIf(value, batch_id = 4) AS batch_4_value FROM batches;
+
+-- 5. Two legitimate batches with the same rows: without a token the second is mistaken for a retry.
+INSERT INTO batches SETTINGS async_insert = 0 VALUES (5, 0);
+INSERT INTO batches SETTINGS async_insert = 0 VALUES (5, 0);
+INSERT INTO batches SETTINGS async_insert = 0, insert_deduplication_token = 'batch-6a' VALUES (6, 0);
+INSERT INTO batches SETTINGS async_insert = 0, insert_deduplication_token = 'batch-6b' VALUES (6, 0);
+SELECT batch_id, count() AS row_count FROM batches WHERE batch_id IN (5, 6) GROUP BY batch_id ORDER BY batch_id;
+SELECT count() AS row_count FROM batches;
+```
+
+| Case | Rows sent | Rows in table after | Why |
+|---|---:|---:|---|
+| 1. repeated `VALUES` | 4 | 2 | same hash within the window |
+| 2. `SELECT` without `ORDER BY ALL` | 2,000 | 2,002 | unstable `SELECT`, no deduplication |
+| 3. `SELECT` with `ORDER BY ALL` | 2,000 | 3,002 | stable, the second send is discarded |
+| 4. same token, different data | 2 | 3,003 | the token wins over the content: `value` 1 stays |
+| 5. same rows, different tokens | 4 | 3,006 | batch 5 a single row, batch 6 two rows |
+
+The column of rows in the table is cumulative and comes from the runner's output. Cases 4 and 5 are two faces of the same fact: the server does not know what a batch is, it infers it from the hash or the token. The hash is wrong when two legitimate batches have the same content, like two identical readings of a stationary sensor; the token is wrong when you reuse it for different data.
+
+That is why the token must be derived from something stable and unique per batch, like topic, partition and offset range, never from a clock. With a clock the retry would have a different token and the duplicate would go through.
+
+## When you cannot group: async_insert
+
+There is not always a place to collect. A hundred services each write on their own, a few rows at a time, and nobody wants to maintain a shared buffer. There are two tools.
+
+Client-side batching puts a process, a consumer, Vector or the writer seen above, between the producers and ClickHouse: it collects, writes a large batch and knows the outcome. `async_insert` moves the buffer into the server, which keeps small inserts together and writes them in a single part ([asynchronous inserts](https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts)).
+
+The buffer is flushed at the first of three conditions. The values are those of `system.settings` in 26.11; the cloud uses higher ones for size and timeout.
+
+| Flush condition | Setting | Default 26.11 |
+|---|---|---:|
+| Data collected per query | `async_insert_max_data_size` | 10,485,760 bytes (10 MiB) |
+| Accumulated inserts | `async_insert_max_query_number` | 450 |
+| Time since the first data | `async_insert_busy_timeout_max_ms`, adaptive from `async_insert_busy_timeout_min_ms` | from 50 to 200 ms |
+
+The buffer is not unique per table: the server keeps separate queues by insert shape and settings combination, so two clients sending different columns or settings end up in different flushes. Since 26.2 asynchronous inserts are also deduplicated, query by query, under the same window conditions seen above.
+
+The criterion: **`async_insert` if you do not control the clients and cannot group them upstream, client-side batching if you have a single place to collect.**
+
+```sql
+SELECT name, value FROM system.settings
+WHERE name IN ('async_insert', 'wait_for_async_insert', 'async_insert_busy_timeout_min_ms',
+               'async_insert_busy_timeout_max_ms', 'async_insert_max_data_size', 'async_insert_max_query_number')
+ORDER BY name;
+
+CREATE TABLE measurements_async
+(
+    ts DateTime,
+    value UInt8
+)
+ENGINE = MergeTree
+ORDER BY ts;
+
+SYSTEM STOP MERGES measurements_async;
+
+-- On a server 26.2 or later these inserts end up in the buffer; in chDB they do not.
+-- repeat: 200
+INSERT INTO measurements_async SETTINGS async_insert = 1, wait_for_async_insert = 1 VALUES (now(), 1);
+
+SELECT count() AS parts, sum(rows) AS row_count FROM system.parts WHERE active AND table = 'measurements_async';
+```
+
+Here chDB behaves differently from the server, and it is good to know before trusting a local test. The settings query returns `async_insert` 1 and `wait_for_async_insert` 1, like the server, but the asynchronous queue in chDB is not initialized: the 200 inserts produce 200 one-row parts, exactly like synchronous inserts, and `SYSTEM FLUSH ASYNC INSERT QUEUE` fails with "Cannot flush asynchronous insert queue because it is not initialized" (`BAD_ARGUMENTS`). On a server, the same 200 inserts sent in parallel by several clients would be collected into a few parts, one per flush. The buffer's behavior is therefore verified on a real server, with `system.asynchronous_insert_log` to see the flushes.
+
+The common confusion is `wait_for_async_insert = 0`, or the old Buffer table. The insert responds as soon as the data is in the buffer: if the write then fails nobody tells the client, and if the server crashes the data is lost. The documentation calls it very risky and recommends `async_insert = 1, wait_for_async_insert = 1`; 1 is also the default value. The cost is that the client waits for the flush, so the latency of each insert rises up to the buffer timeout. A client that sends one row at a time, in series, with `wait_for_async_insert = 1` waits between 50 and 200 ms each time, so it writes between 1,000 / 200 = 5 and 1,000 / 50 = 20 inserts per second: the buffer helps concurrency, not the single slow producer.
+
+Left out are the Kafka engine, `Distributed` tables and replication. The calculations with merges stopped describe an extreme case: in production merges run and parts decrease, but their number still grows in proportion to synchronous inserts. Which buffer timeout is right depends on the latency that reads tolerate, and is measured.
+
+## Check: batches, retries and buffer
+
+1. A table receives 500 synchronous inserts per second of one row each, all in the same partition, and merges consume 100 of them per second. After how long, starting from zero parts, does the server begin slowing inserts down?
+
+<details>
+<summary>Show answer</summary>
+
+The balance is 500 - 100 = 400 parts per second accumulating. The slowdown threshold is 1,000 parts, so 1,000 / 400 = 2.5 seconds. The remedy is not to increase merges but to reduce inserts: grouping the 500 rows per second into one batch per second, new parts drop to 1 per second, fewer than the 100 that merges consume.
+
+</details>
+
+2. A 100,000-row batch covers 4 months of historical data and the table is partitioned by day. How many parts does it write, and why does it risk being rejected?
+
+<details>
+<summary>Show answer</summary>
+
+About 120 days, so about 120 parts, one per partition touched. The server rejects an insert that crosses more than 100 partitions (`max_partitions_per_insert_block`, default 100) with a `TOO_MANY_PARTS` error. The fix is the monthly partition, which would bring parts down to 4.
+
+</details>
+
+3. Exam-style task: create the database `shop` and a table `shop.app_events` (`ts DateTime`, `user_id UInt32`, `event String`) with the `MergeTree` engine, monthly partition and ordering by `user_id` and `ts`, in which a retry of the same batch does not duplicate rows. Insert three events as batch `app:0-2`, repeat the insert as a client would after a timeout and verify that the rows are 3. Which statements do you write?
+
+<details>
+<summary>Show answer</summary>
+
+Two things are needed together: the deduplication window on the table, because in a non-replicated `MergeTree` the default is 0, and a stable token on the insert. The second insert responds without error but writes nothing, and the final count is 3.
+
+```sql
+CREATE DATABASE IF NOT EXISTS shop;
+
+CREATE TABLE shop.app_events
+(
+    ts DateTime,
+    user_id UInt32,
+    event String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (user_id, ts)
+SETTINGS non_replicated_deduplication_window = 100;
+
+INSERT INTO shop.app_events SETTINGS insert_deduplication_token = 'app:0-2' VALUES
+    ('2026-03-01 10:00:00', 1, 'open'), ('2026-03-01 10:00:05', 1, 'search'), ('2026-03-01 10:01:00', 2, 'open');
+
+INSERT INTO shop.app_events SETTINGS insert_deduplication_token = 'app:0-2' VALUES
+    ('2026-03-01 10:00:00', 1, 'open'), ('2026-03-01 10:00:05', 1, 'search'), ('2026-03-01 10:01:00', 2, 'open');
+
+SELECT count() AS row_count FROM shop.app_events;
+```
+
+</details>
+
+4. Exam-style task: copy the rows of `shop.app_events` into a new table `shop.app_events_copy` with the same structure, so that rerunning the copy does not double the data. Why is a plain `INSERT … SELECT` not enough, and which statements do you write?
+
+<details>
+<summary>Show answer</summary>
+
+In 26.11 an `INSERT … SELECT` is deduplicated only if the `SELECT` is stable or carries a token (`deduplicate_insert_select = enable_when_possible`), and the destination table must have a window. With `ORDER BY ALL` the result is stable, so the second copy is recognized and discarded: the rows stay 3.
+
+```sql
+CREATE TABLE shop.app_events_copy AS shop.app_events;
+
+INSERT INTO shop.app_events_copy SELECT ts, user_id, event FROM shop.app_events ORDER BY ALL;
+INSERT INTO shop.app_events_copy SELECT ts, user_id, event FROM shop.app_events ORDER BY ALL;
+
+SELECT count() AS row_count FROM shop.app_events_copy;
+```
+
+`CREATE TABLE … AS` also copies the settings of the source table, deduplication window included.
+
+</details>
+
+5. When do you choose `async_insert` instead of client-side batching, which value of `wait_for_async_insert` do you use, and what changes if the server is 26.2 or later?
+
+<details>
+<summary>Show answer</summary>
+
+`async_insert` when clients are many, independent and uncontrolled, and there is no single place to collect. Use `wait_for_async_insert = 1`: the client receives the response only after the flush, so it knows whether the write succeeded. With 0 a later failure or a server crash loses the data without the client knowing. Since 26.2 `async_insert` is already on by default, so a writer that sends large batches can set it to 0 to avoid waiting for the flush, while small clients benefit from it without configuration.
+
+</details>
