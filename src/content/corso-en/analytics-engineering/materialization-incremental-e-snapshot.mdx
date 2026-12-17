@@ -1,0 +1,218 @@
+---
+enSlug: "dbt-materializations-view-table-and-incremental"
+translationReviewed: true
+title: "dbt materializations: view, table and incremental"
+description: >-
+  How to choose between view, ephemeral, table and incremental in dbt on ClickHouse, write an is_incremental block with an idempotent lookback window, limit data in development and keep history of mutable sources with snapshots.
+module: "Module 16: Analytics engineering with dbt"
+order: 6
+category: Technical
+headerImage: /course-headers/analytics-engineering-materialization-incremental-e-snapshot-ginnytech-ad.webp
+headerImageAlt: >-
+  dbt materialization - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 32 min
+prerequisites:
+  - analytics-engineering/marts-martech-funnel-retention-e-attribution
+learningObjectives:
+  - Choose the right materialization among view, table, incremental and ephemeral
+  - Configure an incremental model with an append, merge or insert_overwrite strategy
+  - Limit the data window in development to contain warehouse costs
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Reconstructed case with example numbers: a dbt project on ClickHouse builds the fact table `fct_web_events`, 900 million rows and about five years of history, with `materialized = 'table'` and one run every hour. On every run the warehouse deletes and rewrites everything, and the run lasts 38 minutes. When the team switches to `incremental` with a naive filter on the maximum timestamp, run times drop to a few seconds, but the model silently loses mobile events that arrived late and doesn't update orders that went from `pending` to `paid`.
+
+## Thirty-eight minutes for an hourly run and the events lost at the boundary
+
+The team went through two extremes. At first the `stg_`, `int_` and `fct_` models were all `view`: the dashboards re-ran seven cascading joins on every click, taking 25 seconds. Switching `fct_web_events` to `table` made reads immediate, but the cost moved to the run: 38 minutes every hour means the warehouse spends 63% of its time recomputing data that doesn't change.
+
+The second step was `incremental` with the condition `WHERE occurred_at > (SELECT max(occurred_at) FROM {{ this }})`. If the 10:00 run closes with a maximum of `09:59:58`, the 11:00 one reads only events with a later `occurred_at`. An event generated on a smartphone at `09:58:30` and delivered by Kafka at `10:01:10` has a timestamp before the watermark and will never be reloaded.
+
+> **Key idea:** `incremental` trades compute time for state to look after. The gain is real only if the time boundary is protected by a lookback window and by a strategy that makes rereading idempotent.
+
+## The four materializations and when to use them
+
+The materialization decides how a model's `SELECT` statement becomes a physical object in the warehouse. In dbt there are four basic choices, and it's worth going through them in order of storage and compute cost.
+
+| Materialization | What it creates | Build cost | Read cost | Typical use |
+| --- | --- | --- | --- | --- |
+| `view` | Only the query definition | None | Recomputed on every read | `stg_` models |
+| `ephemeral` | No object: a CTE in the downstream model | None | Inside the downstream query | Small `int_` models used by one or two models |
+| `table` | Table rebuilt on every run | Proportional to the dataset | Fast | `dim_` dimensions and medium facts |
+| `incremental` | Table updated only in the selected rows | Proportional to the new data | Fast | Very large facts |
+
+Staging almost always stays `view`, because it's a light projection of the raw table and duplicating the storage isn't worth it. An `ephemeral` model leaves no trace in the schema, which makes debugging harder: it should be reserved for small building blocks. A `table` is rebuilt with `CREATE OR REPLACE` and is the natural choice for dimensions and for facts up to a few tens of millions of rows, which ClickHouse rewrites in a few seconds.
+
+The choice to move to `incremental` is decided with a number, not an impression: when the full recomputation exceeds 30-60 seconds or the model reaches tens of millions of rows. Below that threshold the added complexity doesn't pay off. An incremental model accumulates state: if you change a historical `CASE WHEN`, the rows already written don't update until you run `dbt build --full-refresh`.
+
+```mermaid
+flowchart TD
+    A["Model to materialize"] --> B{"Staging layer?"}
+    B -->|"Yes"| V["view"]
+    B -->|"No"| C{"Small block, used by 1-2 models?"}
+    C -->|"Yes"| E["ephemeral"]
+    C -->|"No"| D{"Full recomputation above 30-60 s?"}
+    D -->|"No"| T["table"]
+    D -->|"Yes"| I["incremental with lookback and strategy"]
+```
+
+## Watermark, lookback and idempotence
+
+The `{% if is_incremental() %}` block applies only to runs after the first: on the first run (or with `--full-refresh`) dbt builds the whole table ignoring it. Inside the block, the filter must not start from the exact maximum of the timestamp, but go back by a safety window at least equal to the sources' maximum delay. Three days cover late mobile batches and recent status changes, like an order created yesterday and paid today.
+
+Rereading, however, creates a problem: every event in the window is written a second time. Idempotence, that is the property by which rereading the same data doesn't change the result, requires a rule that replaces the rows already present: a `unique_key` with delete and insert, the replacement of whole partitions, or a `ReplacingMergeTree` engine that deduplicates in the background.
+
+A numerical example. The company generates about 480,000 events a day, that is 20,000 an hour, and 2% arrive late beyond the watermark. With the naive filter you lose 20,000 × 2% = 400 events an hour, so 400 × 24 = 9,600 a day and 9,600 × 30 = 288,000 a month. With the three-day lookback the reread window is 3 × 480,000 = 1,440,000 rows, equal to 1,440,000 ÷ 900,000,000 = 0.16% of the table. The run time is proportional: 38 minutes is 2,280 seconds and 2,280 × 0.16% = 3.65 seconds, to which about half a second of fixed cost is added: the hourly run drops to about 4.2 seconds. Over a day, 24 runs of 38 minutes are 912 minutes, over 15 hours of compute; 24 runs of 4.2 seconds are 100.8 seconds. Lost events are zero.
+
+## An incremental model on ClickHouse
+
+The model uses `delete_insert` on `unique_key = 'event_id'`, the `MergeTree` engine and monthly partitioning. On dbt-clickhouse the available strategies include `append`, `delete_insert` and `insert_overwrite`, and it's worth checking in the adapter's documentation which ones are enabled in the version in use.
+
+```sql
+-- models/marts/product/fct_product_events.sql
+-- 3-day lookback with delete_insert on event_id; dev and CI read only 7 days
+{{
+    config(
+        materialized = 'incremental',
+        engine = 'MergeTree()',
+        unique_key = 'event_id',
+        incremental_strategy = 'delete_insert',
+        partition_by = 'toYYYYMM(occurred_date)',
+        order_by = '(tenant_id, occurred_date, event_id)',
+        on_schema_change = 'append_new_columns'
+    )
+}}
+
+SELECT
+    event_id,
+    tenant_id,
+    user_id,
+    event_name,
+    toDate(occurred_at_utc) AS occurred_date,
+    occurred_at_utc,
+    revenue_eur
+FROM {{ ref('stg_tracking__events') }}
+WHERE 1 = 1
+{% if is_incremental() %}
+  -- Rereads the last 3 days: absorbs late-arriving events and status changes
+  AND toDate(occurred_at_utc) >= (SELECT max(occurred_date) - INTERVAL 3 DAY FROM {{ this }})
+{% endif %}
+{% if target.name != 'prod' %}
+  -- In development and CI only the last 7 days are processed
+  AND toDate(occurred_at_utc) >= today() - 7
+{% endif %}
+```
+
+The filter on `target.name` reduces the cost of development: a local `--full-refresh` that used to scan 900 million rows reads 7 × 480,000 = 3,360,000, about 0.37% of the total. The guard also protects the warehouse budget, because every analyst trying out a new column doesn't trigger a scan of five years.
+
+To check that the model touches only what's needed, the system table `system.parts` shows the active partitions and their last modification. After an hourly run only the current month's partition should appear changed:
+
+```sql
+-- Check on ClickHouse: after an hourly run only the current partition changes
+SELECT
+    partition,
+    count() AS active_parts,
+    sum(rows) AS total_rows,
+    round(sum(bytes_on_disk) / 1048576.0, 2) AS disk_size_mb,
+    max(modification_time) AS last_modified_at
+FROM system.parts
+WHERE database = 'analytics_prod'
+  AND table = 'fct_product_events'
+  AND active = 1
+GROUP BY partition
+ORDER BY partition DESC
+LIMIT 6
+```
+
+## Append, delete_insert or insert_overwrite
+
+The strategy depends on where the updates fall. If they're concentrated in the last time partitions, `insert_overwrite` replaces whole physical partitions (last days with daily partitioning) without fragmenting files. If individual old records, scattered over many months, can change, like the status of a multi-year contract, you need `delete_insert` on `unique_key`. Pure `append` is correct only when filtering on a strictly monotonic identifier with no lookback, or when the destination table is a `ReplacingMergeTree` that deduplicates on its own.
+
+On ClickHouse one delicate point is the cost of `delete_insert`. The deletion is run as a mutation, and a mutation physically rewrites blocks on disk. Launching it every five minutes on a table of billions of rows that touches thirty partitions queues work in `system.mutations` and can saturate the server. For large event flows the most robust choice is `insert_overwrite` per partition, or `append` on `ReplacingMergeTree`, reserving `delete_insert` for tables of moderate size.
+
+When you add a column to an incremental model, `on_schema_change` prevents the run from failing: `append_new_columns` adds the column to the new rows, `sync_all_columns` also aligns removals, `fail` stops and forces an explicit decision. A weekly `--full-refresh` schedule, for example Sunday night, cleans up state drift when the logic depends on mutable historical dimensions.
+
+## Snapshots for sources that overwrite
+
+An incremental model is not enough when the source overwrites values in place: if a customer changes plan and the application table keeps only the latest, the history is lost. A dbt snapshot builds a type 2 slowly changing table, with `dbt_valid_from` and `dbt_valid_to` for each version of the row.
+
+```sql
+-- snapshots/snap_subscriptions.sql
+-- Keeps history of every plan or status change of the subscription (type 2 SCD)
+{% snapshot snap_subscriptions %}
+{{
+    config(
+        target_schema = 'snapshots',
+        unique_key = 'subscription_id',
+        strategy = 'check',
+        check_cols = ['plan_tier', 'status']
+    )
+}}
+SELECT subscription_id, customer_id, plan_tier, status
+FROM {{ source('app', 'subscriptions') }}
+{% endsnapshot %}
+```
+
+```bash
+# Runs the snapshots, then builds the incremental models with their tests
+dbt snapshot
+dbt build --select fct_product_events
+```
+
+With the `check` strategy dbt compares the indicated columns on every run and closes the old row when one of the values changes. If the source has a reliable last-modified timestamp, the `timestamp` strategy is cheaper, because it avoids comparing columns.
+
+## Typical mistakes in materializations
+
+### Filtering on max(occurred_at) without lookback
+
+The symptom is an incremental count slightly lower than that of a full recomputation, with differences that grow over time. It seems reasonable because it assumes events arrive in the order they were generated. A clock off by 10 seconds or a mobile batch late by 3 minutes is enough to leave valid events behind. The cure is to subtract a safety window from the maximum, or to filter on the load timestamp (`_ingested_at`) paired with a deduplication on `unique_key`.
+
+### Using incremental on tables that rebuild in a second
+
+The symptom is a 500,000-row model, which as a `table` would rebuild in 0.4 seconds, turned into an incremental with lookback and schema rules. It seems a prudent optimisation, but it introduces state drift with no benefit: after a change to the logic, the old records stay computed with the previous rule. The cure is to go back to `table` and reserve `incremental` for models beyond the 30-60 second threshold.
+
+### Not limiting the time horizon in development
+
+The symptom is an analyst who launches `dbt build --full-refresh` in their own schema and waits twenty minutes to check a comma. It happens because the model doesn't distinguish environments and recomputes five years. The cure is the guard on `target.name` shown above: development and CI runs drop from about 20 minutes to a few seconds.
+
+## Check on materializations
+
+1. A `table` model of 120 million rows takes 20 minutes. Switching it to incremental with a 2-day lookback on 400,000 rows a day, how many rows does it reread on each run and what time do you expect, roughly?
+
+<details>
+<summary>Show answer</summary>
+
+It rereads 2 × 400,000 = 800,000 rows, equal to 800,000 ÷ 120,000,000 = 0.67% of the table. The proportional time is 1,200 seconds × 0.67% = about 8 seconds, to which a fixed startup cost must be added. The move to incremental is justified, because 20 minutes far exceeds the 60-second threshold.
+
+</details>
+
+2. A `stg_` model and a 500,000-row model that rebuilds in 0.4 seconds: which materialization do you choose for each?
+
+<details>
+<summary>Show answer</summary>
+
+Staging stays `view`, because duplicating the raw storage isn't worthwhile. The 500,000-row model goes to `table`: recomputation costs 0.4 seconds, far below the 30-60 second threshold, and an incremental would only add state drift risk.
+
+</details>
+
+3. An order created 5 days ago goes from `pending` to `paid` today. The model has a 3-day lookback and `unique_key = order_id`. Does the updated status appear in the table?
+
+<details>
+<summary>Show answer</summary>
+
+No, because the window covers only the last 3 days and the order is 5 days old. The reread doesn't reach it and the row stays `pending`. Solutions: lengthen the lookback up to the maximum update delay you can tolerate, at least 5 days in this case, or filter on the source's last-modified date and not on the creation date.
+
+</details>
+
+4. How many rows does a development run with a 7-day guard read on 480,000 events a day, and what share does it represent of 900 million?
+
+<details>
+<summary>Show answer</summary>
+
+It reads 7 × 480,000 = 3,360,000 rows. The share is 3,360,000 ÷ 900,000,000 = 0.37%, that is about 270 times less data than the full recomputation.
+
+</details>

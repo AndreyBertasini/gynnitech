@@ -29,4 +29,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech module on advanced SQL for analysis: execution order, joins, window functions, cohorts, funnels, date spines, pivots, anomalies, tests and a case study.',
   },
+  'analytics-engineering': {
+    title: 'Analytics engineering with dbt',
+    description:
+      'Turn raw data into reliable, reusable and governed models with layering, tests, contracts, materializations, release discipline and activation.',
+    seoTitle: 'Analytics engineering with dbt | GinnyTech course',
+    seoDescription:
+      'GinnyTech module on analytics engineering with dbt: staging, marts, tests, contracts, incremental models, Git workflow, deployment, performance and Reverse ETL.',
+  },
 };
