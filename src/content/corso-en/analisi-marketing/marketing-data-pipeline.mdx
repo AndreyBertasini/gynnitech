@@ -1,0 +1,167 @@
+---
+enSlug: "marketing-data-pipeline"
+translationReviewed: true
+title: "Marketing data pipeline: end-to-end architecture"
+description: "Build a five-layer pipeline that carries spend, events and orders to decision marts, with spend normalized at the day's exchange rate, reconciliation within 2% and margin-corrected payback."
+module: "Module 6: Marketing analytics and martech"
+order: 20
+category: Technical
+headerImage: /course-headers/analisi-marketing-marketing-data-pipeline-ginnytech-ad.webp
+headerImageAlt: "Marketing data pipeline: end-to-end architecture - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 40 min
+learningObjectives:
+  - Design the five layers of the pipeline from raw ingestion to the economics and cohort marts, indicating the contract of each
+  - Normalize platform spend in different currencies at the day's exchange rate and verify reconciliation with a declared tolerance
+  - Compute the margin-corrected payback of two channels and reconcile spend, events and orders with freshness contracts
+prerequisites:
+  - analisi-marketing/analisi-end-to-end-utm
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+A reconstructed case with sample numbers: on Monday morning the performance lead of an online shop opens three dashboards and finds three truths. Meta reports 412 conversions for the week just closed, GA4 attributes 289 and the order backend invoices 247. Nobody read wrongly: each system measured a different stage of the same story, with its own windows, definitions and delays. Discussing which number is right occupies the first hour of the meeting and produces no budget decision.
+
+A data pipeline for marketing solves this problem structurally. It is the versioned system that carries spend, events and orders from the sources to the decision marts and declares, for each number, where it comes from, how fresh it is and with what limits it can be compared with others.
+
+> **Key idea:** marketing numbers do not coincide because they measure different objects. The pipeline does not force them to coincide: it makes them comparable by making explicit the definition, time zone, currency and age of each, with automatic reconciliation checks.
+
+## Why sources never match
+
+Competing versions of the same indicator are the norm and have four structural causes. The first is the fragmentation of sources, each with its own clock: Meta's interface can reverse conversions up to 28 days after the event, GA4 consolidates data with hours of delay and the payment provider settles refunds days later. The second is semantic divergence: "conversion" in Google Ads, in GA4 and in the backend are three legitimate definitions with three different totals. The third is fragmented identity, because the same person counts as three users in three systems. The fourth is the silent change of schemas: a `spend` field that becomes `ad_spend` breaks a join and inflates or halves totals without signaling errors.
+
+In the opening case the ratio between Meta's reported conversions and backend orders is 412 / 247 = 1.67, while for GA4 it is 289 / 247 = 1.17. Meta also counts view-throughs, that is conversions of those who saw an ad without clicking, while GA4 in last click mainly sees sessions with successful tracking. The difference between the three numbers measures how much a channel lives on already existing demand, and therefore has informational value, provided the three numbers coexist in the same data model.
+
+| Source | Typical data delay | What can change afterward |
+| --- | --- | --- |
+| Advertising platforms | spend in a few hours | conversions reversed up to 28 days |
+| GA4 | hours or a day | attributions recalculated, sampling |
+| Order backend | real time | cancellations and returns |
+| Payment provider | days | refunds and disputes |
+
+## The five layers of the pipeline
+
+Skipping a layer moves the problem further on, where it costs more. The five layers read from origin to use: ingestion, staging, intermediate, marts and activation.
+
+Ingestion keeps the original payload as it is, with the arrival date. When Meta reverses a conversion from three weeks earlier, only the raw data allows reconstructing what we knew and when we knew it. Staging renames, types and deduplicates without applying business logic. The intermediate layer unifies: a spend table with a single vocabulary, an identity table, a conversions table with the chosen definition. Marts are wide, denormalized tables, designed to answer in seconds without complex joins. Activation brings the results back to the channels through Reverse ETL, each destination with its own SLA: the dashboard tolerates six hours of delay, a retargeting audience worth a million euros a month does not.
+
+```mermaid
+flowchart LR
+    A["Sources (ads, GA4, orders, payments)"] --> B["1. Ingestion (raw payload)"]
+    B --> C["2. Staging (types and dedup)"]
+    C --> D["3. Intermediate (spend, identity, conversions)"]
+    D --> E["4. Marts (economics, cohorts, experiments)"]
+    E --> F["5. Activation (dashboards, Reverse ETL)"]
+    D --> G{"Reconciliation and freshness tests"}
+    G -->|"Out of tolerance"| H["Block publication and alert"]
+    G -->|"Within tolerance"| E
+```
+
+## Unified spend: currency, time zone and reconciliation
+
+The heart of the pipeline is the unified spend table. Google calls `cost` what Meta calls `spend` and TikTok `stat_cost`: normalization imposes a single dictionary. A company with accounts in euros, dollars and pounds cannot add native amounts. Each row is converted at the rate of the spend day, from a versioned exchange rate table, keeping both the original and the converted amount. That way an audit conducted six months later uses the rates of six months earlier and reproduces the same totals. The day is fixed in UTC to avoid the same spend falling on two different dates depending on the account's time zone.
+
+```sql
+-- Daily normalization of Meta spend in euros (BigQuery)
+SELECT
+  CAST(raw.date_start AS DATE) AS date_day,                         -- day fixed in UTC
+  raw.campaign_id,
+  SUM(CAST(raw.spend AS NUMERIC)) AS spend_usd,
+  SUM(CAST(raw.spend AS NUMERIC)) * ANY_VALUE(fx.rate_to_eur) AS spend_eur,   -- day's exchange rate
+  SUM(CAST(raw.inline_link_clicks AS INT64)) AS clicks,
+  'meta' AS platform
+FROM stg_meta_ads__insights AS raw
+LEFT JOIN seed_fx_rates AS fx
+  ON fx.date_day = CAST(raw.date_start AS DATE) AND fx.currency = 'USD'
+GROUP BY date_day, raw.campaign_id;
+```
+
+A worked example over a day. Meta spends 10,000 dollars with an exchange rate of 0.92 euros per dollar, so 10,000 × 0.92 = €9,200. Google spends €6,000 native and TikTok 2,000 pounds with a rate of 1.17, that is €2,340. Unified spend is 9,200 + 6,000 + 2,340 = €17,540. The reconciliation test compares the unified total per platform with the one declared by the platform in its own billing currency. For Meta the native total is €9,230, gap (9,230 − 9,200) / 9,230 = 0.33%, within the 2% tolerance. For Google the native total is €6,210 and ours is 6,000: the gap is 210 / 6,210 = 3.38%, beyond threshold. Publication of the mart is blocked and an alert goes out, because the probable defect is a missing campaign or an incomplete extraction.
+
+```sql
+-- Reconciliation: unified spend against native total, 2% tolerance
+WITH q AS (
+  SELECT date_day, platform,
+         SUM(spend_eur) AS unified_spend,
+         MAX(native_spend_eur) AS native_spend
+  FROM int_marketing_spend_daily
+  GROUP BY date_day, platform
+)
+SELECT *, ABS(unified_spend - native_spend) / NULLIF(native_spend, 0) AS gap_ratio
+FROM q
+WHERE ABS(unified_spend - native_spend) / NULLIF(native_spend, 0) > 0.02;   -- above threshold: investigate before publishing
+```
+
+## Declared identity and attribution
+
+Identity resolution answers the question of how many real people are behind the events. It is deterministic where a login exists and probabilistic, with declared observation windows, where it is missing. The match rate is the share of backend conversions that can be linked to a known click. If out of 247 orders we link 173, the rate is 173 / 247 = 70.0%. A shop with authenticated purchases easily exceeds 70%, a site without login can stop at 30%. Both values are acceptable, provided they are declared next to every estimate based on the link.
+
+Attribution answers which touch receives the credit. Every model is an accounting convention and the pipeline computes at least two in parallel, for example last click and position based, showing the gap. When two models agree on the value of a channel the conclusion is solid, when they diverge the channel deserves an experiment. Which model is the official one remains a human decision, documented and dated.
+
+## Freshness, reconciliation and observability
+
+Every final table carries a freshness contract: when the source shipped the data, when it was transformed and up to which day it is complete. The current day is always partial, yesterday consolidates at eight in the morning and the week-over-week comparison starts from data at least 72 hours old. Every morning a job reconciles three totals: unified spend against the native interfaces, web events against backend orders, backend orders against the payment provider. What falls outside tolerance blocks publication and generates an alert, not a silent number.
+
+The accrual date is the rule that holds together the numerator and denominator of ROAS. An order from March 3 attributed on March 5 belongs to March 3, and is divided by March 3's spend, not by that of the extraction day. With this rule a week's ROAS is recalculated when reversals arrive and does not stay frozen on a provisional value.
+
+## From data to decision: margin-corrected payback
+
+Marts are the point where the pipeline stops describing the past and steers the budget. Three tables cover most questions: the economics mart per channel, with CAC, ROAS and contribution margin per row, the cohort mart, with customer spend at 1, 3 and 12 months, and the experiments mart, with holdout, lift and interval. The metric that ties them is margin-corrected payback: `CAC / (monthly ARPU × contribution margin)`.
+
+Let us compare two channels. The first has a CPA of €25 and brings customers with average monthly revenue (ARPU) of €8 and a margin of 60%: payback is 25 / (8 × 0.60) = 25 / 4.8 = 5.2 months. The second has a CPA of €40, ARPU of €20 and a margin of 70%: 40 / (20 × 0.70) = 40 / 14 = 2.9 months. The more expensive channel returns the budget almost twice as fast. Ordering channels by CPA would have rewarded the first. When a new channel is opened or the mix changes markedly, payback must be completed with incrementality measured with holdouts or geo-experiments.
+
+Amazon closed 2023 with 46.9 billion dollars of advertising revenue, reported in February 2024, and advertisers and analysts compare those numbers with those of Google and Meta. At this scale reconciliation matters: different attribution windows, late reversals and refunds shift totals by millions between one report and another. To automate without hesitation are ingestion, normalization, tests and daily reconciliations. To keep human are the official attribution model, the payback threshold and the decision to scale a channel on a test.
+
+## Typical architecture mistakes
+
+### Throwing away raw data after transformation
+
+The symptom is the inability to explain why a number from three weeks ago has changed. The raw data is discarded to save space, but without it every reversal becomes an unexplainable discrepancy. The remedy is to keep the original payload with the arrival date, even on cheap storage.
+
+### Adding spend in different currencies or on different dates
+
+The symptom is a ROAS that changes by a few points when the reference exchange rate or the account's time zone changes. It happens because everything is converted at today's rate or the same spend is assigned to two different days. The remedy is the exchange rate table versioned by spend day, the UTC time zone and the reconciliation test above 2%.
+
+### Deciding the budget on platform CPA
+
+The symptom is a portfolio ordered by CPA that slides toward channels with low-profit customers. Platform CPA describes only the auction and not the value of the customers. The remedy is to decide on margin-corrected payback and by cohort, with a freshness contract displayed next to the number.
+
+## Check on the pipeline
+
+1. A platform reports €5,000 of spend and the unified table contains 4,880. With a 2% tolerance, is the mart published?
+
+<details>
+<summary>Show answer</summary>
+
+The gap is (5,000 − 4,880) / 5,000 = 2.4%, above 2%. The mart is not published: you investigate missing campaigns, time zone or incomplete extraction and rerun the check.
+
+</details>
+
+2. At which rate do you convert 3,000 pounds spent on March 12, if the March 12 rate is 1.16 and today's is 1.20?
+
+<details>
+<summary>Show answer</summary>
+
+You use the spend day's rate: 3,000 × 1.16 = €3,480. With today's rate we would get €3,600, a different value that would make an audit on past dates non-reproducible.
+
+</details>
+
+3. CAC €60, monthly ARPU €15, contribution margin 50%. What is the payback?
+
+<details>
+<summary>Show answer</summary>
+
+The monthly margin per customer is 15 × 0.50 = €7.50. The payback is 60 / 7.50 = 8 months. Without correction for margin it would seem 4 months, an error by a factor of two.
+
+</details>
+
+4. To which date does an order from March 3 attributed on March 5 belong, and why?
+
+<details>
+<summary>Show answer</summary>
+
+It belongs to March 3, the accrual date. The numerator and denominator of ROAS must refer to the same date, otherwise an order would be compared with the spend of a different day and the ratio would change with attribution delays.
+
+</details>
