@@ -77,4 +77,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Forecasting, uplift, churn propensity, bandits, Bayesian updating and model evaluation for more mature marketing decisions.',
   },
+  'direzioni-analitica': {
+    title: 'Analytics directions: roles and career',
+    description:
+      'Connects the technical modules to real roles, economic responsibilities and professional specialization choices.',
+    seoTitle: 'Analytics directions: roles and career | GinnyTech',
+    seoDescription:
+      'Analytics roles, function operating models, KPI trees, budgeting, executive storytelling and skill ladders for modern analytics.',
+  },
 };
