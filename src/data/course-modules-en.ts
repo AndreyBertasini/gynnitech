@@ -13,4 +13,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech module on AI for data work: analytical prompting, assisted EDA, SQL, data quality, data engineering, AutoML, leakage, drift, and ClickHouse with AI.',
   },
+  'agentic-ai-data-workflows': {
+    title: 'Agentic AI for data work',
+    description:
+      'Design agentic workflows for analytics and data engineering with tools, state, human approvals, guardrails, evals and cost control.',
+    seoTitle: 'Agentic AI for data work | GinnyTech course',
+    seoDescription:
+      'GinnyTech module on agentic AI for data work: tools, memory, handoff, agentic SQL and analysis, multi-agent design, observability, security and cost control.',
+  },
 };
