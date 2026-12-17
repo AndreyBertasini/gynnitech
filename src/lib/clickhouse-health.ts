@@ -62,31 +62,64 @@ export const parseRows = (text: string): { rows: Row[]; skipped: number } => {
   return { rows, skipped };
 };
 
-export const formatBytes = (bytes: number) => {
-  if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(2)} TB`;
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`;
+export const formatBytes = (bytes: number, lang: HealthLang = 'it') => {
+  const format = (value: number, maximumFractionDigits: number) =>
+    value.toLocaleString(lang === 'en' ? 'en-GB' : 'it-IT', { maximumFractionDigits });
+  if (bytes >= 1e12) return `${format(bytes / 1e12, 2)} TB`;
+  if (bytes >= 1e9) return `${format(bytes / 1e9, 2)} GB`;
+  if (bytes >= 1e6) return `${format(bytes / 1e6, 1)} MB`;
+  if (bytes >= 1e3) return `${format(bytes / 1e3, 1)} KB`;
   return `${bytes} B`;
 };
 
-const KNOWN_SECTIONS = ['parts', 'merges', 'mutations', 'queries'];
-const recognisedRows = (rows: Row[]) =>
-  rows.filter((r) => typeof r.section === 'string' && KNOWN_SECTIONS.includes(r.section as string));
+// JSONEachRow può serializzare i contatori UInt64 come stringhe decimali.
+const metric = (v: unknown) =>
+  (typeof v === 'number' || (typeof v === 'string' && /^\d+(?:\.\d+)?$/.test(v))) &&
+  Number.isFinite(Number(v)) && Number(v) >= 0;
+const identifier = (v: unknown) => typeof v === 'string' && v.trim().length > 0;
+const recognisedRows = (rows: Row[]) => rows.filter((r) => {
+  const has = (...fields: string[]) => fields.every((key) => metric(r[key]));
+  switch (r.section) {
+    case 'parts':
+      return identifier(r.database) && identifier(r.table) &&
+        has('parts', 'partitions', 'max_parts_per_partition', 'bytes_compressed', 'bytes_uncompressed');
+    case 'merges':
+      return has('running') && (has('max_elapsed_seconds') || (num(r.running) === 0 && r.max_elapsed_seconds === null));
+    case 'mutations':
+      return has('pending', 'failing') && (has('oldest_age_seconds') || (num(r.pending) === 0 && r.oldest_age_seconds === null));
+    case 'queries':
+      return (identifier(r.query_hash) || metric(r.query_hash)) &&
+        (r.sample == null || typeof r.sample === 'string') &&
+        has('executions', 'p95_ms', 'max_memory_bytes', 'total_read_rows', 'total_result_rows');
+    default:
+      return false;
+  }
+});
+
+export const inspectHealthInput = (text: string) => {
+  const parsed = parseRows(text);
+  const rows = recognisedRows(parsed.rows);
+  return {
+    rows,
+    sections: new Set(rows.map((row) => row.section)),
+    skipped: parsed.skipped + parsed.rows.length - rows.length,
+  };
+};
 
 /**
  * Vero se l'input contiene almeno una riga di una sezione nota: l'analisi ha lavorato su dati veri.
  * Un esito «nessuna anomalia» su dati riconosciuti è un'analisi riuscita; «nessun dato riconosciuto» no.
  * Solo un booleano, nulla del contenuto: serve a decidere se contare l'analisi come completata.
  */
-export const hasRecognisedData = (text: string): boolean => recognisedRows(parseRows(text).rows).length > 0;
+type HealthInput = string | ReturnType<typeof inspectHealthInput>;
+const readInput = (input: HealthInput) => typeof input === 'string' ? inspectHealthInput(input) : input;
+export const hasRecognisedData = (input: HealthInput): boolean => readInput(input).rows.length > 0;
 
-export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
+export const analyze = (input: HealthInput, lang: HealthLang = 'it'): Finding[] => {
   const L = (it: string, en: string) => (lang === 'en' ? en : it);
-  const { rows, skipped } = parseRows(text);
+  const { rows: recognised, skipped } = readInput(input);
   const out: Finding[] = [];
   const T = THRESHOLDS;
-  const recognised = recognisedRows(rows);
   const nf = lang === 'en' ? 'en-GB' : 'it-IT';
 
   if (recognised.length === 0) {
@@ -101,7 +134,7 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
         ),
         action: L(
           'Esegui le quattro query di clickhouse-health-check.sql e incolla l\'output completo.',
-          'Run the four queries in clickhouse-health-check.sql and paste the complete output.',
+          'Run the four queries in clickhouse-health-check.en.sql and paste the complete output.',
         ),
       },
     ];
@@ -110,10 +143,10 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
     out.push({
       severity: 'info',
       area: 'input',
-      title: L(`${skipped} righe ignorate`, `${skipped} lines ignored`),
+      title: L(`${skipped} ${skipped === 1 ? 'riga ignorata' : 'righe ignorate'}`, `${skipped} ${skipped === 1 ? 'line' : 'lines'} ignored`),
       detail: L(
-        'Alcune righe non erano JSON valido (intestazioni, messaggi del client, output troncato).',
-        'Some lines were not valid JSON (headers, client messages, truncated output).',
+        'Ho escluso le righe con JSON non valido, sezioni sconosciute o misure mancanti o non valide.',
+        'Some records contained invalid JSON, unknown sections or missing or invalid metrics.',
       ),
       action: L('Controlla di aver incollato l\'output in formato JSONEachRow.', 'Check that you pasted the output in JSONEachRow format.'),
     });
@@ -143,13 +176,15 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
       });
     }
     if (parts >= T.minPartsSmall && compressed / parts < T.smallPartBytes) {
+      const average = formatBytes(Math.round(compressed / parts), lang);
+      const limit = formatBytes(T.smallPartBytes, lang);
       out.push({
         severity: 'attenzione',
         area: 'parti',
-        title: L(`${name}: parti molto piccole (media ${formatBytes(Math.round(compressed / parts))})`, `${name}: very small parts (average ${formatBytes(Math.round(compressed / parts))})`),
+        title: L(`${name}: parti molto piccole (media ${average})`, `${name}: very small parts (average ${average})`),
         detail: L(
-          `${parts} parti attive con dimensione media compressa sotto ${formatBytes(T.smallPartBytes)}: tipico di molte insert di poche righe.`,
-          `${parts} active parts with an average compressed size below ${formatBytes(T.smallPartBytes)}: typical of many inserts of a few rows.`,
+          `${parts} parti attive con dimensione media compressa sotto ${limit}: tipico di molte insert di poche righe.`,
+          `${parts} active parts with an average compressed size below ${limit}: typical of many inserts of a few rows.`,
         ),
         action: L(
           'Aumenta la dimensione dei lotti di insert; valuta async_insert se i client non possono raggrupparle.',
@@ -173,12 +208,14 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
       });
     }
     if (compressed >= T.lowCompressionMinBytes && compressed > 0 && uncompressed / compressed < T.lowCompressionRatio) {
+      const ratio = (uncompressed / compressed).toLocaleString(nf, { maximumFractionDigits: 1 });
+      const size = formatBytes(compressed, lang);
       out.push({
         severity: 'attenzione',
         area: 'compressione',
         title: L(
-          `${name}: compressione bassa (${(uncompressed / compressed).toFixed(1)}x su ${formatBytes(compressed)})`,
-          `${name}: low compression (${(uncompressed / compressed).toFixed(1)}x on ${formatBytes(compressed)})`,
+          `${name}: compressione bassa (${ratio}× su ${size})`,
+          `${name}: low compression (${ratio}× on ${size})`,
         ),
         detail: L(
           'Una tabella grande che comprime poco spesso ha tipi troppo larghi, stringhe ripetute senza LowCardinality, o dati già compressi (per esempio JSON o blob).',
@@ -212,7 +249,7 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
       out.push({
         severity: 'critico',
         area: 'mutazioni',
-        title: L(`${num(r.failing)} mutazioni con errori`, `${num(r.failing)} failing ${num(r.failing) === 1 ? 'mutation' : 'mutations'}`),
+        title: L(`${num(r.failing)} ${num(r.failing) === 1 ? 'mutazione' : 'mutazioni'} con errori`, `${num(r.failing)} failing ${num(r.failing) === 1 ? 'mutation' : 'mutations'}`),
         detail: L(
           'Una mutazione che fallisce resta in coda e può bloccare quelle successive.',
           'A failing mutation stays in the queue and can block the ones after it.',
@@ -266,7 +303,7 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
       out.push({
         severity: 'attenzione',
         area: 'query',
-        title: L(`Query ${hash}: memoria massima ${formatBytes(mem)}`, `Query ${hash}: peak memory ${formatBytes(mem)}`),
+        title: L(`Query ${hash}: memoria massima ${formatBytes(mem, lang)}`, `Query ${hash}: peak memory ${formatBytes(mem, lang)}`),
         detail: L(
           `Possibili aggregazioni con cardinalità elevata o JOIN con il lato destro grande${sample}.`,
           `Possibly high-cardinality aggregations or JOINs with a large right-hand side${sample}.`,
@@ -277,7 +314,7 @@ export const analyze = (text: string, lang: HealthLang = 'it'): Finding[] => {
         ),
       });
     }
-    if (readRows / resultRows >= T.scanRatio && readRows > 0) {
+    if (num(r.total_result_rows) > 0 && readRows / resultRows >= T.scanRatio) {
       out.push({
         severity: 'info',
         area: 'query',
@@ -335,8 +372,12 @@ export const toMarkdownReport = (findings: Finding[], generatedOn: string, lang:
         '',
       ];
   const sev: Record<Severity, string> = en ? { critico: 'CRITICAL', attenzione: 'WARNING', info: 'INFO' } : { critico: 'CRITICO', attenzione: 'ATTENZIONE', info: 'INFO' };
+  // Nomi e frammenti di query devono restare testo anche nei lettori Markdown.
+  const plain = (value: string) => value.replace(/[\r\n]+/g, ' ')
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replace(/[\\`*_\[\]]/g, '\\$&');
   for (const f of findings) {
-    lines.push(`## [${sev[f.severity]}] ${f.title}`, '', f.detail, '', `${en ? 'Action' : 'Azione'}: ${f.action}`, '');
+    lines.push(`## [${sev[f.severity]}] ${plain(f.title)}`, '', plain(f.detail), '', `${en ? 'Action' : 'Azione'}: ${f.action}`, '');
   }
   return lines.join('\n');
 };

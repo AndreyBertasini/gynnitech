@@ -42,6 +42,12 @@ const dynamicSidebar = loadSidebar();
 export default defineConfig({
   output: 'static',
   site: 'https://ginnytech.it',
+  // L'italiano è alla radice. Senza questa configurazione Starlight considera /en/ un prefisso duplicato.
+  i18n: {
+    defaultLocale: 'it',
+    locales: ['it', 'en'],
+    routing: { prefixDefaultLocale: false },
+  },
   devToolbar: {
     enabled: false,
   },

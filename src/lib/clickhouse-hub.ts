@@ -165,8 +165,8 @@ export const CH_PAGES: ChPage[] = [
     title: 'ClickHouse Health Check gratuito (locale)',
     description:
       'Script SQL read-only e analisi nel browser per diagnosticare un cluster ClickHouse: parti, merge, compressione, query lente. Nessun dato lascia il tuo computer.',
-    h1: 'ClickHouse Health Check gratuito',
-    dateModified: '2026-12-15',
+    h1: 'Health check ClickHouse',
+    dateModified: '2026-12-17',
     kind: 'tool',
   },
   {
@@ -176,8 +176,8 @@ export const CH_PAGES: ChPage[] = [
     title: 'Costi ClickHouse: calcolatore con ipotesi esplicite',
     description:
       'Calcolatore dei costi ClickHouse con ipotesi esplicite e intervalli di incertezza: volume, compressione, repliche, storage e calcolo, scenari cloud e self-hosted.',
-    h1: 'Quanto costa ClickHouse: calcolatore con ipotesi esplicite',
-    dateModified: '2026-12-15',
+    h1: 'Calcolatore dei costi ClickHouse',
+    dateModified: '2026-12-17',
     kind: 'tool',
   },
   {
@@ -187,8 +187,8 @@ export const CH_PAGES: ChPage[] = [
     title: 'Benchmark ClickHouse riproducibili | GinnyTech',
     description:
       'Benchmark ClickHouse riproducibili: dati sintetici, SQL, versione e hardware dichiarati, risultati misurati. Cosa dimostra l\'ordinamento e cosa non dimostra.',
-    h1: 'Benchmark ClickHouse riproducibili',
-    dateModified: '2026-12-15',
+    h1: 'Benchmark ClickHouse',
+    dateModified: '2026-12-17',
     kind: 'tool',
   },
   {
@@ -211,18 +211,33 @@ export const chPage = (path: string): ChPage => {
   return page;
 };
 
-/** Articoli del blog che formano la «guida» ClickHouse (slug → titolo breve), in ordine di lettura. */
-export const CH_GUIDE_POSTS: Array<{ slug: string; label: string }> = [
-  { slug: 'cose-clickhouse-quando-usarlo', label: 'Cos\'è ClickHouse e quando usarlo' },
-  { slug: 'clickhouse-vs-postgresql', label: 'ClickHouse vs PostgreSQL per l\'analytics' },
-  { slug: 'mergetree-motori-tabelle-clickhouse', label: 'MergeTree e motori delle tabelle' },
-  { slug: 'order-by-primary-key-partizionamento-clickhouse', label: 'ORDER BY, primary key e partizionamento' },
-  { slug: 'materialized-views-clickhouse-real-time-analytics', label: 'Materialized Views e real-time analytics' },
-  { slug: 'ottimizzare-query-clickhouse', label: 'Come ottimizzare le query' },
-  { slug: 'errori-comuni-implementazioni-clickhouse', label: 'Errori comuni nelle implementazioni' },
-  { slug: 'migrare-da-postgresql-a-clickhouse', label: 'Migrare da PostgreSQL a ClickHouse' },
-  { slug: 'implementare-clickhouse-in-azienda', label: 'Implementare ClickHouse in azienda' },
-  { slug: 'clickhouse-marketing-analytics', label: 'ClickHouse per il marketing analytics' },
+/** Le chiavi sono gli slug italiani. Per gli URL inglesi usiamo la traduzione pubblicata. */
+export const CH_GUIDE_GROUPS = [
+  {
+    it: 'Valutare ClickHouse', en: 'Decide if ClickHouse fits',
+    posts: [
+      { slug: 'cose-clickhouse-quando-usarlo', it: 'Quando usare ClickHouse', en: 'When to use ClickHouse' },
+      { slug: 'clickhouse-vs-postgresql', it: 'ClickHouse o PostgreSQL per le analisi', en: 'ClickHouse vs PostgreSQL for analytics' },
+      { slug: 'clickhouse-marketing-analytics', it: 'Analizzare i dati di marketing', en: 'Analyse marketing data' },
+    ],
+  },
+  {
+    it: 'Portare i report in produzione', en: 'Move reports into production',
+    posts: [
+      { slug: 'implementare-clickhouse-in-azienda', it: 'Implementare ClickHouse in azienda', en: 'Roll out ClickHouse at work' },
+      { slug: 'migrare-da-postgresql-a-clickhouse', it: 'Migrare i dati da PostgreSQL', en: 'Migrate data from PostgreSQL' },
+      { slug: 'errori-comuni-implementazioni-clickhouse', it: 'Evitare gli errori più comuni', en: 'Avoid common implementation mistakes' },
+    ],
+  },
+  {
+    it: 'Ridurre i tempi di risposta', en: 'Speed up slow queries',
+    posts: [
+      { slug: 'ottimizzare-query-clickhouse', it: 'Individuare le query lente', en: 'Find slow queries' },
+      { slug: 'order-by-primary-key-partizionamento-clickhouse', it: 'Scegliere ORDER BY e chiave primaria', en: 'Choose a sort order and primary key' },
+      { slug: 'mergetree-motori-tabelle-clickhouse', it: 'Scegliere il motore MergeTree', en: 'Choose a MergeTree engine' },
+      { slug: 'materialized-views-clickhouse-real-time-analytics', it: 'Precalcolare i risultati con le viste materializzate', en: 'Precompute results with materialized views' },
+    ],
+  },
 ];
 
 /** Briciole di pane di una pagina del polo (usate da ChLayout e ChHero). */

@@ -90,22 +90,22 @@ describe('aggancio degli eventi alle pagine', () => {
     expect(source).not.toMatch(/note\.slice\(/);
   });
 
-  it('health-check.astro marca il download dello script SQL', () => {
-    const source = read('src/pages/clickhouse/health-check.astro');
+  it('HealthCheck.astro marca il download dello script SQL', () => {
+    const source = read('src/components/clickhouse/HealthCheck.astro');
     expect(source).toContain('data-track-event="report_downloaded"');
     expect(source).toContain('data-track-file="health-check-sql"');
   });
 
-  it('health-check.astro: source vale solo input o esempio', () => {
-    const source = read('src/pages/clickhouse/health-check.astro');
+  it('HealthCheck.astro: source vale solo input o esempio', () => {
+    const source = read('src/components/clickhouse/HealthCheck.astro');
     expect(source).toMatch(/source:\s*'input'\s*\|\s*'esempio'/);
     expect(source).toContain("source = 'esempio'");
     expect(source).toContain("source = 'input'");
     expect(source).toContain("file: 'health-check-md'");
   });
 
-  it('health-check.astro: health_check_completed solo se i dati sono riconosciuti e una volta per visita', () => {
-    const source = read('src/pages/clickhouse/health-check.astro');
+  it('HealthCheck.astro: health_check_completed solo se i dati sono riconosciuti e una volta per visita', () => {
+    const source = read('src/components/clickhouse/HealthCheck.astro');
     expect(source).toContain('hasRecognisedData(');
     expect(source).not.toMatch(/last\.length\s*>\s*0/);
     // Un solo punto emette health_check_completed e sta dietro al flag «una volta» e al controllo dei dati.
@@ -120,8 +120,8 @@ describe('aggancio degli eventi alle pagine', () => {
 });
 
 describe.each([
-  'src/pages/clickhouse/health-check.astro',
-  'src/pages/clickhouse/costi.astro',
+  'src/components/clickhouse/HealthCheck.astro',
+  'src/components/clickhouse/CostCalculator.astro',
   'src/components/clickhouse/ChContactForm.astro',
 ])('parametri degli eventi in %s: mai input dell\'utente', (file) => {
   const source = read(file);

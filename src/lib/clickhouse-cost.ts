@@ -55,6 +55,7 @@ export type CostResult = {
   selfHostedYear1: Record<Scenario, number>;
   /** Nodi necessari al mese 12 per scenario. */
   selfNodesMonth12: Record<Scenario, number>;
+  monthlyCosts: { cloud: Record<Scenario, number>; self: Record<Scenario, number> }[];
   migrationOneOff: number;
   assumptions: string[];
 };
@@ -81,14 +82,16 @@ export const estimate = (raw: CostInputs, lang: 'it' | 'en' = 'it'): CostResult 
   const g = 1 + (Number.isFinite(i.monthlyGrowthPct) ? i.monthlyGrowthPct : 0) / 100;
 
   const months: MonthRow[] = [];
-  let accumulated = i.initialRawGb;
+  // Ogni mese ha 30 giorni. I dati iniziali entrano il giorno zero.
+  // Sommiamo solo i giorni ancora in retention al rispettivo ritmo di ingresso.
   for (let m = 1; m <= 12; m += 1) {
-    const daily = i.rawGbPerDay * g ** (m - 1);
-    accumulated += daily * 30;
-    // Con retention attiva il volume non supera la finestra mantenuta.
-    const window = daily * i.retentionDays;
-    // Con retention i dati più vecchi della finestra scadono, anche quelli presenti all'avvio.
-    const storedRawGb = i.retentionDays > 0 ? Math.min(accumulated, window) : accumulated;
+    const end = m * 30;
+    const start = i.retentionDays ? end - i.retentionDays : -1;
+    let storedRawGb = start < 0 ? i.initialRawGb : 0;
+    for (let k = 0; k < m; k++) {
+      const days = Math.min(30, Math.max(0, (k + 1) * 30 - start));
+      storedRawGb += days * i.rawGbPerDay * g ** k;
+    }
     const storedCompressedTb = Object.fromEntries(
       SCENARIOS.map((s) => [s, (storedRawGb / i.compression[s] / 1000) * i.storageCopies]),
     ) as Record<Scenario, number>;
@@ -106,17 +109,24 @@ export const estimate = (raw: CostInputs, lang: 'it' | 'en' = 'it'): CostResult 
   const cloudMonth = (m: MonthRow, s: Scenario) => m.storedCompressedTb[s] * nn(i.storagePricePerTbMonth) + computeCloud;
   const selfMonth = (m: MonthRow, s: Scenario) => nodesFor(m, s) * nn(i.selfNodeMonthlyCost) + opsMonthly;
 
-  const sum = (f: (m: MonthRow, s: Scenario) => number) =>
-    Object.fromEntries(SCENARIOS.map((s) => [s, months.reduce((acc, m) => acc + f(m, s), 0)])) as Record<Scenario, number>;
-  const last = months[months.length - 1];
+  const byScenario = (f: (s: Scenario) => number) =>
+    Object.fromEntries(SCENARIOS.map((s) => [s, f(s)])) as Record<Scenario, number>;
+  const monthlyCosts = months.map((m) => ({
+    cloud: byScenario((s) => cloudMonth(m, s)),
+    self: byScenario((s) => selfMonth(m, s)),
+  }));
+  const sum = (key: 'cloud' | 'self') =>
+    byScenario(s => monthlyCosts.reduce((acc, m) => acc + m[key][s], 0));
+  const last = monthlyCosts[monthlyCosts.length - 1];
 
   return {
     months,
-    cloudMonth12: Object.fromEntries(SCENARIOS.map((s) => [s, cloudMonth(last, s)])) as Record<Scenario, number>,
-    selfHostedMonth12: Object.fromEntries(SCENARIOS.map((s) => [s, selfMonth(last, s)])) as Record<Scenario, number>,
-    cloudYear1: sum(cloudMonth),
-    selfHostedYear1: sum(selfMonth),
-    selfNodesMonth12: Object.fromEntries(SCENARIOS.map((s) => [s, nodesFor(last, s)])) as Record<Scenario, number>,
+    monthlyCosts,
+    cloudMonth12: last.cloud,
+    selfHostedMonth12: last.self,
+    cloudYear1: sum('cloud'),
+    selfHostedYear1: sum('self'),
+    selfNodesMonth12: byScenario(s => nodesFor(months[months.length - 1], s)),
     migrationOneOff: nn(i.migrationPersonDays) * nn(i.migrationDayRate),
     assumptions: en
       ? [

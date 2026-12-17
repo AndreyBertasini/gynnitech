@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { analyze, hasRecognisedData, parseRows } from '../src/lib/clickhouse-health';
+import { analyze, hasRecognisedData, parseRows, toMarkdownReport } from '../src/lib/clickhouse-health';
 
 const j = (o: object) => JSON.stringify(o);
 
@@ -95,4 +95,34 @@ describe('clickhouse health check: dati riconosciuti (analisi riuscita)', () => 
       expect(hasRecognisedData(text), JSON.stringify(text)).toBe(!failed);
     }
   });
+});
+
+describe('validazione delle misure JSONEachRow', () => {
+  it.each([
+    { section: 'parts' },
+    { section: 'merges', running: true, max_elapsed_seconds: 30 },
+    { section: 'mutations', pending: 1, failing: -1, oldest_age_seconds: 0 },
+    { section: 'queries', query_hash: '123', p95_ms: 'abc' },
+  ])('scarta una riga incompleta o non numerica %j', (row) => {
+    expect(hasRecognisedData(j(row))).toBe(false);
+    expect(analyze(j(row))[0].title).toMatch(/Nessun dato/);
+  });
+  it('accetta contatori come stringhe e segnala righe non analizzate', () => {
+    const text = '{"section":"merges","running":"1","max_elapsed_seconds":3601}\n{}\n{"section":"parts"}';
+    expect(analyze(text).map(f => f.title)).toEqual(['Merge in corso da 60 minuti', '2 righe ignorate']);
+  });
+  it('non inventa un rapporto se la query restituisce zero righe', () => {
+    const text = j({section:'queries',query_hash:'123',executions:1,p95_ms:5,max_memory_bytes:10,total_read_rows:1e8,total_result_rows:0});
+    expect(analyze(text)[0].title).toMatch(/Nessuna anomalia/);
+  });
+});
+
+it('localizza le misure e il report senza cambiare la diagnosi', () => {
+  const data = j({ section: 'parts', database: 'shop', table: 'events', parts: 1, partitions: 1,
+    max_parts_per_partition: 1, bytes_compressed: 1.5e9, bytes_uncompressed: 2.25e9 });
+  const it = analyze(data, 'it');
+  const en = analyze(data, 'en');
+  expect(en[0].severity).toBe(it[0].severity);
+  expect(toMarkdownReport(it, '17/12/2026', 'it')).toContain('1,5× su 1,5 GB');
+  expect(toMarkdownReport(en, '17/12/2026', 'en')).toContain('1.5× on 1.5 GB');
 });

@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { HamburgerMenuIcon, Cross2Icon } from '@radix-ui/react-icons';
 import LanguageSwitcher from './LanguageSwitcher';
 import { SearchWidget } from './ui/SearchWidget';
-import { LINKEDIN_URL } from '../consts';
 import { currentSiteLanguage, localizedPath, type SiteLanguage } from '../utils/language';
 
 // `articlesHref`: le pagine EN senza blog inglese pubblicato puntano agli articoli italiani.
@@ -15,14 +14,14 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
   const copy = language === 'en'
     ? {
         articles: 'Articles',
-        about: 'About',
+        about: 'The course',
         profile: 'About me',
         closeMenu: 'Close menu',
         openMenu: 'Open menu',
       }
     : {
         articles: 'Articoli',
-        about: 'Informazioni',
+        about: 'Il corso',
         profile: 'Chi sono',
         closeMenu: 'Chiudi menu',
         openMenu: 'Apri menu',
@@ -54,7 +53,7 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
           <a href={localHref('/')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">Home</a>
           <a href={articlesHref ?? localHref('/blog')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.articles}</a>
           <a href={localHref('/perche-questo-corso')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.about}</a>
-          {language === 'it' && <a href="/clickhouse/" className="text-sm font-medium text-slate-300 hover:text-white transition-colors">ClickHouse</a>}
+          <a href={localHref('/clickhouse/')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">ClickHouse</a>
           <a href={localHref('/about')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.profile}</a>
           <SearchWidget language={language} />
         </div>
@@ -71,6 +70,8 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
           <button
             className="text-white p-2"
             onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+            aria-controls="mobile-navigation"
+            aria-expanded={isMobileMenuOpen}
             aria-label={isMobileMenuOpen ? copy.closeMenu : copy.openMenu}
           >
             {isMobileMenuOpen ? <Cross2Icon /> : <HamburgerMenuIcon />}
@@ -80,6 +81,8 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
 
       {/* Mobile Menu */}
       <div
+        id="mobile-navigation"
+        inert={!isMobileMenuOpen}
         ref={menuRef}
         className="md:hidden bg-brand-dark border-b border-glass-border overflow-hidden transition-[max-height,opacity] duration-300 ease-in-out"
         style={{
@@ -92,7 +95,7 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
           <a href={localHref('/')} className="text-slate-300 hover:text-white font-medium">Home</a>
           <a href={articlesHref ?? localHref('/blog')} className="text-slate-300 hover:text-white font-medium">{copy.articles}</a>
           <a href={localHref('/perche-questo-corso')} className="text-slate-300 hover:text-white font-medium">{copy.about}</a>
-          {language === 'it' && <a href="/clickhouse/" className="text-slate-300 hover:text-white font-medium">ClickHouse</a>}
+          <a href={localHref('/clickhouse/')} className="text-slate-300 hover:text-white font-medium">ClickHouse</a>
           <a href={localHref('/about')} className="text-slate-300 hover:text-white font-medium">{copy.profile}</a>
         </div>
       </div>

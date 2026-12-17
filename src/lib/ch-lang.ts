@@ -84,18 +84,18 @@ const enPage = (
   h1: string,
   kind: ChPage['kind'],
   faq?: ChFaq[],
-): ChPage => ({ path, source, label, title, description, h1, dateModified: day, kind, ...(faq ? { faq } : {}) });
+): ChPage => ({ path, source, label, title, description, h1, dateModified: kind === 'hub' || kind === 'tool' ? '2026-12-17' : day, kind, ...(faq ? { faq } : {}) });
 
-/** Pagine inglesi del polo ClickHouse (oltre alla landing). Gli strumenti interattivi restano solo in italiano. */
+/** Pagine inglesi del polo ClickHouse (oltre alla landing). */
 export const CH_EN_PAGES: ChPage[] = [
   CH_LANDING_EN,
   enPage(
     CH_HUB_EN_PATH,
     'src/pages/en/clickhouse/index.astro',
     'ClickHouse',
-    'ClickHouse: services, guides and tools | GinnyTech',
-    'GinnyTech ClickHouse hub: consulting services, technical guides with runnable SQL, a free health check, a cost calculator and reproducible benchmarks.',
-    'ClickHouse: services, guides and free tools',
+    'ClickHouse in production | Guides and tools by GinnyTech',
+    'Check your ClickHouse cluster, estimate costs and compare queries on 10 million rows. SQL guides and help with migrations from PostgreSQL.',
+    'ClickHouse in production.',
     'hub',
   ),
   enPage(
@@ -147,18 +147,18 @@ export const CH_EN_PAGES: ChPage[] = [
     '/en/clickhouse/health-check/',
     'src/pages/en/clickhouse/health-check.astro',
     'Health check',
-    'Free ClickHouse Health Check (local)',
+    'Free ClickHouse health check | GinnyTech',
     'Read-only SQL scripts and in-browser analysis to diagnose a ClickHouse cluster: parts, merges, compression, slow queries. No data leaves your computer.',
-    'Free ClickHouse Health Check',
+    'ClickHouse health check',
     'tool',
   ),
   enPage(
     '/en/clickhouse/cost-calculator/',
     'src/pages/en/clickhouse/cost-calculator.astro',
     'Costs',
-    'ClickHouse costs: calculator with explicit assumptions',
+    'ClickHouse cost calculator for cloud and self-hosted setups',
     'ClickHouse cost calculator with explicit assumptions and uncertainty ranges: volume, compression, replicas, storage and compute, Cloud and self-hosted scenarios.',
-    'How much does ClickHouse cost: a calculator with explicit assumptions',
+    'ClickHouse cost calculator',
     'tool',
   ),
   enPage(
@@ -167,7 +167,7 @@ export const CH_EN_PAGES: ChPage[] = [
     'Benchmark',
     'Reproducible ClickHouse benchmarks | GinnyTech',
     'Reproducible ClickHouse benchmarks: synthetic data, declared SQL, version and hardware, measured results. What the ordering proves and what it does not.',
-    'Reproducible ClickHouse benchmarks',
+    'ClickHouse benchmark',
     'tool',
   ),
   enPage(
@@ -262,8 +262,8 @@ export const chUi = {
     ctaMailSubject: 'ClickHouse consulting request',
     ctaMail: (email: string) => `Write to ${email}`,
     ctaSmallBefore: 'Requests arrive by email or through the TidyCal booking calendar: the site does not collect data in forms. See the',
-    privacy: 'privacy policy (Italian)',
-    privacyHref: '/privacy/',
+    privacy: 'privacy policy',
+    privacyHref: '/en/privacy/',
     authorAria: 'Author',
     authorTitle: 'Who writes',
     authorAbout: 'Full profile in',
@@ -274,7 +274,7 @@ export const chUi = {
   },
 } as const;
 
-/** Link «Continua con ClickHouse» della versione inglese: pagine tradotte e strumenti ancora solo italiani. */
+/** Link «Continua con ClickHouse» della versione inglese: pagine e strumenti tradotti. */
 export const chRelatedEn: Array<{ path: string; label: string }> = [
   { path: CH_LANDING_EN_PATH, label: 'ClickHouse consulting' },
   { path: CH_HUB_EN_PATH, label: 'ClickHouse hub: guides and tools' },
