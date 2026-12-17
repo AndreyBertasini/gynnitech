@@ -93,9 +93,9 @@ export const CH_EN_PAGES: ChPage[] = [
     CH_HUB_EN_PATH,
     'src/pages/en/clickhouse/index.astro',
     'ClickHouse',
-    'ClickHouse in production | Guides and tools by GinnyTech',
+    'ClickHouse Italia | Guides and tools by GinnyTech',
     'Check your ClickHouse cluster, estimate costs and compare queries on 10 million rows. SQL guides and help with migrations from PostgreSQL.',
-    'ClickHouse in production.',
+    'ClickHouse Italia',
     'hub',
   ),
   enPage(
