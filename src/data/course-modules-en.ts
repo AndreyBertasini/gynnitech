@@ -85,4 +85,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Analytics roles, function operating models, KPI trees, budgeting, executive storytelling and skill ladders for modern analytics.',
   },
+  's3-data-lake': {
+    title: 'Data lake and lakehouse on S3',
+    description:
+      'Moves from buckets with files to a readable, governed data lake compatible with modern lakehouse patterns.',
+    seoTitle: 'Data lake and lakehouse on S3 | GinnyTech',
+    seoDescription:
+      'Object storage, Parquet, schema evolution, modern table formats, governance and cost optimization for professional lakehouses.',
+  },
 };

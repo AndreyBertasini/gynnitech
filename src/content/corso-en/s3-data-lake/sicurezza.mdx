@@ -1,0 +1,247 @@
+---
+enSlug: "data-lake-security-and-access-control"
+translationReviewed: true
+title: "Security and access control on the data lake"
+description: >-
+  Protect an S3 data lake with temporary roles per prefix, bucket policies with explicit Deny, SSE-KMS encryption with Bucket Key and CloudTrail Data Events auditing, with the cost of each measure.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 8
+category: Technical
+headerImage: /course-headers/s3-data-lake-sicurezza-ginnytech-ad-v3.webp
+headerImageAlt: "Security and access control on the data lake - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 40 min
+learningObjectives:
+  - Write a role policy limited to a single prefix and a single action, and a bucket policy with Deny on non-TLS traffic and outside the VPC endpoint
+  - Calculate the cost of KMS calls with and without S3 Bucket Key and the cost of CloudTrail Data Events
+  - Enable Block Public Access, SSE-KMS encryption and Data Events logging on a bucket from the command line
+  - Query CloudTrail logs with Athena to find static IAM keys, denied accesses and anomalous reads
+prerequisites:
+  - s3-data-lake/performance-s3
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A developer creates an IAM user for an external pipeline and, to be quick, assigns it `AmazonS3FullAccess`. The static keys end up in a `.env` file that by mistake is committed to a repository visible to external vendors. The bucket never had CloudTrail Data Events enabled, to save a few dollars. When the exposed key is discovered, three weeks later, nobody can say whether the 40 TB of customer records were downloaded. This is a constructed scenario with example numbers, but its pattern is that of many real incidents on data lakes.
+
+## A static key on Git and no log to know what left
+
+The company data lake contains contracts, invoices and user profiles in three buckets. The investigation after the incident finds three weaknesses.
+
+The first concerns identity. The job used a long-lived user key with `Action: "s3:*"` and `Resource: "*"`: whoever held it could read and delete every bucket of the account from any IP address. A temporary role limited to `raw/partner_x/*` would have contained the damage to a single folder.
+
+The second concerns network and encryption. The bucket accepted connections from the Internet and used `SSE-S3` encryption, which decrypts automatically for anyone with the `s3:GetObject` permission. With a dedicated KMS key, `kms:Decrypt` would also be needed, a second independent permission.
+
+The third concerns the trail. CloudTrail records by default the Management Events, such as `CreateBucket` and `PutBucketPolicy`, but not the Data Events (`GetObject`, `PutObject`, `DeleteObject`). Faced with the auditor's question about which files were downloaded with that key, the logs are empty, and the company must treat the event as a potential personal data breach. To give an order of magnitude of the impact, 40 TB going out to the Internet at USD 0.09 per GB (indicative list price) would be 40,000 × 0.09 = USD 3,600 of transfer alone, a small cost compared with the legal and reputational one.
+
+> **Key idea:** the security of a data lake is a layered defense in which each layer must fail on its own, so an overly broad permission in one place must not be enough to read the data.
+
+## Four concentric barriers
+
+The measures are arranged in four circles, from the outside toward the data.
+
+```mermaid
+flowchart TD
+    A["Perimeter: Block Public Access and VPC endpoint"] --> B["Identity: temporary roles per prefix"]
+    B --> C["Encryption: SSE-KMS with separate Key Policy"]
+    C --> D["Audit: CloudTrail Data Events and periodic review"]
+    D --> E["Data in the bucket"]
+```
+
+The perimeter consists of blocking public access at account level and a bucket policy with explicit `Deny` statements. On S3 an explicit `Deny` always prevails over any `Allow`: even an administrator who by mistake assigns an overly broad permission does not override a denial rule written on the bucket.
+
+Identity is based on temporary credentials. Applications on Kubernetes or EC2 receive roles through IAM Roles for Service Accounts or instance profiles, continuous integration pipelines use OIDC federation, and tokens expire in one hour at most. No human and no job must hold a pair of static keys.
+
+Encryption with `SSE-KMS` adds the second lock. Revoking the grant on a key makes the objects encrypted with it unreadable, even when the S3 policy stays open. The audit closes the circle: without a record of the Data Events there is no way to answer who read what.
+
+## Temporary roles with least privilege
+
+The data producer's role must be able only to write into its own prefix. The policy below grants `s3:PutObject` on `raw/partner_x/*` and nothing else, so it allows neither reading other prefixes nor deleting:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "WriteOnlyPartnerXPrefix",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-lake-prod/raw/partner_x/*"
+    },
+    {
+      "Sid": "UseKmsKeyRaw",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Encrypt"],
+      "Resource": "arn:aws:kms:eu-central-1:123456789012:key/aaaa-bbbb-cccc"
+    }
+  ]
+}
+```
+
+The transformation job has a distinct policy: it reads `raw/` and writes `curated/`. Analysts have no direct access to S3 and go through the column and table permissions of Lake Formation or the query engine, so the control sits in a single place. Separation by role and by prefix has a practical effect: if the `partner_x` key is compromised, the attacker can only add files to one folder, which is damage that can be detected and cleaned up.
+
+## Bucket policy with explicit Deny
+
+The bucket policy imposes three rules that apply to everyone, whatever their role. The first rejects unencrypted traffic, the second rejects access from outside the authorized VPC endpoint, the third rejects writes without KMS encryption:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyNonTlsTraffic",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::acme-lake-prod", "arn:aws:s3:::acme-lake-prod/*"],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    },
+    {
+      "Sid": "DenyOutsideVpcEndpoint",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::acme-lake-prod", "arn:aws:s3:::acme-lake-prod/*"],
+      "Condition": {
+        "StringNotEquals": { "aws:SourceVpce": "vpce-0123456789abcdef0" },
+        "ArnNotLike": { "aws:PrincipalArn": "arn:aws:iam::123456789012:role/BreakGlassAdmin" }
+      }
+    },
+    {
+      "Sid": "DenyWriteWithoutKms",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-lake-prod/*",
+      "Condition": {
+        "StringNotEquals": { "s3:x-amz-server-side-encryption": "aws:kms" }
+      }
+    }
+  ]
+}
+```
+
+The second rule contains an exception for an emergency role, indispensable: without it an error in the VPC endpoint condition would block the administrators too, and the bucket would no longer be manageable. The emergency role must be protected with multi-factor authentication and monitored, because every use of it must trigger an alarm.
+
+Three bucket settings complete the perimeter and are enabled from the command line:
+
+```bash
+# Block public access at account level
+aws s3control put-public-access-block \
+  --account-id 123456789012 \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+# Legacy ACLs disabled: every object belongs to the bucket owner
+aws s3api put-bucket-ownership-controls \
+  --bucket acme-lake-prod \
+  --ownership-controls 'Rules=[{ObjectOwnership=BucketOwnerEnforced}]'
+
+# Default SSE-KMS encryption with S3 Bucket Key enabled
+aws s3api put-bucket-encryption \
+  --bucket acme-lake-prod \
+  --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"arn:aws:kms:eu-central-1:123456789012:key/aaaa-bbbb-cccc"},"BucketKeyEnabled":true}]}'
+```
+
+## SSE-S3 or SSE-KMS and the cost of KMS calls
+
+`SSE-S3` encrypts objects with keys managed by S3, at no additional cost and without a separate key policy. `SSE-KMS` uses a key in AWS Key Management Service, with an independent Key Policy, a usage log in CloudTrail and the possibility of immediate revocation. The security difference is concrete: with `SSE-S3` a role with `s3:GetObject` reads in clear; with `SSE-KMS` the same role receives `AccessDenied` if it does not appear in the Key Policy.
+
+The price to pay is the KMS calls. A worked numerical example, with an indicative rate of USD 0.03 per 10,000 requests (check the price list of your region):
+
+1. Volume: a bucket receives 100 million requests per month between `PUT` and `GET` on encrypted objects.
+2. Without Bucket Key every request calls KMS: 100,000,000 / 10,000 = 10,000 blocks of 10,000 requests, so 10,000 × 0.03 = USD 300 per month.
+3. With the S3 Bucket Key, S3 generates a temporary bucket-level key and reduces the calls to KMS by about 99%: 1,000,000 calls remain, that is 100 blocks, so 100 × 0.03 = USD 3 per month.
+4. Savings: 300 − 3 = USD 297 per month, with the same Key Policy and audit.
+
+Besides cost, there is a requests-per-second quota per KMS key, which in highly parallel pipelines is reached before the cost is: the Bucket Key moves this limit away too. The `raw` and `curated` zones with personal or financial data deserve `SSE-KMS`; non-sensitive technical log buckets can stay on `SSE-S3`.
+
+## Audit with CloudTrail Data Events
+
+Data Events are enabled per bucket with advanced selectors, so logging is limited to the critical buckets only and cost is contained:
+
+```bash
+# Logs GetObject, PutObject and DeleteObject only on the production bucket
+aws cloudtrail put-event-selectors \
+  --trail-name lake-audit \
+  --advanced-event-selectors '[{"Name":"S3 data events lake prod","FieldSelectors":[{"Field":"eventCategory","Equals":["Data"]},{"Field":"resources.type","Equals":["AWS::S3::Object"]},{"Field":"resources.ARN","StartsWith":["arn:aws:s3:::acme-lake-prod/"]}]}]'
+```
+
+The cost is estimated in advance. With an indicative rate of USD 0.10 per 100,000 data events and 50 million operations per month on the bucket, the calculation is 50,000,000 / 100,000 = 500 blocks, so 500 × 0.10 = USD 50 per month. It is a negligible figure next to the value of the data it protects, and in fact saving it is the mistake that opens the initial scenario.
+
+Once the logs are on S3, an Athena table on the CloudTrail files allows searching for anomalies. The following query isolates, in the last hour, the accesses with `IAMUser` identity (static keys) and the roles with many denials:
+
+```sql
+-- Athena on CloudTrail table: static keys and AccessDenied spikes in the last hour
+SELECT
+    useridentity.arn                 AS principal_arn,
+    useridentity.type                AS identity_type,
+    sourceipaddress                  AS source_ip,
+    count_if(errorcode IN ('AccessDenied', 'AllAccessDisabled')) AS denied_attempts,
+    count_if(eventname = 'GetObject' AND errorcode IS NULL)      AS successful_reads,
+    count(DISTINCT requestparameters['key'])                     AS distinct_objects
+FROM cloudtrail_logs
+WHERE eventsource = 's3.amazonaws.com'
+  AND from_iso8601_timestamp(eventtime) > current_timestamp - INTERVAL '1' HOUR
+GROUP BY useridentity.arn, useridentity.type, sourceipaddress
+HAVING useridentity.type = 'IAMUser'
+    OR count_if(errorcode IN ('AccessDenied', 'AllAccessDisabled')) >= 5
+ORDER BY denied_attempts DESC, successful_reads DESC;
+```
+
+If the query returns a row with `IAMUser` and an external IP address, a static key is in use from outside the company network. With Data Events active, the same query would have answered the auditor's question in a few seconds: who, from which IP, which objects. A quarterly review of permissions with IAM Access Analyzer, which flags never-used privileges, reduces the exposed surface over time.
+
+A second calculation shows why the detection window matters. In the initial scenario the key stayed exposed for 21 days, that is 21 × 24 = 504 hours. If the alarm on `AccessDenied` spikes and anomalous downloads fires within 1 hour, the window drops from 504 hours to 1 hour, a reduction of 99.8% (1 / 504 = 0.2%). At the same download speed, the data the attacker could carry off goes from 40 TB to a fraction of that figure. The cost of this protection, between Data Events and control queries, stays on the order of a few tens of euros per month, so the ratio between spend and avoided risk is clearly favorable. The rule that follows is simple: every prevention measure must be accompanied by a detection one, because no perimeter is perfect and the time between an unlawful access and its discovery determines the extent of the damage and the notification obligations toward the authority.
+
+## Three mistakes that leave the lake exposed
+
+### Using IAM users with static keys
+
+The symptom is an IAM user with keys active for years, used by scripts, BI servers and laptops. It seems convenient because it works right away and requires no federation. The reason for the risk is that keys end up in error logs, shell history and tickets, and do not expire. It is fixed by replacing them with roles assumed through STS and, where an external vendor requires it, with a cross-account role with a condition on the external ID and a short session duration.
+
+### Enabling SSE-KMS without the Bucket Key
+
+The symptom is an unexpected KMS bill and, at peaks, throttling errors on the pipelines. It seems a normal side effect of encryption, but it depends on the fact that S3 calls KMS for every object. With 100 million requests the bill goes from 3 to USD 300, as in the calculation above. The fix is to set `BucketKeyEnabled` on the bucket's default encryption.
+
+### Not logging Data Events
+
+The symptom is the impossibility of reconstructing an access after an incident. It seems a reasonable choice because CloudTrail's default configuration records the creation and deletion of buckets, and one feels covered. In reality that configuration does not trace who read or deleted individual files. The fix is to enable advanced selectors on buckets with personal or critical data and send the logs to a separate bucket, with versioning and deletion lock.
+
+## Check on the bucket's posture
+
+1. A bucket receives 20 million requests per month encrypted with `SSE-KMS`, without Bucket Key, at USD 0.03 per 10,000 requests: how much does KMS cost, and how much with the Bucket Key that reduces by 99%?
+
+<details>
+<summary>Show answer</summary>
+
+Without Bucket Key: 20,000,000 / 10,000 = 2,000 blocks, so 2,000 × 0.03 = USD 60 per month. With the 99% reduction 200,000 calls remain, that is 20 blocks, so 20 × 0.03 = USD 0.60 per month.
+
+</details>
+
+2. An administrator assigns `AmazonS3FullAccess` to a role, but the bucket policy contains a `Deny` for traffic outside the VPC endpoint: what happens to a request from the Internet?
+
+<details>
+<summary>Show answer</summary>
+
+The request is rejected. On S3 an explicit `Deny` prevails over any `Allow`, so the role's broad permission is not enough. The exception provided for the emergency role is the only access path from outside the VPC endpoint.
+
+</details>
+
+3. You estimate 80 million operations per month on the critical bucket: how much do the Data Events cost at USD 0.10 per 100,000 events?
+
+<details>
+<summary>Show answer</summary>
+
+80,000,000 / 100,000 = 800 blocks, so 800 × 0.10 = USD 80 per month. Restricting the selectors to the prefixes with personal data only, if the rest of the bucket is not very sensitive, reduces the figure proportionally.
+
+</details>
+
+4. Why does `SSE-KMS` protect against a role with an overly permissive S3 policy and `SSE-S3` does not?
+
+<details>
+<summary>Show answer</summary>
+
+With `SSE-S3` decryption is automatic for anyone with `s3:GetObject`. With `SSE-KMS` reading also requires `kms:Decrypt` on the key, granted by the Key Policy: a role that has access to S3 but not to the key receives `AccessDenied`. Moreover, revoking the grant on the key makes the objects unreadable in one step.
+
+</details>

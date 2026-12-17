@@ -1,0 +1,228 @@
+---
+enSlug: "storage-classes-and-lifecycle-policies-on-s3"
+translationReviewed: true
+title: "Storage classes and lifecycle policies on S3"
+description: "Choose storage classes and write lifecycle policies per data lake zone, calculating savings, transition cost and minimum duration penalties before enabling them."
+module: "Module 10: Data lake and lakehouse on S3"
+order: 4
+category: Technical
+headerImage: /course-headers/s3-data-lake-data-lifecycle-ginnytech-ad.webp
+headerImageAlt: Data lifecycle - official lesson image on GinnyTech
+difficulty: avanzato
+duration: 40 min
+prerequisites:
+  - s3-data-lake/query-engines
+learningObjectives:
+  - Choose between instant-read classes and asynchronous archive classes based on how query engines read the zone
+  - Write a lifecycle policy per prefix with a 128 KB filter, expiration of non-current versions and abort of incomplete uploads
+  - Calculate transition cost, minimum duration penalty and monthly savings before applying a rule
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A cloud administrator wants to reduce the S3 bill and applies to the entire data lake bucket a single rule: after 30 days every object moves to `S3 Glacier Flexible Retrieval`. Two weeks later the dbt jobs that read the last 90 days of `curated/` start failing with `InvalidObjectState`, the month's bill instead of falling rises, and nobody understands why the occupied space does not drop.
+
+It is a scenario constructed, with example numbers, and each of its failures is real. The bucket hosts 120 TB: 80 TB of `raw/` with the source payloads, 40 TB of `curated/` with Parquet tables read every day by dbt and Athena, plus a `staging/` zone of temporary files. The rule was correct for `raw/` and wrong for everything else, and the error lies in not having distinguished the zones before choosing the class.
+
+> **Key idea:** the storage class must be chosen for how the data is read, not for how much the gigabyte costs. A cold class that the query engine cannot read, or that costs more in transitions than it saves, is an increase in spending disguised as optimization.
+
+## What broke and in what order
+
+The first failure is functional. Objects in Glacier Flexible do not respond to a normal `GET`: an asynchronous restore request is needed, which takes from 3 to 5 hours. Athena, Trino and ClickHouse read directly from S3 and do not know how to wait for a restore, so every `curated/` partition older than 30 days becomes a failed query.
+
+The second failure is economic. In the `raw/` zone there are 25 million JSON files of 15 KB. A transition to Glacier costs about USD 0.05 per 1,000 objects, so 25,000 blocks of 1,000 objects × USD 0.05 = USD 1,250 for requests alone. In addition Glacier adds about 40 KB of metadata per object, which at 25 million objects makes 25,000,000 × 40 KB = 1,000 GB of extra billed space, almost three times the 375 GB of actual data (25,000,000 × 15 KB). The monthly savings on storage are instead negligible: 375 GB × (0.023 − 0.0036) USD/GB ≈ USD 7.3 per month, so the USD 1,250 of transition pays back in over 170 months.
+
+The third failure concerns `staging/`. The files are deleted after 15 days, but a class with a minimum duration of 90 days bills anyway the 75 missing days: it is the *early deletion fee*. The single rule therefore added a read error, a cost error and a penalty.
+
+## Queryable classes and archive classes
+
+The distinction that governs everything else is whether the class answers a `GET` immediately. The classes `STANDARD`, `INTELLIGENT_TIERING` (with its Frequent, Infrequent and Archive Instant Access tiers), `STANDARD_IA` and `GLACIER_IR` respond in milliseconds and a query engine reads them without noticing the difference. `GLACIER` (Flexible Retrieval) and `DEEP_ARCHIVE` put the object offline: a `RestoreObject` is needed and a wait from minutes to 12 hours.
+
+| Class | Direct read from SQL | Minimum duration | Indicative cost per TB per month | Typical use |
+|---|---|---|---|---|
+| `STANDARD` | Yes | none | USD 23 | Hot data |
+| `INTELLIGENT_TIERING` | Yes | none | from USD 23 to 4 depending on access | Unpredictable reads |
+| `STANDARD_IA` | Yes | 30 days | USD 12.5 | Rarely read data |
+| `GLACIER_IR` | Yes | 90 days | USD 4 | Queryable history |
+| `GLACIER` | No, restore needed | 90 days | USD 3.6 | Archive with rare audits |
+| `DEEP_ARCHIVE` | No, restore needed | 180 days | USD 0.99 | Legal retention |
+
+The rates are indicative and must be checked on the price list of your region. The point is the comparison between `GLACIER_IR` at USD 4 and `GLACIER` at USD 3.6: on history that continues to be queried the USD 0.4 per TB of difference does not even pay for an hour of lost work, and `curated/` must never end up in the two offline classes.
+
+```mermaid
+flowchart TD
+    A["New object"] --> B{"Lake zone"}
+    B -->|"raw/"| C["STANDARD 30 days"]
+    C --> D["STANDARD_IA up to 90 days"]
+    D --> E["DEEP_ARCHIVE after 90 or 180 days"]
+    B -->|"curated/ and analytics/"| F["STANDARD 90 days"]
+    F --> G["GLACIER_IR (always queryable)"]
+    B -->|"staging/"| H["Expiration at 7 days"]
+```
+
+## The three pricing constraints of cold classes
+
+The true cost of a rule depends on three constraints that the per-gigabyte table does not show. The first is the **minimum size of 128 KB**: below that threshold the IA, Glacier Instant and Intelligent-Tiering classes either do not apply the saving or do not monitor the object, but the transition request is paid anyway. The cost of the transition depends on the number of objects and the saving depends on gigabytes, so moving a 4 KB file costs in API more than it would save in ten years.
+
+The second constraint is the **minimum duration**: 30 days for `STANDARD_IA`, 90 for `GLACIER_IR` and `GLACIER`, 180 for `DEEP_ARCHIVE`. Deleting or overwriting before expiry does not avoid paying the remaining days. The third is the **retrieval cost per GB**: about USD 0.01 per GB on `STANDARD_IA` and USD 0.03 per GB on `GLACIER_IR`, while on `GLACIER` and `DEEP_ARCHIVE` the asynchronous restore is also added. Frequently rereading a table in `GLACIER_IR` can cost more than the storage saved.
+
+A numerical example makes it concrete. A 2 TB table is moved from `STANDARD` to `GLACIER_IR`. The storage saving is 2 TB × (23 − 4) USD/TB = USD 38 per month. If however a machine learning backtest rereads the whole table every month, the retrieval costs 2,000 GB × 0.03 USD/GB = USD 60, higher than the saving of USD 38: in this case `GLACIER_IR` loses USD 22 per month. With a reading every quarter the average retrieval falls to 60 ÷ 3 = USD 20 per month and the class becomes profitable again by USD 18. The frequency of rereading decides, not the list price.
+
+## The policy per zone, written once
+
+The policy is written as a JSON document with one rule per prefix. The global hygiene rule eliminates abandoned multipart uploads after 7 days and non-current versions after 14. `staging/` has a simple expiration. `curated/` uses `GLACIER_IR` with a 128 KB filter. `raw/` goes down to `DEEP_ARCHIVE`.
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "global-hygiene",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 14 },
+      "Expiration": { "ExpiredObjectDeleteMarker": true }
+    },
+    {
+      "ID": "staging-expiry",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "staging/" },
+      "Expiration": { "Days": 7 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 }
+    },
+    {
+      "ID": "curated-queryable",
+      "Status": "Enabled",
+      "Filter": { "And": { "Prefix": "curated/", "ObjectSizeGreaterThan": 131072 } },
+      "Transitions": [{ "Days": 90, "StorageClass": "GLACIER_IR" }]
+    },
+    {
+      "ID": "raw-archive",
+      "Status": "Enabled",
+      "Filter": { "And": { "Prefix": "raw/", "ObjectSizeGreaterThan": 131072 } },
+      "Transitions": [
+        { "Days": 30, "StorageClass": "STANDARD_IA" },
+        { "Days": 180, "StorageClass": "DEEP_ARCHIVE" }
+      ]
+    }
+  ]
+}
+```
+
+In the global rule `Expiration` concerns only orphaned delete markers, not current objects. Application and verification are done from the CLI.
+
+```bash
+# Apply the policy and reread it to confirm that S3 accepted it
+aws s3api put-bucket-lifecycle-configuration \
+  --bucket acme-lake-prod \
+  --lifecycle-configuration file://lifecycle.json
+
+aws s3api get-bucket-lifecycle-configuration --bucket acme-lake-prod \
+  --query 'Rules[].{id:ID,status:Status}' --output table
+```
+
+When the tables are Apache Iceberg or Delta Lake the S3 lifecycle must not however delete the data files: orphan files are removed with `expire_snapshots` or `VACUUM`, which also update the metadata. An S3 expiration rule on `curated/` would break the table.
+
+## Age rules or Intelligent-Tiering
+
+For `curated/` there are two paths. Age rules move the data to `GLACIER_IR` after 90 days. `INTELLIGENT_TIERING` moves each object by itself between tiers based on access, with no retrieval cost per GB, but with a monitoring fee of about USD 0.0025 per 1,000 objects.
+
+The fee changes sign according to the size of the files. With 200 MB files, a terabyte contains 5,000 objects, so monitoring costs 5 × USD 0.0025 = USD 0.0125 per TB per month, irrelevant. With 50 million files of 200 KB the calculation is 50,000 blocks × USD 0.0025 = USD 125 per month of monitoring alone, on only 10 TB of data (50,000,000 × 200 KB), that is USD 12.5 per TB: more than half a Standard storage.
+
+The operating rule is this. Intelligent-Tiering pays off on `curated/` and `analytics/` with large files, above 100 MB, and unpredictable reads. Age rules are better kept on `raw/` and on logs, where you know that after 30 days no process will reread the files, and on any prefix with millions of small objects.
+
+## Auditing the policy on the inventory
+
+A lifecycle must be verified like an application: with data. S3 Inventory produces every day a list of objects with class, size and version, queryable from Athena. The following query counts the violations of the three golden rules and estimates the monthly cost by zone and class.
+
+```sql
+-- Athena on S3 Inventory (table inventory.lake_daily): violations and estimated cost by zone and class
+SELECT
+    split_part(key, '/', 1) AS zone,
+    storage_class,
+    count(*) AS objects,
+    round(sum(size) / 1e12, 3) AS volume_tb,
+    -- Small objects transitioned to a non-STANDARD class: must be 0
+    count_if(size < 131072 AND storage_class <> 'STANDARD') AS violations_128kb,
+    -- Queryable tables that ended up in offline classes: must be 0
+    count_if(split_part(key, '/', 1) IN ('curated', 'analytics')
+             AND storage_class IN ('GLACIER', 'DEEP_ARCHIVE')) AS offline_violations,
+    round(sum(size) / 1e12 * CASE storage_class
+            WHEN 'STANDARD' THEN 23.0
+            WHEN 'STANDARD_IA' THEN 12.5
+            WHEN 'GLACIER_IR' THEN 4.0
+            WHEN 'GLACIER' THEN 3.6
+            WHEN 'DEEP_ARCHIVE' THEN 0.99
+            ELSE 23.0 END, 2) AS monthly_cost_usd
+FROM inventory.lake_daily
+WHERE dt = '2026-11-17' AND is_latest
+GROUP BY split_part(key, '/', 1), storage_class
+ORDER BY zone, volume_tb DESC;
+```
+
+A second check measures how much space the non-current versions occupy. A high percentage means that the expiration rule is missing.
+
+```sql
+-- Athena: share of bytes occupied by non-current versions
+SELECT
+    round(sum(CASE WHEN is_latest THEN 0 ELSE size END) / 1e12, 3) AS tb_noncurrent,
+    round(100.0 * sum(CASE WHEN is_latest THEN 0 ELSE size END) / sum(size), 1) AS percentage
+FROM inventory.lake_daily
+WHERE dt = '2026-11-17';
+```
+
+The saving of the correct configuration is calculated on the initial example. The 120 TB lake entirely in Standard costs 120 TB × 23 USD/TB = USD 2,760 per month. After the policy, suppose that 80 TB of `raw/` are all beyond 180 days in `DEEP_ARCHIVE` and that of the 40 TB of `curated/` 30 TB are beyond 90 days in `GLACIER_IR` and 10 TB still hot in Standard. The calculation is 80 × 0.99 = USD 79.2, plus 30 × 4 = USD 120, plus 10 × 23 = USD 230, for a total of USD 429.2 per month. The saving is 2,760 − 429.2 = USD 2,330.8, that is 84%, and the average cost drops to 429.2 ÷ 120 ≈ USD 3.6 per TB. A value of USD 6–10 per TB is typical of lakes in which a larger share stays hot; above 15 it is worth looking for what has stayed in Standard for no reason.
+
+## Three mistakes in writing policies
+
+### Sending curated or analytics to Glacier Flexible or Deep Archive
+
+The symptom is a year-over-year query that fails with `InvalidObjectState` on the first archived file. It happens because the rule was written for cost and not for reading, and the bucket seemed an archive. The remedy is to use `GLACIER_IR` or `INTELLIGENT_TIERING` for every prefix queried by SQL, and to check periodically with the audit query that the offline violations equal zero.
+
+### Forgetting the 128 KB filter
+
+The symptom is a request bill higher than the storage savings, visible in the month of the first transition. It happens because folders with control files (`_SUCCESS`, manifests, small logs) end up in the same rule as the Parquet files and the transition cost is paid per object. The remedy is to add `ObjectSizeGreaterThan: 131072` to every transition rule and, for `raw/` with many tiny files, to aggregate them first into larger files.
+
+### Enabling versioning without cleaning up versions
+
+The symptom is a bucket that grows much more than the declared data. It happens because every compaction rewrites the files and the old version remains billable forever. With a job that rewrites 500 GB per day, after 30 days there are 500 GB × 30 = 15 TB of old versions, that is 15 × 23 = USD 345 per month. The remedy is `NoncurrentVersionExpiration` at 14 days, `AbortIncompleteMultipartUpload` at 7 and `ExpiredObjectDeleteMarker` active.
+
+## Check before applying a policy
+
+1. A 2 TB table goes from `STANDARD` to `GLACIER_IR` and is reread entirely every month. Does it pay off, with USD 23 and 4 per TB and USD 0.03 per GB of retrieval?
+
+<details>
+<summary>Show answer</summary>
+
+No. The saving is 2 × (23 − 4) = USD 38 per month, but the retrieval costs 2,000 GB × 0.03 = USD 60, so USD 22 per month is lost. With a reread every quarter the average retrieval is USD 20 per month and the class becomes profitable by USD 18.
+
+</details>
+
+2. Moving 25 million files of 15 KB to Glacier costs USD 0.05 per 1,000 transitions. How much do the requests alone cost and why is the rule wrong?
+
+<details>
+<summary>Show answer</summary>
+
+25,000,000 ÷ 1,000 = 25,000 blocks, for 25,000 × 0.05 = USD 1,250. The overall data is 375 GB and the monthly saving is about USD 7, so the spend pays back in over 170 months. You need the 128 KB filter or to aggregate the files before archiving them.
+
+</details>
+
+3. For a prefix with 50 million files of 200 KB do you choose Intelligent-Tiering or an age rule, given the fee of USD 0.0025 per 1,000 objects?
+
+<details>
+<summary>Show answer</summary>
+
+An age rule. Monitoring would cost 50,000 × 0.0025 = USD 125 per month on 10 TB of data, that is USD 12.5 per TB, a very high tax. Intelligent-Tiering is suited to large files with unpredictable access.
+
+</details>
+
+4. A job rewrites 500 GB per day on a bucket with versioning and no rule on non-current versions. How much do the versions weigh and cost after a month?
+
+<details>
+<summary>Show answer</summary>
+
+500 GB × 30 days = 15 TB of old versions, which at USD 23 per TB cost USD 345 per month. A `NoncurrentVersionExpiration` at 14 days brings the load to about 7 TB, and at 1 day almost to zero for the work zones.
+
+</details>

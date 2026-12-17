@@ -1,0 +1,292 @@
+---
+enSlug: "data-catalog-and-governance-on-s3"
+translationReviewed: true
+title: "Data catalog and governance on S3"
+description: >-
+  How to govern a data lake on S3 with a single physical copy of the data: Glue Data Catalog managed as code, column-level and row-level permissions with Lake Formation, and dbt lineage to trace every number.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 6
+category: Technical
+headerImage: /course-headers/s3-data-lake-governance-ginnytech-ad-v3.webp
+headerImageAlt: >-
+  Data catalog and governance on S3 - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - s3-data-lake/iceberg
+learningObjectives:
+  - Register tables in the Glue Catalog with schema, format and location declared in code instead of discovered by a crawler
+  - Define column-level and row-level permissions in Lake Formation with the AWS CLI starting from tags, without duplicating files
+  - Calculate the storage and ETL cost of redundant copies and compare it with catalog-based governance
+  - Trace downstream consumers of a table with the dbt manifest before changing it
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Imagine a company with 300 Parquet tables on S3 and a problem that is trivial to state: marketing analysts must not see customers' emails and tax codes, and every country manager must see only the orders of their own country. This is a constructed scenario, with example numbers, but the sequence of decisions is the one many teams take under pressure. An IAM policy on S3 allows or denies the reading of a whole object, so it cannot hide a column inside a Parquet file. The only path that seems workable is to produce different files for different audiences.
+
+## Twelve copies of the same table to hide three columns
+
+In the scenario the `customers_orders` table weighs 400 GB. The team writes a nightly job that produces a copy without the columns `customer_email`, `customer_tax_id` and `phone` for marketing, a reduced copy for finance and ten copies filtered by country, each in a dedicated folder such as `curated_it/` or `curated_fr/`. Twelve jobs, twelve folders, twelve paths to remember in the permissions.
+
+The system holds for a few weeks. Then the analytics team adds the column `discount_eur` to the parent table and forgets to update three of the twelve derived jobs. At the end of the month marketing and the Italian branch present two different revenue figures for the same period, and nobody knows which of the two is right. When an executive challenges a number on a dashboard, the question "which table does this field come from" has no quick answer, because there is no register linking the copies to the source.
+
+> **Key idea:** data is written to S3 once per zone; who can see which row and which column is decided in the catalog and in the authorization engine, never by creating different files for different audiences.
+
+The problem therefore is not regulatory complexity. It is having confused two levels that must be kept separate: the physical layer, where a single authoritative copy of the files lives, and the logical layer, where schema, ownership, confidentiality, permissions and data lineage are declared.
+
+## One physical level and three logical levels
+
+Governance that works on a data lake rests three components on top of the same copy of files. The catalog says what exists and where. The authorization engine decides who sees which cells. The lineage says where each piece of data comes from and who consumes it. None of the three moves a byte on S3.
+
+```mermaid
+flowchart TD
+    S["S3: single Iceberg/Parquet copy<br/>s3://acme-lake-prod/curated/sales/orders/"]
+    C["Glue Data Catalog<br/>schema, format, location, owner"]
+    L["Lake Formation<br/>tags, column and row filters"]
+    E["Athena / Trino / Redshift Spectrum"]
+    D["dbt manifest / OpenLineage<br/>graph of ancestors and descendants"]
+    S --> C
+    C --> L
+    L --> E
+    C --> D
+    E -->|"query with temporary credentials"| S
+```
+
+The bucket is closed to end users. Query engines, when a table is under Lake Formation, ask the service for temporary credentials to read only the authorized objects and columns. This is why the direct `s3:GetObject` permission on users must be removed: if it stays, the user can bypass Lake Formation by reading the file directly.
+
+The distinction between the three levels is clear when comparing what each can decide:
+
+| Level | Question it answers | Typical tool | Where the data lives |
+|---|---|---|---|
+| Catalog | What table it is, with which columns and whose it is | Glue Data Catalog, dbt | Metadata |
+| Authorization | Who can read which column and which row | Lake Formation, LF-Tag | Policy |
+| Lineage | Where it comes from and who uses it | dbt manifest, OpenLineage | Graph |
+| Storage | Where the bytes are | S3, Iceberg | Objects |
+
+A table that does not appear in all four rows is not governed: it is only a set of files with a name.
+
+## The catalog as code: schema declared, not discovered
+
+The Glue Data Catalog can be populated in two ways. The crawler scans the folders and infers the schema from the files. Code, instead, declares table, types and location with a DDL or a dbt model, and the catalog merely records them. For the `curated/` and `analytics/` zones the second path is the only defensible one, because a downstream contract cannot depend on an inference.
+
+The reason is concrete. If because of an upstream error a file contains a numeric field with a text value, the crawler can change the column type from `decimal(12,2)` to `string`. From that moment every view and every dbt model that sums `amount_eur` fails, and the failure propagates to the following night. The crawler remains useful in the `raw/` zone, where the files are still unknown and the goal is to explore them.
+
+This command puts a crawler in report-only mode: if it finds schema differences it writes them to the log, but it modifies or deletes nothing in the catalog.
+
+```bash
+# Exploration crawler: reports schema differences but does not touch the catalog
+aws glue update-crawler \
+  --name raw-discovery-crawler \
+  --schema-change-policy UpdateBehavior=LOG,DeleteBehavior=LOG \
+  --recrawl-policy RecrawlBehavior=CRAWL_NEW_FOLDERS_ONLY
+```
+
+The real schema, the one consumers can treat as a contract, is declared in a versioned YAML file next to the model. With `contract.enforced` dbt refuses to materialize the model if the columns produced do not match the declared types, and the properties in `meta` become the governance information that the catalog and audits read.
+
+```yaml
+# models/curated/sales/_fct_orders.yml
+version: 2
+models:
+  - name: fct_orders
+    description: "One row per certified order, curated zone"
+    config:
+      contract:
+        enforced: true
+    meta:
+      owner: team-data-platform
+      domain: sales
+      sla: daily_07am
+    columns:
+      - name: order_id
+        data_type: bigint
+        data_tests: [unique, not_null]
+        meta: {confidentiality: public}
+      - name: country_code
+        data_type: string
+        meta: {confidentiality: public}
+      - name: customer_email
+        data_type: string
+        meta: {confidentiality: pii}
+      - name: customer_tax_id
+        data_type: string
+        meta: {confidentiality: pii}
+      - name: amount_eur
+        data_type: decimal(12,2)
+        meta: {confidentiality: internal}
+```
+
+With this declaration a type change becomes a code change: it goes through a review, breaks compilation if it is incompatible and leaves a trace in Git. With the crawler it becomes a side effect of the night.
+
+## Tags, columns and rows in Lake Formation with the AWS CLI
+
+Tag-based access control (LF-TBAC) replaces the list of per-user permissions with a classification. You define a tag key, assign values to databases, tables and columns, and give roles permissions on tag expressions. When a new table with `confidentiality=pii` is born, it inherits the protection without anyone writing a policy.
+
+The commands below start from creating the tag and classifying the two sensitive columns, then grant the marketing role the reading of everything that is not `pii`. The account identifiers are placeholders.
+
+```bash
+# 1. Defines the confidentiality tag and its allowed values
+aws lakeformation create-lf-tag \
+  --tag-key confidentiality \
+  --tag-values public internal pii
+
+# 2. Marks the two sensitive columns of the curated table as pii
+aws lakeformation add-lf-tags-to-resource \
+  --resource '{"TableWithColumns":{"DatabaseName":"curated_sales","Name":"fct_orders","ColumnNames":["customer_email","customer_tax_id"]}}' \
+  --lf-tags '[{"TagKey":"confidentiality","TagValues":["pii"]}]'
+
+# 3. The marketing role reads only columns tagged public or internal
+aws lakeformation grant-permissions \
+  --principal DataLakePrincipalIdentifier=arn:aws:iam::111122223333:role/MarketingAnalyst \
+  --resource '{"LFTagPolicy":{"ResourceType":"TABLE","Expression":[{"TagKey":"confidentiality","TagValues":["public","internal"]}]}}' \
+  --permissions SELECT
+```
+
+For the row filter you need a *data cells filter*, that is a definition that combines a predicate on rows with a list of visible columns. It is written in a JSON file and passed to the CLI. The following filter shows the Italian country manager only the rows with `country_code = 'IT'` and hides the tax code.
+
+```json
+{
+  "TableCatalogId": "111122223333",
+  "DatabaseName": "curated_sales",
+  "TableName": "fct_orders",
+  "Name": "italy_manager_filter",
+  "RowFilter": { "FilterExpression": "country_code = 'IT'" },
+  "ColumnWildcard": { "ExcludedColumnNames": ["customer_tax_id"] }
+}
+```
+
+```bash
+# Creates the filter and grants it to the Italian country manager role
+aws lakeformation create-data-cells-filter --table-data file://italy-filter.json
+
+aws lakeformation grant-permissions \
+  --principal DataLakePrincipalIdentifier=arn:aws:iam::111122223333:role/CountryManagerIT \
+  --resource '{"DataCellsFilter":{"TableCatalogId":"111122223333","DatabaseName":"curated_sales","TableName":"fct_orders","Name":"italy_manager_filter"}}' \
+  --permissions SELECT
+```
+
+There is a last step that many forget. When Lake Formation is enabled on an existing database, the legacy group `IAM_ALLOWED_PRINCIPALS` keeps the `ALL` permission, and anyone with the old IAM permissions keeps reading everything, ignoring tags and filters. It must be explicitly revoked table by table, and removed from the default settings of new databases.
+
+```bash
+# Removes the legacy bypass: without this, filters and tags are ignored by the old IAM permissions
+aws lakeformation revoke-permissions \
+  --principal DataLakePrincipalIdentifier=IAM_ALLOWED_PRINCIPALS \
+  --resource '{"Table":{"DatabaseName":"curated_sales","Name":"fct_orders"}}' \
+  --permissions ALL
+```
+
+## What duplication really costs: the full calculation
+
+In the scenario built at the start it is worth doing the math, because intuition tends to aim at the wrong target. S3 storage costs little: the part that weighs is elsewhere. We use example numbers: Standard at €0.023 per GB per month and a transformation cluster at €2 per hour.
+
+The calculation goes in six steps.
+
+1. The parent table takes 400 GB. The copy for marketing, without the PII columns, takes 340 GB. The copy for finance takes 380 GB. The ten per-country copies split the rows and together take 400 GB.
+2. The derived copies are therefore 340 + 380 + 400 = 1,120 GB, and with the parent table the total is 400 + 1,120 = 1,520 GB.
+3. Storage costs 1,520 × 0.023 = €34.96 per month. With a single copy it would be 400 × 0.023 = €9.20: the difference is €25.76, that is 73.7% less.
+4. Each copy job runs for half an hour, so it costs 0.5 × 2 = €1 per night. Twelve jobs make €12 per night, that is 12 × 30 = €360 per month.
+5. The monthly cost before is 34.96 + 360 = €394.96. After, with a single copy and no duplication job, it is €9.20.
+6. The reduction is 394.96 − 9.20 = €385.76 per month, equal to 97.7%.
+
+The result corrects a widespread idea: duplicated storage weighs 9% of the total cost, while the nightly jobs account for 91%. And neither of the two items contains the biggest cost, that of diverging numbers.
+
+The comparison on the number of permissions also shows the advantage of tags. Assigning permissions column by column to every user on 4,000 columns and 50 users produces 4,000 × 50 = 200,000 grants to maintain. With three confidentiality values and four roles, 3 × 4 = 12 grants on tags are enough, and a new table with the correct tag is already covered.
+
+| Item | With physical copies | With catalog and Lake Formation |
+|---|---|---|
+| Storage (GB) | 1,520 | 400 |
+| Storage per month (euro) | 34.96 | 9.20 |
+| Copy jobs per month (euro) | 360.00 | 0.00 |
+| Grants to maintain | 200,000 | 12 |
+| Sources of revenue | 12 | 1 |
+
+## Lineage: from the suspicious number to the source in a minute
+
+Lineage answers the question the executive asks in the meeting. dbt already builds the dependency graph and saves it in the `target/manifest.json` file, in the `child_map` key, which associates each node with its direct children. With a few lines of Python you get all the descendants of a table before changing it, and with a second check you find models without an owner.
+
+```python
+# audit_governance.py: descendants of a model and models without an owner
+import json
+from collections import deque
+
+with open("target/manifest.json") as f:
+    manifest = json.load(f)
+
+def downstream(unique_id: str) -> list[str]:
+    # breadth-first visit of the dbt child_map graph
+    seen, queue = set(), deque([unique_id])
+    while queue:
+        for child in manifest["child_map"].get(queue.popleft(), []):
+            if child not in seen:
+                seen.add(child)
+                queue.append(child)
+    return sorted(seen)
+
+impacted = downstream("model.acme.fct_orders")
+print(f"{len(impacted)} nodes downstream of fct_orders")
+
+# CI: every production model must declare an owner
+missing = [
+    uid for uid, node in manifest["nodes"].items()
+    if node["resource_type"] == "model"
+    and not (node.get("meta") or node.get("config", {}).get("meta", {})).get("owner")
+]
+if missing:
+    raise SystemExit(f"Models without an owner: {missing}")
+```
+
+The script, inserted in the continuous integration pipeline, blocks the change of a column if the descendants have not been notified and prevents a table from entering production without a responsible person. For flows that do not go through dbt, such as Kafka topics or Spark jobs, the same graph is fed with OpenLineage events.
+
+## Three recurring mistakes in lake governance
+
+### Duplicating files for every department or country
+
+The symptom is a different revenue between two departments for the same month. It happens because the copy seems the quickest route and does not require learning Lake Formation: a `CTAS` or an export job is enough. The cost emerges later, when the derived jobs fall out of alignment. The fix is to eliminate the copies and replace them with a confidentiality tag on columns and a data cells filter for rows, starting from the most queried table.
+
+### Leaving the crawler free to update the schema in production
+
+The symptom is a column that changes type from one day to the next, or a ghost table with a random suffix such as `orders_a8f92`, and all the downstream models failing together. It happens because the crawler is convenient and the default allows updates. To avoid it, `curated/` and `analytics/` tables are registered from DDL, Iceberg or dbt, and the crawler that remains is set with `UpdateBehavior=LOG` or confined to the `raw/` zone.
+
+### Granting permissions to individual users and forgetting the legacy bypass
+
+The symptom is an audit in which an analyst reads the `customer_tax_id` column without having any explicit grant. Almost always the reason is `IAM_ALLOWED_PRINCIPALS`, still active on the database, or a user with `s3:GetObject` on the bucket. The fix is to revoke the legacy group, remove direct access to the bucket for end users and assign permissions to roles through tags, never naming individual tables.
+
+## Check before declaring a table governed
+
+1. A table in the `curated/` zone changed column type after the crawler's nightly run: what do you check first and how do you prevent it from happening again?
+
+<details>
+<summary>Show answer</summary>
+
+You check the crawler's schema change policy: if `UpdateBehavior` is `UPDATE_IN_DATABASE`, the crawler rewrote the type after reading a dirty file. You set it to `LOG`, restore the schema declared by DDL or the dbt contract and move the registration of curated tables into code, leaving the crawler only to the raw zone.
+
+</details>
+
+2. A database has Lake Formation active, but an analyst still reads the `customer_email` column despite the `pii` tag and no explicit grant. Where do you look for the cause?
+
+<details>
+<summary>Show answer</summary>
+
+You look for an `ALL` permission assigned to `IAM_ALLOWED_PRINCIPALS` on the table or the database, or a direct `s3:GetObject` access on the bucket through the old IAM permissions. In both cases Lake Formation is bypassed. You revoke the legacy group with `revoke-permissions` and remove direct bucket access from end-user roles.
+
+</details>
+
+3. A table weighs 250 GB and a department asks for a copy without three PII columns of 215 GB, updated by a 20-minute job at €2 per hour for 30 nights. How much does the copy cost per month, with storage at €0.023 per GB?
+
+<details>
+<summary>Show answer</summary>
+
+Storage is 215 × 0.023 = €4.945, about €4.95. The job costs (20 / 60) × 2 = €0.667 per night, so 0.667 × 30 = €20 per month. The total is about €24.95 per month for a copy that a tag-based column permission would make useless, besides the risk that the numbers diverge from the parent table.
+
+</details>
+
+4. You need to rename the column `amount_eur` to `net_amount_eur`. How do you establish who you will break, before touching the code?
+
+<details>
+<summary>Show answer</summary>
+
+You query the lineage graph: with the dbt manifest `child_map` you calculate all the descendants of `fct_orders`, that is models, tests and exposures such as dashboards. You notify the owners listed in each node's `meta.owner`, first release the new name alongside the old one and remove the latter only when the list of descendants no longer uses it.
+
+</details>

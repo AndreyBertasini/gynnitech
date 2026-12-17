@@ -1,0 +1,229 @@
+---
+enSlug: "query-engines-on-s3-athena-presto-trino"
+translationReviewed: true
+title: "Query engines on S3: Athena, Presto and Trino"
+description: >-
+  Query a data lake on S3 with Athena and Trino: calculate bytes scanned and cost per query, convert JSON to partitioned Parquet and set the point where a dedicated cluster pays off.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 3
+category: Technical
+headerImage: /course-headers/s3-data-lake-query-engines-ginnytech-ad-v3.webp
+headerImageAlt: "Query engines on S3: Athena, Presto and Trino - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 40 min
+prerequisites:
+  - s3-data-lake/partitioning-strategy
+learningObjectives:
+  - Calculate bytes scanned and cost of an Athena query from partitions, columns read and file format
+  - Convert a JSON table to partitioned Parquet with a CTAS and register partitions with Partition Projection
+  - Configure a workgroup with a bytes-per-query limit and read the statistics of an execution with boto3
+  - Estimate the break-even point between pay-per-use Athena and a dedicated Trino or ClickHouse cluster
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A company dashboard used by 60 people is connected to Amazon Athena on top of a 4 TB table of uncompressed JSON logs. Every time someone changes a filter, the BI tool runs `SELECT *`. At the end of the month the scan-only bill is USD 14,000 and on Monday morning queries stay in the queue. This is a scenario constructed with example numbers: the list price is not the culprit, the failure lies in pairing a pay-per-use engine, which bills the bytes read, with row-oriented files and a dashboard that relaunches the same scan hundreds of times.
+
+## Fourteen thousand dollars to reread always the same data
+
+The application logs and sales events of one year occupy 4 TB in JSON on S3. Athena bills about USD 5 for each TB read, so a full scan costs 4 × 5 = USD 20. The dashboard produces 700 executions per month: 60 users who open and refresh it about 35 times each are not 700, but the team's reasoning was that of a prudent average for the main report. With these numbers the spend is 700 × 20 = USD 14,000, to query the same data every time.
+
+No query contains a filter on the partition key, and the row-wise JSON format forces reading all 80 columns even if the chart uses three. On Monday at 09:30, when 25 users launch the reports together, the queries exceed the quota of active executions for the account and region and end up in the queue.
+
+The remedies are two and independent. The first concerns the data: compressed Parquet, partitioned by date and read by columns only, reduces the bytes by over 99%. The second concerns the engine: a repetitive high-concurrency load has a different cost on a pay-per-use engine and on a dedicated one, and it is worth calculating where they cross.
+
+> **Key idea:** on S3 you do not pay for the complexity of the query, you pay for the bytes that leave the bucket, so every choice of format, partition and columns must be judged by the gigabytes scanned.
+
+## An MPP engine separate from storage
+
+Athena, Trino, Presto and Redshift Spectrum follow the same scheme: the compute nodes are separate from storage, which stays on S3. Athena is Trino managed by AWS in serverless mode; Presto and Trino are the same project before and after the community split. When a query arrives, the coordinator queries the catalog (AWS Glue Data Catalog or Hive Metastore) to know in which prefixes the requested partitions reside, divides the files into portions called splits and assigns them to the workers, which download the bytes from S3 in parallel directly into memory.
+
+```mermaid
+flowchart LR
+    U["User or BI"] --> CO["Coordinator"]
+    CO --> CA["Glue catalog (partitions, schema)"]
+    CO --> W1["Worker 1"]
+    CO --> W2["Worker 2"]
+    CO --> W3["Worker N"]
+    W1 --> S3["S3 bucket (Parquet)"]
+    W2 --> S3
+    W3 --> S3
+```
+
+With Parquet two optimizations come into play that reduce the bytes transferred. Column projection reads only the columns indicated in the `SELECT` and in the filters, because in Parquet every column is a distinct physical block. Predicate pushdown compares the filters with the min/max statistics of the Row Groups and skips the blocks that cannot contain valid rows.
+
+The third mechanism is cost governance. In Athena every team or application should be isolated in a workgroup with a cap of bytes per single query: whoever forgets the filter on the partition is stopped before paying the full scan.
+
+## The cost model as a product of factors
+
+The bytes read are the product of the volume of the table by four independent reductions: the fraction of partitions the filter selects, the fraction of columns requested, the compression ratio of the format and the fraction of Row Groups not discarded. Worked numerical example, with 1 TB equal to 1,000 GB for simplicity:
+
+1. Format: the 4 TB of JSON (4,000 GB) converted to Parquet compressed with `zstd` drop to 600 GB, about 15% of the original volume.
+2. Partitions: with monthly partitioning and a filter on a single month you read 600 / 12 = 50 GB.
+3. Columns: the chart uses 4 columns out of 80, so 5% of the bytes, 50 × 0.05 = 2.5 GB.
+4. Cost: 2.5 / 1,000 × 5 = USD 0.0125 per query, against the initial USD 20.
+5. Reduction: 2.5 / 4,000 = 0.0625% of the original bytes, so a reduction of 99.94%.
+
+With 700 executions per month the spend becomes 700 × 0.0125 = USD 8.75 instead of USD 14,000. It must be remembered that Athena rounds each query to a billable minimum of 10 MB, so for tiny queries the cost has a floor, and that the compression and column fraction values depend on the real data: 15% is a typical order of magnitude for textual logs, not a guarantee.
+
+## Converting the JSON and registering the partitions
+
+Conversion is a one-off operation for historical data and a daily operation for new data. On Athena it is run with a CTAS. The following block reads an external table on the raw JSON and writes `zstd` Parquet partitioned by date:
+
+```sql
+-- Athena: conversion from raw JSON to ZSTD Parquet partitioned by date
+CREATE TABLE acme_lake.events_opt
+WITH (
+    format = 'PARQUET',
+    write_compression = 'ZSTD',
+    external_location = 's3://acme-lake-prod/curated/events_opt/',
+    partitioned_by = ARRAY['dt']
+) AS
+SELECT
+    tenant_id,
+    event_type,
+    user_id,
+    amount_eur,
+    CAST(date(occurred_at) AS varchar) AS dt   -- the partition column goes last
+FROM acme_lake.raw_events_json
+WHERE occurred_at >= TIMESTAMP '2026-01-01 00:00:00';
+```
+
+Once the table has thousands of `dt=...` prefixes, the registration of partitions becomes a problem in itself. `MSCK REPAIR TABLE` recursively scans all the prefixes and on five years of history takes minutes. Partition Projection eliminates the need: Athena computes the paths from the table properties, without querying the catalog or doing `LIST`:
+
+```sql
+-- Athena: table with Partition Projection on dt, no MSCK REPAIR needed
+CREATE EXTERNAL TABLE acme_lake.events_curated (
+    tenant_id   string,
+    event_type  string,
+    user_id     string,
+    amount_eur  double
+)
+PARTITIONED BY (dt string)
+STORED AS PARQUET
+LOCATION 's3://acme-lake-prod/curated/events_opt/'
+TBLPROPERTIES (
+    'projection.enabled'           = 'true',
+    'projection.dt.type'           = 'date',
+    'projection.dt.format'         = 'yyyy-MM-dd',
+    'projection.dt.range'          = '2025-01-01,NOW',
+    'storage.location.template'    = 's3://acme-lake-prod/curated/events_opt/dt=${dt}/'
+);
+```
+
+The optimized query on the table projects only the necessary columns and filters on the partition. If the join is with a small dimension, it is better to put the large table on the left and the small one on the right, so that the small one is replicated on the workers:
+
+```sql
+-- Query with pruning on dt, three projected columns and join with small dimension on the right
+SELECT e.tenant_id, t.plan_tier, e.event_type,
+       count(*)          AS total_events,
+       sum(e.amount_eur) AS revenue_eur
+FROM acme_lake.events_curated AS e
+JOIN acme_lake.dim_tenants AS t ON e.tenant_id = t.tenant_id
+WHERE e.dt = '2026-11-13'
+  AND e.tenant_id = 'acme-it'
+GROUP BY e.tenant_id, t.plan_tier, e.event_type
+ORDER BY revenue_eur DESC;
+```
+
+## Workgroups, limits and measuring bytes per query
+
+The cap of bytes per query is set at the workgroup level. The following command creates a workgroup dedicated to BI with a limit of 50 GB per execution (50 × 1024 × 1024 × 1024 = 53,687,091,200 bytes):
+
+```bash
+# Workgroup for BI: blocks any query that tries to read more than 50 GB
+aws athena create-work-group \
+  --name dashboard-bi \
+  --configuration "ResultConfiguration={OutputLocation=s3://acme-athena-results/dashboard-bi/},EnforceWorkGroupConfiguration=true,PublishCloudWatchMetricsEnabled=true,BytesScannedCutoffPerQuery=53687091200"
+```
+
+The measurement of the real cost of each execution is read from the statistics. The Python script computes the bytes scanned, the queue time and the estimated cost, applying the billable minimum of 10 MB:
+
+```python
+# Reads the statistics of an Athena execution and estimates the cost (USD 5 per TB)
+import boto3
+
+athena = boto3.client("athena", region_name="eu-central-1")
+
+def query_cost(query_execution_id: str) -> dict:
+    stats = athena.get_query_execution(QueryExecutionId=query_execution_id)[
+        "QueryExecution"]["Statistics"]
+    scanned = stats["DataScannedInBytes"]
+    billed = max(scanned, 10 * 1024**2)          # minimum of 10 MB per query
+    return {
+        "scanned_mb": round(scanned / 1024**2, 2),
+        "queue_ms": stats.get("QueryQueueTimeInMillis", 0),
+        "total_ms": stats["TotalExecutionTimeInMillis"],
+        "cost_usd": round(billed / 1024**4 * 5, 6),
+    }
+```
+
+The two metrics to keep under control for every dashboard are the MB scanned per query and the queue time: a well-designed query on partitioned Parquet reads tens or hundreds of MB and waits in the queue a time close to zero.
+
+## Athena, Trino or ClickHouse: where the break-even lies
+
+The choice of engine depends on the load profile. The following comparison summarizes the three typical cases:
+
+| Engine | Cost model | Strength | Limit |
+|---|---|---|---|
+| Serverless Athena | About USD 5 per TB read | Occasional exploration, no cluster to manage | Variable cost and concurrency quota |
+| Trino on a dedicated cluster | Fixed monthly cost of the nodes | Federation between S3 and many databases, high volumes | You pay even when idle, requires management |
+| ClickHouse with aggregated marts | Fixed cost of the cluster | Sub-second latency with many concurrent users | Data must be loaded and maintained |
+
+The break-even point on cost alone can be calculated. A dedicated cluster of USD 1,500 per month, at USD 5 per TB on Athena, is equivalent to 1,500 / 5 = 300 TB scanned per month, that is about 10 TB per day. An 8-node Trino cluster always on at USD 4,000 per month corresponds to 4,000 / 5 = 800 TB per month. Below these thresholds Athena costs less; above, the cluster pays off. A team of three analysts with twenty exploratory queries a week stays very far from break-even and a fixed cluster would stay idle almost all the time.
+
+The latency and concurrency limit however kicks in before the economic one. A customer-facing dashboard with tens of thousands of queries per day and a response target under 2 seconds must be served by aggregated marts in an engine designed for low latency, even if the terabytes scanned would be few.
+
+## Three mistakes that multiply costs and times
+
+### Writing SELECT * on a columnar table
+
+The symptom is a cost per query proportional to the number of columns of the table. On a row-based database like PostgreSQL the effect is modest because the page contains the whole row anyway, and for this reason the habit remains. In Parquet each column is a separate block: reading 80 columns when the report uses 3 multiplies the bytes by 80 / 3, about 27 times. The fix is to list only the necessary columns and enforce it in the BI models.
+
+### Believing that LIMIT reduces the data scanned
+
+The symptom is a test query with `LIMIT 10` that costs as much as a full scan. It seems a sensible precaution, but with an `ORDER BY occurred_at DESC` the engine must read all the files to know which are the ten most recent rows. The fix is to filter on the partition key, for example `WHERE dt >= DATE '2026-11-10'`, because it is the filter, not the `LIMIT`, that reduces the bytes.
+
+### Registering partitions at every execution
+
+The symptom is a pipeline that runs `MSCK REPAIR TABLE` before each query and takes minutes. The cause is that the command recursively lists all the prefixes on S3, and with five years of history they are thousands. The fix is Partition Projection for stable schemas, or a table format such as Iceberg that keeps the list of files in its own metadata.
+
+## Check before connecting a dashboard to the lake
+
+1. A query scans 600 GB at USD 5 per TB: how much does it cost, and how much after selecting 4 columns out of 80 and one month out of 12?
+
+<details>
+<summary>Show answer</summary>
+
+Before: 600 / 1,000 × 5 = USD 3. After: 600 × (4 / 80) × (1 / 12) = 600 × 0.05 × 0.0833 = 2.5 GB, so 2.5 / 1,000 × 5 = USD 0.0125. The reduction is 240 times.
+
+</details>
+
+2. Why can a query with `LIMIT 10` and a global `ORDER BY` cost as much as a full scan?
+
+<details>
+<summary>Show answer</summary>
+
+To know which are the first ten rows in order, the engine must read all the rows of the table or of the selected partitions. The `LIMIT` intervenes after the sort, so it does not reduce the bytes scanned. The filter on the partition does.
+
+</details>
+
+3. A dedicated cluster costs USD 2,500 per month: from how many TB scanned per month does Athena at USD 5 per TB cost more?
+
+<details>
+<summary>Show answer</summary>
+
+2,500 / 5 = 500 TB per month, that is about 16.7 TB per day. Below this threshold Athena costs less. If however the required concurrency or latency are not sustainable on the serverless engine, the switch can pay off sooner.
+
+</details>
+
+4. What is Partition Projection for and when is it not suitable?
+
+<details>
+<summary>Show answer</summary>
+
+It allows Athena to compute the partition paths from a rule (for example a date range) without reading the catalog and without `MSCK REPAIR TABLE`. It works when the prefix scheme is regular and predictable. It is not suitable for partitions with irregular or non-enumerable values, where an explicit catalog or Iceberg are more appropriate.
+
+</details>

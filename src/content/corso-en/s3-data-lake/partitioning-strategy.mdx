@@ -1,0 +1,208 @@
+---
+enSlug: "partitioning-strategies-for-data-lakes"
+translationReviewed: true
+title: "Partitioning strategies for data lakes"
+description: >-
+  Choose the partition key of a Parquet table on S3 starting from the real query filters, calculate file size and fix the small files case.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 2
+category: Technical
+headerImage: /course-headers/s3-data-lake-partitioning-strategy-ginnytech-ad.webp
+headerImageAlt: Partitioning strategy - official lesson image on GinnyTech
+difficulty: avanzato
+duration: 35 min
+prerequisites:
+  - s3-data-lake/introduzione-object-storage
+learningObjectives:
+  - Calculate from the daily growth in MB the time granularity that keeps Parquet files between 128 and 512 MB
+  - Estimate the number of files, GET requests and cost per query of a partitioning scheme before adopting it
+  - Rewrite a table with date partitioning and internal ordering of Row Groups using PySpark
+  - Decide whether to partition a zone of the lake by event date or by ingestion date
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A data engineer must speed up queries on a marketing events table of 15 GB per day and decides to partition it by `dt`, `country`, `device` and `campaign_id`. A month later the bucket contains 4.2 million Parquet files, and a query on the last week spends almost all its time listing prefixes and opening connections before reading a single useful byte. This is a scenario constructed with example numbers, but it reproduces an error that is often met: the size of the table has nothing to do with it, the failure comes from how the folders were cut.
+
+## Four million files of 107 KB and a week of queries
+
+The table grows by 15 GB per day in compressed Parquet, so about 450 GB per month. The team reasons like this: the more columns I put in the path, the less data the engine will have to read. The path becomes `dt=2026-11-12/country=IT/device=iOS/campaign_id=8841/`, and each combination of values produces at least one file.
+
+With 40 countries, 4 devices and 900 active campaigns the theoretical combinations per day are 144,000. Not all of them get populated, and the real count after a month is 4.2 million files, that is about 140,000 per day. Dividing 450 GB by 4.2 million files gives an average weight of about 107 KB: far less than the threshold below which an S3 object becomes uneconomical to read.
+
+An analyst asks for the events of the last 7 days without filtering by campaign. The engine must retrieve from the catalog over 980,000 files (140,000 × 7) and for each one pay an HTTP request and a Parquet footer to read. The fixed latency of a GET on S3 is of the order of 30 ms. Executed serially, 980,000 requests of 30 ms are 29,400 seconds; with 200 requests in parallel about 147 seconds remain, almost two and a half minutes, of latency alone. The useful data are a few gigabytes, but the time goes in the number of objects.
+
+> **Key idea:** on an object storage the cost of a query depends on the number of files opened as much as on the bytes read, so folders serve to cut time into large slices, and secondary filters are resolved inside the file.
+
+## How a partition becomes HTTP requests
+
+A Hive-style partition is only a convention on the names of objects: `dt=2026-11-12/` is a prefix, not a data structure. When the engine receives the query, the coordinator consults the catalog (for example AWS Glue Data Catalog), identifies the prefixes compatible with the `WHERE` and for each prefix lists the objects with `ListObjectsV2`, which returns at most 1,000 keys per page. Then it distributes the files to the workers, which read the Parquet footer and only afterward the necessary Row Groups.
+
+```mermaid
+flowchart LR
+    Q["Query with filter on dt"] --> C["Glue catalog (partitions)"]
+    C --> P["Selected prefixes (pruning)"]
+    P --> L["ListObjectsV2 (1,000 keys per page)"]
+    L --> F["One GET per Parquet footer"]
+    F --> R["Read only the useful Row Groups"]
+```
+
+Pruning, that is the discarding of prefixes that are not needed, happens before the first `LIST`, and it is the cheapest possible saving. But every partition level multiplies the number of prefixes. The number of files is, in the worst case, the product of the cardinalities of the partition columns multiplied by the number of writes per prefix, and for this reason adding a column such as `campaign_id` or `user_id` makes the count grow by orders of magnitude.
+
+Three practical rules follow. The key must appear in the `WHERE` of the great majority of queries, otherwise pruning does not trigger. It must have low cardinality, and for event tables it is almost always a time granularity. Finally it must produce files large enough: in sizing we use as a reference 128-512 MB per Parquet file, a value that balances the engine's parallelism with the fixed cost of every request.
+
+## Sizing the partition from the daily growth
+
+The time granularity is not chosen by habit but with a calculation. You start from the daily growth of the table in compressed Parquet, divide by the target file size and check that the result makes sense.
+
+Let us return to the table of 15 GB per day and set a target of 256 MB per file. Worked numerical example, rounding up:
+
+1. Daily growth: 15 GB × 1,000 = 15,000 MB per day.
+2. Files per daily partition: 15,000 MB / 256 MB = 58.6, so 59 files per day.
+3. Files over the 7-day window: 59 × 7 = 413 files, against the 980,000 of the four-column scheme.
+4. Fixed latency: 413 × 30 ms = 12.4 seconds serially, that is less than 0.1 seconds with 200 requests in parallel.
+5. GET request cost, with an indicative list price of USD 0.0004 per 1,000 requests (check the rate of your region): the four-column scheme costs 980,000 / 1,000 × 0.0004 = USD 0.39 per query, the daily scheme 413 / 1,000 × 0.0004 = USD 0.00017.
+
+With 100 queries per day the difference is USD 39 against 1.7 cents of a dollar, in requests alone, without counting the time. The ratio between the two schemes is 980,000 / 413, about 2,373 times.
+
+The same calculation holds in reverse for small tables. A table of invoice master data that grows by 20 MB per day, partitioned by day, produces a 20 MB file per day, below the 128 MB threshold. An adequate file is obtained by aggregating by period: 128 MB / 20 MB per day = 6.4 days, so the right granularity is the week or the month (20 MB × 30 = 600 MB per month, a file in line with the target). Partitioning the same table by hour would produce 8,760 files of under 1 MB per year.
+
+The summary rule: below about 4 GB per month you partition by month, between 4 GB and 400 GB per month by day, and only beyond a few hundred GB per day does it make sense to go down to the hour. These are thresholds derived from the 128 MB per file constraint and must be recalculated if the format or the compression changes.
+
+## Sorting inside the file instead of nesting folders
+
+When you give up `country` and `campaign_id` as folders, the problem of filtering by these columns remains. The solution is to sort the rows before writing the file. Every Parquet Row Group records in the footer the minimum and maximum value of each column; if the rows are sorted by `country`, the Row Groups of a single country have a narrow `[min, max]` range and the engine can discard the others without reading them. If instead the rows are mixed, every Row Group contains all the countries, the ranges cover the whole alphabet and the statistics exclude nothing.
+
+Writing is done with a Spark job that partitions by `dt` and sorts inside each file. The following code is a complete PySpark job:
+
+```python
+# Daily compaction: reads the micro-files of the raw zone and writes sorted Parquet
+from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("compact-marketing-events").getOrCreate()
+
+day = "2026-11-12"
+src = f"s3://acme-lake-prod/raw/marketing_events/ingested_date={day}/"
+dst = "s3://acme-lake-prod/curated/marketing_events/"
+
+df = spark.read.parquet(src)
+
+# 59 files of about 256 MB: 15,000 MB / 256 MB = 58.6 rounded up
+n_files = 59
+
+(
+    df.repartitionByRange(n_files, "country", "device", "campaign_id")
+      .sortWithinPartitions("country", "device", "campaign_id")
+      .write.mode("overwrite")
+      .option("compression", "zstd")
+      .option("parquet.block.size", 128 * 1024 * 1024)
+      .partitionBy("dt")
+      .parquet(dst)
+)
+```
+
+In the code `repartitionByRange` splits the data into contiguous ranges of `country`, `device` and `campaign_id`, and `sortWithinPartitions` sorts the rows inside each file. The result is that a query on `country = 'IT' AND device = 'iOS'` opens the 59 files of the day, reads the footers, and downloads only the Row Groups in which the range includes `IT` and `iOS`. No additional folder was created.
+
+The limit of sorting is that it favors the first columns of the list. For `campaign_id`, in third position, the benefit depends on how much the first two columns split the data. If queries frequently filter by `campaign_id` alone, on high-cardinality columns it is worth adding Parquet Bloom filters, discussed in the lesson on performance.
+
+## Auditing an existing table from the command line
+
+Before changing the schema you measure the current state. The `aws s3 ls` command with `--summarize` counts objects and bytes of a prefix, and a small calculation is enough to obtain the average weight of the files:
+
+```bash
+# Count files and bytes of one day of data and compute the average weight per file
+PREFIX="s3://acme-lake-prod/curated/marketing_events/dt=2026-11-12/"
+
+aws s3 ls "$PREFIX" --recursive --summarize | tail -n 2 > /tmp/summary.txt
+OBJS=$(grep "Total Objects" /tmp/summary.txt | awk '{print $3}')
+BYTES=$(grep "Total Size" /tmp/summary.txt | awk '{print $3}')
+
+# Average weight in KB: bytes / objects / 1024
+echo "objects: $OBJS  average weight KB: $((BYTES / OBJS / 1024))"
+
+# A value under 51200 (50 MB) signals a small files problem
+```
+
+The comparison with the threshold works on real data: on the four-column scheme the command reports about 140,000 objects per day and an average weight of 107 KB; after compaction, 59 objects with an average weight of about 254 MB (15,000 MB / 59). The scan ratio, that is the fraction of the table's bytes read by a typical query, completes the audit: a weekly query on an annual table well partitioned by date reads about 7/365, that is 1.9% of the files, even before counting Row Group skipping.
+
+The streaming case deserves a separate step. If a consumer writes to S3 every 5 minutes, 288 batches per day arise (24 × 60 / 5), and 15,000 MB / 288 = 52 MB per file: already under the target, and the situation worsens if the load is split across several Kafka partitions, because each writer produces its own file. The nightly compaction of the previous day, as in the PySpark job above, brings the day back to 59 files.
+
+## Event date or ingestion date
+
+On an events table there are two candidate time columns: `event_date`, the moment the fact occurred, and `ingested_date`, the moment the record arrived in the lake. The choice depends on the zone of the lake.
+
+In the `raw` zone it is better to partition by `ingested_date`. Each batch writes in append to today's folder without ever reopening past days, even when late events arrive. In the `curated` and `analytics` zones `event_date` is better, because dashboards and managers' questions concern when the order or the click occurred.
+
+A numerical example explains the cost of the switch. Suppose 2% of events arrive one day late: 15,000 MB × 2% = 300 MB of late events per day. If the curated zone is partitioned by event date, every night the job must recompute a sliding window and not only the current day. With a window of 3 days you rewrite 15 GB × 3 = 45 GB per day, but you get that the orders of 10 November, including those that arrived at 00:05 on the 11th, are all in the `dt=2026-11-10` partition. With `ingested_date` also on the curated zone you avoid the rewrite, but a query on `event_date = '2026-11-10'` does not find the orders of 23:58 loaded after midnight, or has to scan the entire lake.
+
+The compromise is therefore between rewrite cost and completeness of the numbers. For analysis tables completeness wins, and the sliding window must be sized on the real tail of the delay: if 99.9% of events arrive within 3 days, 3 days are enough. Iceberg tables handle this problem with hidden partitioning and partition evolution, the topic of the dedicated lesson.
+
+## Three mistakes that pulverize the table
+
+### Partitioning on high-cardinality columns
+
+The symptom is a file count that grows more than the table and slow queries on filters that do not concern the partition column. It seems reasonable because `user_id` or `campaign_id` appear in many queries, and you think that a folder per value eliminates useless data. The reason for the failure is that every distinct value is a prefix and every prefix contains at least one file: with 900 campaigns, 40 countries and 4 devices, the number of combinations is 900 × 40 × 4 = 144,000 per day. The fix is to keep only the date as a folder, sort by the other columns inside the file and, if point lookup is needed, add Bloom filters.
+
+### Choosing a finer granularity than growth allows
+
+The symptom is an enormous quantity of small files on a modest table. It seems reasonable because hourly partitioning is a default in many examples and gives the impression of faster queries. The cause is the absence of the calculation: if the table grows by 20 MB per day, each hour produces less than 1 MB. It is fixed with the formula of the sizing paragraph: divide the growth by the 128 MB target and round the granularity up, for example to month.
+
+### Wrapping the partition column in a function
+
+The symptom is a query on one month that scans all the history, with a cost equal to that of a query without a filter. The code seems correct because the filter is there, for example `WHERE date_format(dt, '%Y-%m') = '2026-11'`. The reason is that the engine must evaluate the function for each partition, so it cannot decide from the metadata alone which prefixes to exclude. The fix is to express the filter as a direct comparison on the column:
+
+```sql
+-- Athena/Trino: direct comparison on dt, pruning discards the prefixes out of range
+SELECT campaign_id,
+       count(*)         AS conversions,
+       sum(revenue_eur) AS total_revenue_eur
+FROM acme_lake.marketing_events
+WHERE dt >= DATE '2026-11-01'
+  AND dt <  DATE '2026-12-01'
+  AND country = 'IT'
+  AND device  = 'iOS'
+GROUP BY campaign_id
+ORDER BY total_revenue_eur DESC;
+```
+
+The filter on `dt` selects the prefixes of the month, while `country` and `device` exploit the statistics of the Row Groups written in order by the PySpark job. The cost of a query of this type on 450 GB per month depends on selectivity, but the files opened remain 59 × 30 = 1,770, not millions.
+
+## Check before fixing the partition key
+
+1. A table grows by 6 GB per day in compressed Parquet and your target is a 256 MB file: how many files does a daily partition produce, and is the granularity adequate?
+
+<details>
+<summary>Show answer</summary>
+
+6 GB × 1,000 = 6,000 MB per day. 6,000 / 256 = 23.4, that is 24 files per day, each of about 250 MB. The daily granularity is adequate: the files are above the minimum threshold of 128 MB and not too numerous. Going down to the hour would give 250 MB / 24 = about 10 MB per file, too small.
+
+</details>
+
+2. A weekly query on an annual table partitioned by day reads 12% of the total bytes. Does pruning work?
+
+<details>
+<summary>Show answer</summary>
+
+No. Seven partitions out of 365 correspond to 7 / 365 = 1.9% of the bytes, before Row Group skipping. A 12% indicates that the filter is not recognized by the engine, for example because the partition column is wrapped in a function, or that the query does not filter the partition column and reads many days.
+
+</details>
+
+3. Why partition the raw zone by `ingested_date` and the curated zone by `event_date`?
+
+<details>
+<summary>Show answer</summary>
+
+In raw every batch writes in append to the current day's folder and never reopens past days, even with late events. In curated the analysts' queries filter by when the event occurred; partitioning by `event_date` avoids full scans, at the price of rewriting a sliding window of days to include late events.
+
+</details>
+
+4. A consumer writes to S3 every 10 minutes 20 GB per day. How many files arise per day, how much do they weigh on average and what do you do?
+
+<details>
+<summary>Show answer</summary>
+
+There are 24 × 60 / 10 = 144 writes per day. 20,000 MB / 144 = about 139 MB per file, already within the 128-512 MB band, so compaction is less urgent, but it remains useful if several parallel writers multiply the files per batch. You measure with `aws s3 ls --summarize` and compact only if the average weight drops below about 50 MB.
+
+</details>
