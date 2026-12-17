@@ -1,0 +1,259 @@
+---
+enSlug: "dbt-and-the-role-of-the-analytics-engineer"
+translationReviewed: true
+title: "dbt and the role of the analytics engineer"
+description: >-
+  How dbt brings software engineering to SQL transformations: the DAG with
+  ref() and source(), staging-intermediate-marts layering, tests on data
+  contracts and the choice between table and incremental materialization, with
+  a fan-out calculated row by row.
+module: "Module 16: Analytics engineering with dbt"
+order: 2
+category: Technical
+headerImage: /course-headers/analytics-engineering-dbt-e-ruolo-dell-analytics-engineer-ginnytech-ad.webp
+headerImageAlt: "dbt and the role of the analytics engineer - official lesson image on GinnyTech, created by AD"
+difficulty: intermediate
+duration: 30 min
+prerequisites:
+  - data-warehousing/data-modeling
+learningObjectives:
+  - Distinguish the responsibilities of the analytics engineer from those of the platform data engineer and the business analyst
+  - Structure a dbt project in three layers (staging, intermediate, marts) using source() and ref() to build the DAG
+  - Calculate the fan-out of a 1:N join between orders and payments and fix it with a pre-aggregation and a unique test
+  - Choose between table and incremental materialization based on volume, rebuild time and event delay
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+An Italian e-commerce business with €12 million of annual revenue reaches quarter-end with two different numbers for the same net revenue: finance reports `€3,000,000`, marketing `€3,420,000`, that is `14%` more (constructed scenario with example numbers). Inside the Business Intelligence tool live sixteen hand-saved SQL views and four procedures scheduled at three in the morning. One view excludes partial returns, the other doesn't, and one procedure runs before the courier's payments arrive.
+
+The database works and so does the SQL language. What's missing is a single place where the net revenue calculation rule is written once, versioned, tested and run in the right order. That place is the dbt project, and whoever builds and maintains it is the analytics engineer.
+
+> **Key idea:** dbt turns every business query into a `SELECT` model inside a verified dependency graph: the logic lives in a single place, the compiler decides the execution order, and no number reaches the dashboard without having passed the tests on its own key.
+
+## Two revenue figures in the same board meeting: where the divergence comes from
+
+The data engineers load the raw tables of the ERP, the website and the payment gateway into the warehouse. Analysts, pressed by the day's requests, write three-hundred-line queries directly in the dashboards and copy the calculation of discounts and VAT from one report to another. After eighteen months the operating margin is calculated in eight different queries.
+
+When the ERP changes the code of cancelled orders from `CANC` to `VOID`, one analyst updates three dashboards and forgets five. For two weeks the sales director sees revenue inflated by `€86,000`, until a cross-check with accounting brings the error to light. In parallel, the derived tables are recomputed by `cron` scripts at `03:00` and `03:15` without knowing whether the ERP extraction has finished: a twenty-minute delay and the revenue table runs on the previous day's data.
+
+None of these failures depends on SQL skill. They depend on the fact that production transformations sit outside version control, with no layer separation and no compiler that derives the execution order from the real dependencies between tables. To understand how dbt fills the gap, we first need to clarify who does what.
+
+## The analytics engineer's role between ingestion and decision
+
+The analytics engineer occupies the space between those who move data and those who interpret it. They don't manage the ingestion connectors and don't produce the final analysis: they own the code that turns raw data into reliable tables, with declared names, types, grain and tests. The division of responsibility reads better in a table.
+
+| Role | Owns | Typical tools | Success metric |
+|---|---|---|---|
+| Data engineer | Ingestion, orchestration, warehouse infrastructure | EL connectors, Airflow, Terraform | Freshness and completeness of raw data |
+| Analytics engineer | Versioned SQL transformations, tests, documentation, domain models | dbt, Git, CI | Test coverage on marts and absence of duplicated logic |
+| Business analyst | Questions, analyses, storytelling on the numbers | BI, notebooks | Decisions made on shared numbers |
+
+The boundary is not rigid. In a small team the same person can cover two rows of the table, but the responsibilities remain distinct: whoever moves the data doesn't decide what a valid order means, and whoever builds the chart shouldn't redefine it every time. When the middle row is missing, data engineers spend part of their time rewriting business queries they don't know well, and analysts spend most of the day cleaning `NULL`s and deduplicating logs instead of studying customers.
+
+## The dependency graph: source(), ref() and compilation
+
+In dbt a model is a `.sql` file that contains a single `SELECT` statement, with no hand-written `CREATE TABLE` or `INSERT`. The framework decides whether to materialize it as a view or a table, and in which schema. The glue between models is two Jinja functions: `source()` to read a raw table declared in the sources YAML file and `ref()` to read another model of the project.
+
+When a model calls `{{ ref('stg_orders') }}`, dbt records the dependency, replaces the call with the physical schema and table name of the current environment and builds the directed acyclic graph (DAG) of the whole project. No model starts until its parents have finished and passed their tests. The same code runs in a personal development schema, in a staging schema and in production without changing a line.
+
+```mermaid
+flowchart LR
+    A["source: raw_erp.orders"] --> B["stg_erp__orders (view)"]
+    C["source: raw_payments.transactions"] --> D["stg_payments__transactions (view)"]
+    D --> E["int_payments_pivoted_to_orders"]
+    B --> F["fct_customer_orders (table)"]
+    E --> F
+    F --> G["Revenue dashboard (exposure)"]
+```
+
+The diagram shows two sources, two staging models, one intermediate and one final fact. If `raw_payments.transactions` arrives late, `dbt build` doesn't run `fct_customer_orders` on the previous day's data: it waits, or stops and signals. The three-in-the-morning failure can't recur, because the order no longer depends on the clock but on the graph.
+
+The third lever is the quality contract in the YAML file. Each model declares `unique`, `not_null`, `accepted_values`, `relationships`, and dbt translates each declaration into a query that must return zero rows. If it returns even one, the pipeline stops before publishing the wrong number.
+
+## Three layers, one declared grain for each
+
+The standard structure of a dbt project has three layers with separate tasks. The `staging` layer has a 1:1 relationship with the raw tables: it renames columns, converts types, normalises status codes and discards technical test records, with no joins or aggregations. The `intermediate` layer brings tables to the same grain before crossing them, for example reducing payments to one row per order. The `marts` layer exposes facts and dimensions ready for the business, where each metric is defined only once.
+
+Each model must declare its own grain in a sentence like "one row represents one valid, non-cancelled order". If the sentence can't be written, the model does too many things. Here is the correct rewrite of the initial case, with the `CANC`/`VOID` mapping in a single place.
+
+```sql
+-- models/staging/erp/stg_erp__orders.sql
+-- 1:1 relationship with raw_erp.orders: only rename, cast and status normalisation.
+SELECT
+    order_id,
+    customer_id,
+    toDateTime(order_ts, 'UTC') AS order_at,
+    toDecimal64(order_total_eur, 2) AS order_total_eur,
+    if(status IN ('CANC', 'VOID'), 'cancelled', lower(status)) AS order_status
+FROM {{ source('raw_erp', 'orders') }}
+WHERE order_id != '';
+```
+
+```sql
+-- models/intermediate/finance/int_payments_pivoted_to_orders.sql
+-- Brings payments to a grain of one row per order_id BEFORE the join with orders.
+SELECT
+    order_id,
+    countIf(payment_status = 'captured') AS captured_payments_count,
+    sumIf(payment_amount_eur, payment_status = 'captured') AS captured_amount_eur
+FROM {{ ref('stg_payments__transactions') }}
+GROUP BY order_id;
+```
+
+```sql
+-- models/marts/finance/fct_customer_orders.sql
+-- Final mart: one row per valid order, only ref() to the lower layers.
+{{ config(materialized='table') }}
+
+SELECT
+    o.order_id,
+    o.customer_id,
+    o.order_at,
+    o.order_total_eur,
+    coalesce(p.captured_amount_eur, 0) AS captured_amount_eur
+FROM {{ ref('stg_erp__orders') }} AS o
+LEFT JOIN {{ ref('int_payments_pivoted_to_orders') }} AS p
+    ON o.order_id = p.order_id
+WHERE o.order_status != 'cancelled';
+```
+
+The contract on the mart lives in the YAML file next to the models and declares the grain and the tests on the key.
+
+```yaml
+# models/marts/finance/_finance__models.yml
+version: 2
+
+models:
+  - name: fct_customer_orders
+    description: "One row per valid, non-cancelled order."
+    columns:
+      - name: order_id
+        description: "Primary key of the order in the ERP."
+        tests:
+          - unique
+          - not_null
+      - name: customer_id
+        tests:
+          - not_null
+```
+
+Building the three layers from the first model adds no computation cost, because `staging` and lightweight intermediates are views or subqueries. Restructuring fifty monolithic queries already tied to reports instead takes weeks of field-by-field migration.
+
+## The fan-out counted row by row
+
+The reason the `intermediate` level exists shows up in a numerical example. Take three orders and their payment attempts (example numbers).
+
+| order_id | order_total_eur | Payment attempts | Successful payments |
+|---|---:|---:|---:|
+| A | 100 | 2 (1 declined, 1 successful) | 1 |
+| B | 60 | 1 | 1 |
+| C | 40 | 3 (2 declined, 1 successful) | 1 |
+
+The correct revenue is the sum of the three orders: 100 + 60 + 40 = €200 over 3 orders. But if the final `SELECT` joins `orders` directly with `transactions` and then sums, the 1:N relationship repeats each order once per attempt. The join produces 2 + 1 + 3 = 6 rows instead of 3. The sum becomes 100 × 2 + 60 × 1 + 40 × 3 = 200 + 60 + 120 = €380, while `count(order_id)` returns 6 orders instead of 3.
+
+The gap is 380 − 200 = €180, that is 180 / 200 = 90% of excess revenue, and the number of orders doubles. The query doesn't fail and no error appears in the logs: the total is simply wrong, and stays wrong until someone compares it with accounting. With `int_payments_pivoted_to_orders` the payments become 1 + 1 + 1 = 3 rows, one per order, and the join returns 3 rows with a total of €200. The `unique` test on `order_id` would have been enough to stop the case: with 6 rows and 3 distinct keys the test returns 3 violation rows and `dbt build` stops in a few seconds.
+
+## Materialization: table while it's cheap, incremental when needed
+
+When the marts grow you have to decide how dbt stores them physically. The `table` materialization rebuilds the whole table on every run. The `incremental` materialization processes only the rows that are new or changed since the last time, thanks to the `{% if is_incremental() %}` block. Views remain the natural choice for staging.
+
+The practical rule is to use `table` as long as the full recomputation costs less than two or three minutes and the source counts a few million rows. You switch to `incremental` when the source is an event stream of tens of millions of rows and the full recomputation violates delivery times or inflates costs. An order-of-magnitude calculation helps: a clickstream that grows by `20 million rows` a month, rebuilt every hour, after three years reprocesses about `720 million rows` to produce `28,000 rows` of new data in the last hour's window, so only `0.004%` of the work done is actually useful.
+
+```sql
+-- models/marts/web/fct_sessions_daily.sql
+-- Incremental with a 3-day lookback to catch late events.
+{{
+    config(
+        materialized = 'incremental',
+        incremental_strategy = 'delete_insert',
+        unique_key = 'session_id',
+        partition_by = 'toYYYYMM(session_date)',
+        order_by = '(session_date, session_id)'
+    )
+}}
+
+SELECT
+    session_id,
+    toDate(started_at_utc) AS session_date,
+    count() AS events_count
+FROM {{ ref('stg_web__events') }}
+{% if is_incremental() %}
+WHERE toDate(started_at_utc) >= (SELECT max(session_date) - 3 FROM {{ this }})
+{% endif %}
+GROUP BY session_id, session_date;
+```
+
+Execution always goes through the command that combines models and tests.
+
+```bash
+# First load or logic change: full rebuild of the incremental model
+dbt build --select fct_sessions_daily --full-refresh
+
+# Ordinary runs: only the rows in the lookback window, tests included
+dbt build --select fct_sessions_daily+
+```
+
+Choosing `incremental` too early is a mistake mirroring the opposite one. On a table of `50,000 rows` you introduce the risk of historical drift when business rules change or updates arrive beyond the guard window, and you end up running `--full-refresh` by hand anyway. Leaving as `table` a clickstream log that doubles every month burns compute budget reprocessing years of unchanged history every hour. The threshold times depend on the engine (ClickHouse, Snowflake, BigQuery, DuckDB) and must be measured on your own warehouse, not copied.
+
+## Three mistakes that bring chaos into dbt
+
+The classic case is copying a monolithic query into a dbt file without respecting the layers. The result is a `SELECT` with a hard-wired table name, a 1:N join before aggregating and no filter on cancelled orders. Below are the three mistakes a reviewer must recognise in a pull request.
+
+### Hard-wiring physical table names instead of using source() and ref()
+
+The symptom is a model that works in the SQL terminal but behaves unpredictably with `dbt build`. Writing `FROM raw_erp.orders` seems quicker because it avoids declaring the sources YAML file. What happens is that dbt doesn't see the dependency, leaves it out of the graph, runs the models in an order that doesn't respect it and prevents tests from running in an isolated schema, even overwriting production tables during trials. You fix it by replacing every physical name with `source()` in staging and `ref()` elsewhere, and checking that the graph shows the edge.
+
+### Joining tables with different grain in the final model
+
+The symptom is a total higher than the true one with no visible error, like the `€380` against `€200` in the example. It seems reasonable because it saves an intermediate file and works on the hundred orders checked by eye in development. In production the 1:N relationship repeats each order per payment attempt. You fix it by bringing the child table to the same grain as the parent table in an `int_` model before the join.
+
+### Releasing a model without a test on the primary key
+
+The symptom is an error discovered weeks later, when the accounts don't match the balance sheet. It seems harmless because in development the result is correct. What happens is that a join's fan-out or a duplicate load of the source gets into the table without an alarm. You fix it by adding `unique` and `not_null` on the declared key and letting `dbt build` block the pipeline.
+
+## Check before approving a dbt pull request
+
+Before merging a model into the main branch it's worth verifying five points. The model uses only `source()` in staging and `ref()` elsewhere, with no schemas written in the clear. The `stg_` models limit themselves to renaming and typing a single source. Before every `LEFT JOIN` the right-hand table has one row per join key. The YAML file declares the grain and the tests on the key. If the materialization is incremental, the filter includes an overlap window.
+
+The metric that distinguishes a governed project from a heap of renamed queries is the percentage of marts covered by tests on the primary key, which must be at `100%`, together with the number of direct references to raw tables outside staging, which must be exactly zero.
+
+## Check on your own dbt queries
+
+1. An €80 order has three payment attempts and the final model does a direct `LEFT JOIN` with the transactions table before `sum(order_total_eur)`. What is that order's contribution to the total and how do you fix it?
+
+<details>
+<summary>Show answer</summary>
+
+The contribution is `80 × 3 = €240` instead of `€80`, because the order's row appears once per attempt. You fix it by aggregating payments to one row per `order_id` in an `int_` model before the join and adding the `unique` test on `order_id` in the mart.
+
+</details>
+
+2. Why should `source()` be used only in the `staging` layer and which problems does this rule avoid?
+
+<details>
+<summary>Show answer</summary>
+
+Concentrating `source()` in staging means the cleaning, casting and technical deduplication of a source live in a single model. If two marts read the same raw table, the logic is duplicated and sooner or later diverges, producing two different numbers for the same concept.
+
+</details>
+
+3. An events table grows by 20 million rows a month and today holds 240 million. How many rows does an hourly `table` rebuild reprocess and when would you move to `incremental`?
+
+<details>
+<summary>Show answer</summary>
+
+It reprocesses all `240 million rows` on every run, to produce a tiny fraction of new rows. The move to `incremental` is justified when the full rebuild exceeds delivery times or the compute budget; with these volumes the real time must be measured, but the monthly growth makes the switch almost certain.
+
+</details>
+
+4. Which parameter makes an incremental model safe with respect to late events and what happens if you omit it?
+
+<details>
+<summary>Show answer</summary>
+
+The lookback window, for example the last three days recomputed on every run together with a consistent `unique_key`. Without it, events that arrived after the last run stay out of the table and the total stays below reality until someone runs a `--full-refresh`.
+
+</details>

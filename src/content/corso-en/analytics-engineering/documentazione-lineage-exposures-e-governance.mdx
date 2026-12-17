@@ -1,0 +1,248 @@
+---
+enSlug: "environments-deployment-and-release-discipline"
+translationReviewed: true
+title: "Environments, deployment and release discipline"
+description: >-
+  How to separate dev, staging and prod environments in a dbt project on ClickHouse,
+  promote marts with EXCHANGE TABLES without downtime, prepare rollbacks,
+  exposures and release notes, and calculate how much unavailability a Blue/Green deploy avoids.
+module: "Module 16: Analytics engineering with dbt"
+order: 9
+category: Decision
+headerImage: /course-headers/analytics-engineering-documentazione-lineage-exposures-e-governance-ginnytech-ad.webp
+headerImageAlt: >-
+  Environment and deploy - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 32 min
+prerequisites:
+  - analytics-engineering/seed-macro-e-package-riusabili
+learningObjectives:
+  - Separate dev, staging and prod environments with distinct dbt targets and write permissions reserved for the orchestrator's service account
+  - Promote a rebuilt mart with EXCHANGE TABLES after a gate on the row count and prepare the rollback command
+  - Calculate the unavailability window of a non-atomic full-refresh and compare it with a Blue/Green deploy
+  - Declare exposures and write a release note that makes the impact of a logic change visible
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+One Friday at 17:30 a pull request is merged that changes the commission formula in the `fct_sales_commissions` mart. `dbt run --full-refresh` starts straight away in production, with no pass through a staging environment, no rollback plan and no notice to the sales reps (reconstructed case with example numbers). The table is deleted and rebuilt, but at minute 24 the job times out because of a memory limit on 2022 data that in development, filtered to seven days, had never been read.
+
+The production table no longer exists. The dashboards of 80 sales reps stay broken until Monday at 09:00, that is for `63.5` hours, and nobody knows how to go back.
+
+> **Key idea:** in production you never destroy the table that is serving users before having built and tested in full the one that must replace it: you build alongside and swap the pointers in an atomic operation.
+
+## Friday at 17:30: what really went wrong
+
+The failure doesn't come from the complexity of the query. It comes from three process choices that each seemed reasonable. The first: there was no pre-production environment where the whole graph ran on full volumes, and the code went from the reduced local schema straight to `analytics_prod`.
+
+The second: `--full-refresh` first runs `DROP` or `TRUNCATE` and then rebuilds. For the expected 25 minutes of rebuild the dashboards show `Table does not exist`, and if the query fails before the end the previous table is gone. The third: nobody had kept a copy or written a release note, so whoever was on call didn't know what had changed or how to go back in thirty seconds.
+
+The release discipline that avoids this sequence rests on three elements: separate environments with different permissions, promotion with atomic swap and a ready rollback, and a registry of dependencies that says who to notify. We start with the environments.
+
+## Three environments, three levels of permissions
+
+The `dev` environment is individual: every developer works in their own `dbt_dev_<name>` schema with a reduced data window, for example the last seven days, to iterate in a few seconds. The `staging` environment compiles and tests the models on the full real volumes, in `analytics_staging` or in temporary per-pull-request schemas like `dbt_ci_pr_<id>`. The `prod` environment is `analytics_prod` and is written only by the orchestrator's service account, from a certified Git tag.
+
+| Environment | Schema | Data volume | Who can write | Purpose |
+|---|---|---|---|---|
+| dev | `dbt_dev_<name>` | Last 7 days | The developer | Fast iteration |
+| staging | `analytics_staging`, `dbt_ci_pr_<id>` | Full history | CI and orchestrator | Tests on real volumes, duration, memory |
+| prod | `analytics_prod` | Full history | Only `svc_dbt_prod_orchestrator` | Serve dashboards and jobs |
+
+The separation is expressed with dbt targets. Each developer's profile contains only `dev`, while the `staging` and `prod` targets live on the orchestrator server with credentials read from secrets. Humans have on `analytics_prod` only the `SELECT` permission, useful to compare results with a Data Diff.
+
+```yaml
+# profiles.yml on the CI/CD server: credentials come from environment variables, never from the repository
+analytics:
+  target: staging
+  outputs:
+    staging:
+      type: clickhouse
+      host: "{{ env_var('CH_HOST') }}"
+      user: svc_dbt_prod_orchestrator
+      password: "{{ env_var('CH_PASSWORD') }}"
+      schema: analytics_staging
+      threads: 4
+    prod:
+      type: clickhouse
+      host: "{{ env_var('CH_HOST') }}"
+      user: svc_dbt_prod_orchestrator
+      password: "{{ env_var('CH_PASSWORD') }}"
+      schema: analytics_prod
+      threads: 4
+```
+
+Sharing in local `profiles.yml` files the password of the user with `CREATE`, `DROP` and `INSERT` permissions on `analytics_prod` guarantees that sooner or later someone will run `dbt run --target prod` from a dirty branch. An audit on `system.query_log` reveals who wrote to production outside the orchestrator.
+
+```sql
+-- Audit: writes to analytics_prod in the last 7 days by users other than the orchestrator.
+SELECT
+    event_time,
+    initial_user,
+    query_kind,
+    query
+FROM system.query_log
+WHERE event_date >= today() - 7
+  AND current_database = 'analytics_prod'
+  AND query_kind IN ('Create', 'Drop', 'Alter', 'Insert')
+  AND initial_user != 'svc_dbt_prod_orchestrator'
+ORDER BY event_time DESC;
+```
+
+## The dev, staging and prod promotion step by step
+
+A change crosses the environments in order. The developer opens the pull request and CI runs a build of the modified models only and their descendants. After approval, the staging job rebuilds the marts involved on the full volumes and tests them. Only with green tests does the promotion to production start.
+
+```mermaid
+flowchart LR
+    A["dev (7 days)"] --> B["Pull request: dbt build --select state:modified+"]
+    B --> C["staging: build on full history"]
+    C --> D{"Green tests and row gate"}
+    D -->|"yes"| E["EXCHANGE TABLES to prod"]
+    D -->|"no"| F["Prod intact, fix in dev"]
+    E --> G["Old prod kept in staging for the rollback"]
+```
+
+For first-level marts, those on which balance sheets and compensation depend, the new code stays in `analytics_staging` for a full overnight cycle, about 24 hours, during which times, memory consumed and KPI reconciliation are checked. For trivial changes the window isn't needed, as we'll see further on.
+
+```bash
+# Build of the modified models only and their descendants in the staging schema
+dbt build --select state:modified+ --defer --state ./prod-artifacts --target staging
+
+# Full build of the critical mart, tests included, before the promotion
+dbt build --select fct_sales_commissions --full-refresh --target staging
+```
+
+## Blue/Green on ClickHouse with EXCHANGE TABLES
+
+Instead of overwriting `analytics_prod.fct_sales_commissions` in place, the job builds the new version in the twin table `analytics_staging.fct_sales_commissions`. When the tests are green you run `EXCHANGE TABLES`, which on databases with the `Atomic` engine swaps the two names atomically: it's an operation on metadata only, so it copies no data, and users never see a missing or partial table. The old production ends up in the staging schema and stays there as a parachute.
+
+Before the swap you need a gate that compares the two tables. With example numbers, suppose `1,200,000` rows in production and `1,236,000` in staging after the change: the variation is (1,236,000 − 1,200,000) / 1,200,000 = 3%, compatible with the period's growth, and the gate gives the go-ahead. If instead staging had `1,128,000` rows, the variation would be (1,128,000 − 1,200,000) / 1,200,000 = −6%, below the −5% threshold, and the deploy would stop to understand where 72,000 rows went.
+
+```sql
+-- Step 1: pre-promotion gate. Compares staging and prod rows and blocks an abnormal drop.
+SELECT
+    (SELECT count() FROM analytics_staging.fct_sales_commissions) AS staging_rows,
+    (SELECT count() FROM analytics_prod.fct_sales_commissions) AS prod_rows,
+    round((staging_rows - prod_rows) * 100.0 / nullIf(prod_rows, 0), 2) AS delta_rows_pct,
+    if(staging_rows > 0 AND delta_rows_pct >= -5.0, 'READY_FOR_SWAP', 'ABORT_DEPLOY') AS deploy_gate;
+
+-- Step 2: atomic promotion. The validated table becomes prod, the old prod moves to staging.
+EXCHANGE TABLES analytics_prod.fct_sales_commissions
+            AND analytics_staging.fct_sales_commissions;
+
+-- Step 3: rollback. The same command brings the previous version back to prod without recomputing anything.
+EXCHANGE TABLES analytics_prod.fct_sales_commissions
+            AND analytics_staging.fct_sales_commissions;
+```
+
+The rollback is the same command because the swap is symmetric. This holds as long as nobody rebuilds `analytics_staging.fct_sales_commissions` for another release, so the job must keep the previous copy until the end of the observation window and not rerun the staging build before closing it.
+
+## The release arithmetic: unavailability with and without Blue/Green
+
+The advantage of the atomic swap is measured by comparing the unavailability windows in the Friday scenario (example numbers). The full rebuild takes 25 min under normal conditions and the dashboards of 80 sales reps read the table every working day.
+
+With the non-atomic release `DROP` plus `CREATE ... AS SELECT`, the unavailability equals the duration of the rebuild: 25 min in the good case. In the timeout case, the table is missing until manual restoration and the unavailability rises from 25 min to 63.5 hours, that is 63.5 × 60 = 3,810 min, an increase of 3,810 / 25 = 152.4 times. With the Blue/Green release, the 15 min build on staging alone doesn't touch production: the unavailability for users is 0 sec in the good case, and in the timeout case it stays 0 sec because the production table was never touched. The recovery time after an anomaly reported later goes from the hours of a rebuild to the time of typing a command, under 2 min.
+
+The difference is not a speed optimisation. With a non-atomic release the duration of the failure depends on the point where the rebuild fails, and that point can't be controlled. With Blue/Green the worst outcome is a failed staging build, which has no effect on users.
+
+## Exposures and release notes: who to notify before changing
+
+A logic change on an existing KPI has a second risk, of a communicative nature. If the accounting correction agreed with finance modifies historical numbers and nobody knows, on Wednesday morning managers open tickets thinking of a fault. dbt `exposures` declare which dashboards and processes depend on each mart, so before release the team knows who to notify.
+
+```yaml
+# models/marts/sales/_sales__exposures.yml
+version: 2
+
+exposures:
+  - name: sales_commissions_dashboard
+    type: dashboard
+    maturity: high
+    url: https://bi.example.com/dashboards/commissions
+    description: "Dashboard consulted every day by the 80 sales reps to check the commissions earned."
+    depends_on:
+      - ref('fct_sales_commissions')
+    owner:
+      name: Team Sales Operations
+      email: sales-ops@example.com
+```
+
+Alongside the declaration goes a short release note published in the dedicated channel, written with the same scheme every time, so that whoever reads it immediately finds what changes, why, how much it weighs on historical numbers and from when.
+
+> **Release note, `fct_sales_commissions` v2:** from 2 March the commission includes the credit notes issued in the month.
+> Impact: the historical commissions of the previous 12 months fall by 1.8% on average.
+> Reason: correction agreed with finance, which already excluded credit notes from revenue.
+> Rollback available for 7 days: the data owner can bring back the previous version in under 2 min.
+
+## Immediate release or 24-hour window: the rule by criticality
+
+After a green CI, is it better to send the change straight to production or let it mature 24 hours in staging? It depends on the damage the error can do, not on the size of the code. Models are classified by criticality, for example `tier_1_board` for those on which balance sheets and compensation depend and `tier_3_internal` for internal analyses.
+
+Fixing a typo in a column description, adding a non-destructive column or a new model not yet connected to management dashboards can go straight to production, with a Blue/Green swap. Rewriting the formula of a top-level KPI like MRR, margin or commissions, or the incremental filter of a table of billions of rows, requires the 24-hour window in `analytics_staging` and, when the BI teams need to adapt, dbt model versions with `latest_version` and `deprecation_date`, which keep both the old and the new table online for 30 days. Applying the same bureaucracy to a typo and to the rewrite of commissions slows everything down without protecting anything.
+
+## Three mistakes in release management
+
+The three mistakes are connected to each other and can be recognised by the traces they leave. Each has a process fix, not a SQL code fix.
+
+### Write permissions on the production schema for developers
+
+The symptom is a production table modified outside any pull request, detectable in the `system.query_log` audit. It seems reasonable because it speeds up urgent fixes and everyone knows what they're doing. What happens though is that a `dbt run --target prod` starts by mistake from a test branch. You fix it by leaving humans only `SELECT` on `analytics_prod` and assigning `CREATE`, `ALTER`, `INSERT` and `EXCHANGE TABLES` to the `svc_dbt_prod_orchestrator` role, kept in the CI server's secrets.
+
+### Full-refresh in production without building first in staging
+
+The symptom is a dashboard with a missing-table error for the whole duration of the rebuild, and in the worst case the table destroyed. It seems reasonable because the query works in development on the seven days of data. What happens is that on three years of data memory limits appear that the development filter was hiding. You fix it by always building and testing first in `analytics_staging` and then swapping atomically with `analytics_prod`.
+
+### Changing business logic without exposures or release notes
+
+The symptom is a burst of tickets the day after the release, from managers who see historical numbers change. It seems reasonable because the correction had already been agreed with one department. What happens is that the other departments don't know and interpret the change as a bug. You fix it by declaring the mart's `exposures` and publishing a release note with reason, percentage impact on history and effective date.
+
+## Check before authorising a production deploy
+
+The maturity of the process is measured with two numbers: Deployment Downtime equal to 0 sec thanks to the atomic swap and Mean Time To Recovery under 2 min thanks to the rollback. The following questions verify that the conditions to obtain them are met.
+
+1. No human has write permissions on `analytics_prod`, and how do you verify it?
+
+<details>
+<summary>Show answer</summary>
+
+You verify it with the audit on `system.query_log`, filtering `current_database = 'analytics_prod'`, the query types `Create`, `Drop`, `Alter`, `Insert` and a user other than the orchestrator. The expected result is zero rows. In addition you check the `GRANT`s of the human roles, which must contain only `SELECT`.
+
+</details>
+
+2. The pre-swap gate finds `1,050,000` rows in staging against `1,200,000` in prod. Does the deploy proceed?
+
+<details>
+<summary>Show answer</summary>
+
+No. The variation is (1,050,000 − 1,200,000) / 1,200,000 = −12.5%, below the −5% threshold, so the gate returns `ABORT_DEPLOY`. Before trying again you need to understand where 150,000 rows went, for example a filter that's too tight or a join that discards keys.
+
+</details>
+
+3. A non-atomic rebuild takes 25 min and the job fails at minute 24. Which part of the risk does Blue/Green eliminate and which does it leave?
+
+<details>
+<summary>Show answer</summary>
+
+It eliminates the unavailability for users and the risk of losing the table: the build fails in staging and production stays intact. It leaves the cost of compute time and the need to fix the memory problem before retrying.
+
+</details>
+
+4. After an `EXCHANGE TABLES` a director reports an anomaly. What is the rollback sequence and which condition must still hold?
+
+<details>
+<summary>Show answer</summary>
+
+You run the same `EXCHANGE TABLES` again, which brings the previous version back to production, then publish a note about the incident. The condition is that `analytics_staging.fct_sales_commissions` still contains the old production, that is that no other job has rebuilt it in the meantime.
+
+</details>
+
+5. For which type of change do you skip the 24-hour window and for which do you impose it?
+
+<details>
+<summary>Show answer</summary>
+
+You skip it for typos, non-destructive new columns and models not yet connected to management dashboards. You impose it for changes to the formula of top-level KPIs and for changes to the incremental logic of very large tables, where an error has a high economic or accounting cost.
+
+</details>

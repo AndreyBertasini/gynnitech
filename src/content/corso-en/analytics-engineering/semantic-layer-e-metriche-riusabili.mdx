@@ -1,0 +1,253 @@
+---
+enSlug: "performance-and-costs-of-dbt-transformations"
+translationReviewed: true
+title: "Performance and costs of dbt transformations"
+description: "Find the five dbt models that consume 90% of build time, rewrite them with early filtering and projection, configure partition_by and order_by on ClickHouse and measure the savings with run_results.json and system.query_log."
+module: "Module 16: Analytics engineering with dbt"
+order: 10
+category: Decision
+headerImage: /course-headers/analytics-engineering-semantic-layer-e-metriche-riusabili-ginnytech-ad.webp
+headerImageAlt: "dbt performance - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "45 min"
+prerequisites:
+  - analytics-engineering/documentazione-lineage-exposures-e-governance
+learningObjectives:
+  - Find the whale models of a dbt project by reading execution times in run_results.json and rows read in system.query_log
+  - Rewrite a model with a date filter and projection of only the necessary columns before joins and window functions, and quantify bytes, RAM and time saved
+  - Choose between view, ephemeral, table and incremental based on the node's fan-out in the DAG and configure partition_by and order_by consistent with the predicates of the child models
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario with example numbers: the nightly `dbt build` job of an e-commerce business starts at 02:00 and in January finishes in 12 minutes. In November the same job ends at 09:40, when the offices are open and the management dashboards read tables still being built. That's 7 hours and 40 minutes, that is 460 minutes of execution, and the ClickHouse cluster stays saturated for the whole morning. Nobody touched the business logic: the project counts 140 models and the event volume has grown steadily, not explosively. What has changed is that some models written when the events table weighed a few gigabytes now read 142 GB on every run.
+
+The problem has a recurring shape. In a graph of 140 nodes, time isn't distributed uniformly: a handful of models absorb almost all the cost and the others are negligible. Optimising across the board is a waste of hours, optimising the right five nodes brings the build back to a reasonable time. The lesson builds a three-move method: measure where the time goes, reduce what each query has to read, choose with judgement which nodes to persist on disk.
+
+> **Key idea:** the cost of a dbt transformation depends on how many rows and how many columns the engine has to touch before it can discard the superfluous. Every row and every column you cut in the first CTE is data that never enters a join's hash table.
+
+## Where a build's time goes: a few whale models
+
+Before changing a line of SQL you need a ranking. dbt writes on every run the file `target/run_results.json`, which contains for each node the execution time in seconds. Sorting that file gives the list of the slowest models without installing anything. The second source is the engine's telemetry: on ClickHouse the `system.query_log` table records for each query the duration, the rows read, the bytes read and the peak memory. The first says how long each model took, the second explains why.
+
+```bash
+# Ranking of the 10 slowest models of the last build, read from run_results.json
+dbt build --target prod
+jq -r '.results
+  | sort_by(-.execution_time)
+  | .[0:10][]
+  | "\(.execution_time | floor)s\t\(.unique_id)"' target/run_results.json
+```
+
+In the scenario the ranking shows five models that alone account for 90% of the 460 minutes. The calculation is direct: 460 minutes × 0.90 = 414 minutes for the five whale models, and 460 − 414 = 46 minutes for the other 135 models, that is about 20 seconds each on average. It's the Pareto rule applied to a graph: if all the nodes weighed the same, each node would be worth 0.7% of the time, while here each of the five is worth on average 18%.
+
+The structure of the problem shows up better in the graph. Whale models are almost always intermediate nodes with two characteristics: they read a very wide fact table and are read by several downstream models.
+
+```mermaid
+flowchart LR
+    A["stg_tracking__events (2 billion rows, 60 columns)"] --> B["int_sessions_joined (view)"]
+    C["stg_shop__orders (20 million rows)"] --> B
+    B --> D["fct_orders"]
+    B --> E["fct_sessions"]
+    B --> F["fct_attribution"]
+    B --> G["fct_funnel"]
+    B --> H["fct_retention"]
+```
+
+The `int_sessions_joined` node is a view read by five marts. Every time dbt builds one of the five marts, the engine re-executes the whole pyramid of joins from scratch. Five reads of the same view equal five executions of the heaviest work in the project, with the marts built in parallel competing for the same RAM.
+
+## Filter and project before the join
+
+The first intervention concerns what enters the query. In a columnar database like ClickHouse, BigQuery, Snowflake or a Parquet table on S3, the read cost grows with the number of columns touched. The RAM and CPU cost of a join or a window function grows more than linearly with the number of rows and with the width in bytes of each. Whoever writes `SELECT *` in an initial CTE loads all 60 columns, including the JSON and `user_agent` fields that the model will never use.
+
+The second point is the order of the filter. A window function like `row_number() OVER (PARTITION BY user_id ORDER BY occurred_at DESC)` computes a number that depends on all the rows in the same partition. If the date filter is written only in the final `SELECT`, the optimiser can't move it above the window function without changing the result, because the value of `row_number()` might depend on the older rows. Predicate pushdown stays blocked and the engine sorts the whole history in memory to discard almost all of it at the last step.
+
+The effect is calculated in three steps on the scenario's numbers. The events table covers 5 years, that is 1,825 days, and contains 2,000,000,000 rows for 142 GB. A 30-day window is 30 / 1,825 = 1.64% of the history, so about 32.9 million rows and, with the same row width, 142 × 0.0164 = 2.33 GB. Keeping 3 columns out of 60 reduces by a further factor of 20, because 3 / 60 = 5%, and brings the theoretical estimate to 2.33 × 0.05 = 0.12 GB. The real measurement is higher, 0.95 GB, because `session_id` is a long string and weighs more than the average column. The estimate still gives the right order of magnitude: from 142 GB to under 1 GB.
+
+The rewritten model applies both rules in the first CTE and declares the physical configuration of the resulting table.
+
+```sql
+-- models/marts/fct_orders_sessions.sql
+-- Early filtering and early projection before the join, with explicit physical configuration (dbt-clickhouse)
+{{
+    config(
+        materialized = 'table',
+        engine = 'MergeTree()',
+        partition_by = 'toYYYYMM(order_date)',
+        order_by = '(order_date, user_id, order_id)'
+    )
+}}
+
+WITH events_30d_slim AS (
+    -- Only the 30-day window and only 3 columns: no SELECT *
+    SELECT
+        session_id,
+        user_id,
+        max(occurred_at_utc) AS last_session_event_at
+    FROM {{ ref('stg_tracking__events') }}
+    WHERE occurred_date >= today() - 30
+      AND session_id != ''
+    GROUP BY session_id, user_id
+),
+
+orders_30d_slim AS (
+    SELECT
+        order_id,
+        session_id,
+        toDate(occurred_at_utc) AS order_date,
+        net_amount_eur
+    FROM {{ ref('stg_shop__orders') }}
+    WHERE toDate(occurred_at_utc) >= today() - 30
+      AND status = 'completed'
+)
+
+SELECT
+    o.order_date,
+    e.user_id,
+    o.order_id,
+    o.net_amount_eur,
+    e.last_session_event_at
+FROM orders_30d_slim AS o
+INNER JOIN events_30d_slim AS e
+    ON o.session_id = e.session_id
+```
+
+Note that the `GROUP BY session_id, user_id` in the first CTE makes the join key unique on the right side: each session appears only once, so the join can't multiply orders. This pre-aggregation replaces the final `SELECT DISTINCT` that the original model used to hide duplicates.
+
+## Partition_by and order_by as a physical contract with the child models
+
+The second lever is the physical configuration. When a model is materialized as `table` or `incremental`, ClickHouse writes it to disk with a sorting and a partitioning that dbt can control from the `config()` block. These two parameters decide how much of the table a child model has to read.
+
+`partition_by = 'toYYYYMM(order_date)'` splits the table into one partition per month. An incremental child model that filters the last 3 days touches one partition out of 60, if the table covers 5 years, and ignores the other 59 without even opening them. `order_by = '(order_date, user_id, order_id)'` physically sorts the rows on disk, and MergeTree's primary index skips the blocks of rows that don't contain the date or user searched for.
+
+The delicate point is consistency. The `order_by` columns make sense only if they match the predicates and join keys of the models that will read that table. An `order_by` on `order_id` when all the children filter by date and then by user skips almost nothing. That's why it's better to write the configuration looking at the downstream DAG: you list the `WHERE`s and `ON`s of the children, and order the columns from the most selective and most used to the least used, with the date first when time filters are common.
+
+An incremental model pushes the reasoning further, because it doesn't rebuild the whole table. In the project, shared intermediate models are configured by folder, so the rule is written only once.
+
+```yaml
+# dbt_project.yml (excerpt): materialization per DAG level
+models:
+  martech_analytics:
+    staging:
+      +materialized: view          # a single child, no heavy computation
+    intermediate:
+      +materialized: table         # nodes shared by several marts: computed once
+      +engine: MergeTree()
+      +order_by: "(occurred_date, user_id)"
+      +partition_by: "toYYYYMM(occurred_date)"
+    marts:
+      +materialized: table
+      +engine: MergeTree()
+      +partition_by: "toYYYYMM(order_date)"
+```
+
+## Step-by-step calculation: what it costs and what you save
+
+The before-and-after numerical comparison is the part that convinces whoever approves the changes. Here is the measurement on the `int_sessions_joined` model, taken from `system.query_log`.
+
+The original version, with `SELECT *` and the filter after the window function, reads 2,000,000,000 rows and 142.0 GB, uses a peak of 28.4 GB of RAM and takes 184,000 ms, that is 184 seconds. The rewritten version reads about 32,000,000 rows and 0.95 GB, uses 0.62 GB of RAM and takes 1,850 ms. The ratios are calculated like this:
+
+1. Bytes read: (142.0 − 0.95) / 142.0 = 0.9933, so a reduction of 99.3%.
+2. Peak memory: (28.4 − 0.62) / 28.4 = 0.9782, so a reduction of 97.8%.
+3. Duration: 184,000 / 1,850 = 99.5, so the query is about 99 times faster.
+
+Moving to the whole build, the five whale models were worth 414 minutes. If each drops by about 100 times, their contribution becomes 414 / 100 = 4.1 minutes, rounded to 4. The other 135 models stay at 46 minutes. The total build goes from 460 to 46 + 4 = 50 minutes, a reduction of (460 − 50) / 460 = 89%. The nightly job at 02:00 finishes at 02:50 and no longer at 09:40.
+
+This calculation contains a useful indication: after the intervention 92% of the residual time (46 out of 50 minutes) is in the small models. To go lower you have to change approach, for example move large models to incremental or reduce tests, not redo the same optimisation.
+
+The cost in euros follows the same reasoning, using example numbers for a warehouse that bills the scan, €5 per terabyte read. The original model reads 142 GB = 0.142 TB, so it costs 0.142 × 5 = €0.71 per run. With an hourly build that's 24 runs a day: 0.71 × 24 = €17.04 a day and 17.04 × 30 = €511 a month for this model alone. The rewritten version reads 0.95 GB, that is 0.00095 TB, and costs 0.00095 × 5 = €0.00475 per run, equal to €0.114 a day and €3.42 a month. On self-managed ClickHouse the cost isn't per byte but per core and memory occupied, and the saving translates into being able to shrink the cluster or free up the morning.
+
+## Measuring before and after with the engine's telemetry
+
+An optimisation without measurement is a belief. The `system.query_log` table lets you compare runs before and after the change on the same metrics, and discover which models are still expensive.
+
+```sql
+-- Telemetry of dbt models on ClickHouse: today's 5 most expensive CREATE TABLEs
+SELECT
+    extract(query, 'CREATE (?:OR REPLACE )?TABLE (\\S+)') AS dbt_model_target,
+    query_duration_ms,
+    round(read_bytes / 1073741824.0, 2) AS gb_read_from_disk,
+    round(memory_usage / 1073741824.0, 2) AS peak_ram_gb,
+    read_rows
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND event_date = today()
+  AND query LIKE '%CREATE%TABLE%'
+ORDER BY query_duration_ms DESC
+LIMIT 5;
+```
+
+The filter `type = 'QueryFinish'` excludes failed and still-running queries, and `event_date = today()` exploits the log table's partition, so the telemetry itself is light. For a reproducible measurement it's worth noting in a project file the three figures of each whale model before the intervention: duration, bytes read and peak RAM. The same query, rerun after the merge, produces the after row.
+
+Test execution should be kept out of the production build count when it weighs. Generic tests on tables of billions of rows should be limited to the recent window with the `where` configuration, otherwise every build rechecks years of data that doesn't change.
+
+## View, ephemeral, table or incremental: the fan-out criterion
+
+When optimising a graph a recurring question emerges: should intermediate models be kept light, as CTEs or views, or persisted? The answer depends on two properties of the node: how much work it contains and by how many models it's read. The number of downstream models is called fan-out.
+
+| Type of node | Fan-out | Computation cost | Recommended materialization |
+| --- | --- | --- | --- |
+| Column rename and cast | 1 | Low | `view` or `ephemeral` |
+| Light join used by a single mart | 1 | Medium | `ephemeral` or `view` |
+| Heavy join or aggregation | 2 or more | High | `table` |
+| Very large fact table, updated with new rows | any | High | `incremental` |
+
+The rule is clear-cut: a node that runs a heavy aggregation or join and is read by two or more models should be materialized, so the work is paid for once and reread by all the children as a ready-made table. A light node with a single child stays a view, because writing to disk a result that nobody else reuses is a cost with no benefit.
+
+The opposite case occurs when the whole `intermediate/` folder is set to `ephemeral` to avoid creating tables in the database. A chain of 4 nested `ephemeral` models read by 6 marts makes dbt recursively copy all the CTEs inside each of the 6 marts. Each mart becomes a query of thousands of lines that the parser has to analyse and that the optimiser struggles to plan. Materializing the hub node halves the complexity of the graph and makes the queries readable.
+
+Then there's the `threads` parameter in `profiles.yml`. Raising it from 4 to 32 on a ClickHouse cluster already at 90% CPU doesn't speed up the build, because every single query already uses all the machine's cores. It only adds concurrent queries that compete for memory and end in a `MEMORY_LIMIT_EXCEEDED` error. A value between 4 and 8 is almost always the best on a single node.
+
+## Typical mistakes in optimising dbt models
+
+### SELECT * in an initial CTE and date filter only at the end
+
+The symptom is a model that slows down as the history grows even though the report always uses the last 30 days: the duration grows in proportion to the 5 years and not to the 30 days. It happens because the query was written when the table was small and the final filter produced the correct result, so no test ever flagged it. The defect is invisible at the logical level and visible only at the physical level. The fix is to move filter and projection into the first CTE, as in the rewritten model above, and verify with `system.query_log` that `read_rows` has dropped accordingly.
+
+### Chains of views with joins and aggregations read by several marts
+
+The symptom is a build in which, zooming into the graph, the times of apparently simple marts are very high and can't be explained by their queries. The cause is that a view stores nothing: every mart that reads it repeats the whole pyramid of underlying joins. It seems reasonable because the view was introduced to avoid code duplication, but it reuses the code and not the computation. The fix is to materialize as `table` every heavy node with fan-out of 2 or more and leave as views only the light layers.
+
+### Final SELECT DISTINCT to hide a join that multiplies rows
+
+The symptom is a `SELECT DISTINCT` on the first line of a model, added because duplicates appeared after a join. On the logical level it doesn't solve the cause, that is a non-unique key on the right side. On the performance level it forces the engine into a global hash or sort operation on all the columns of all the rows produced by the already multiplied join. The fix is to pre-aggregate or deduplicate the right table on the join key alone before the join, and protect that key with a `unique` test.
+
+## Check before approving a performance change
+
+1. Do you have a ranking of the 10 slowest models, extracted from `run_results.json`, and for each the rows read and the peak RAM in `system.query_log`?
+
+<details>
+<summary>Show answer</summary>
+
+Without the ranking you don't know where to intervene. With 140 models, the five slowest can account for 90% of the time: in the scenario 414 minutes out of 460. The `jq` command on `target/run_results.json` sorts the models by `execution_time`, and the query on `system.query_log` adds rows, bytes and memory to understand the cause. If the extraction doesn't exist yet, it's the first job to do, before any rewriting.
+
+</details>
+
+2. A model reads an events table of 2 billion rows over 1,825 days and the report uses the last 30 days: how many rows should it read after a correct filter in the first CTE?
+
+<details>
+<summary>Show answer</summary>
+
+The window is 30 / 1,825 = 1.64% of the history, so about 32.9 million rows out of 2,000,000,000. If `read_rows` in `system.query_log` stays close to 2 billion, the filter isn't applied before the window function or the join. A value close to 33 million confirms that partition or index pruning works.
+
+</details>
+
+3. An intermediate model contains a heavy aggregation and is read by 4 marts, and is configured as `view`: which materialization do you choose and why?
+
+<details>
+<summary>Show answer</summary>
+
+Choose `table`, or `incremental` if the source is very large and grows by new rows. The fan-out is 4, so a view would repeat the heavy computation 4 times on every build, while a table runs it once and has the marts reread it. A model with fan-out 1 and only column renames, instead, stays a view.
+
+</details>
+
+4. A model's build goes from 28.4 GB to 0.62 GB of peak RAM: what percentage reduction have you obtained and why do you also check the bytes read?
+
+<details>
+<summary>Show answer</summary>
+
+The reduction is (28.4 − 0.62) / 28.4 = 97.8%. Bytes read must be checked separately because RAM and I/O don't always move together: a model can reduce memory with a pre-aggregation and still read all the columns. The before-and-after comparison on duration, bytes read and RAM, on the same telemetry query, avoids declaring victory on a single metric.
+
+</details>

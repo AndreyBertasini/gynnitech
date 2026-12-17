@@ -1,0 +1,339 @@
+---
+enSlug: "project-a-complete-mini-analytics-stack"
+translationReviewed: true
+title: "Project: a complete mini analytics stack"
+description: >-
+  Final project of the module: three raw sources (Stripe, HubSpot, product events)
+  turned into a dbt graph on ClickHouse with staging, intermediate, an incremental mart,
+  reconciliation tests and an activation model, all the way to a dashboard with baseline and residual risk.
+module: "Module 16: Analytics engineering with dbt"
+order: 13
+category: Lab
+headerImage: /course-headers/analytics-engineering-caso-studio-ginnytech-ad.webp
+headerImageAlt: >-
+  Analytics Engineering final project - official lesson image on GinnyTech
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - analytics-engineering/cheat-sheet
+learningObjectives:
+  - Build a mini analytics stack from raw sources to tested marts with dbt on ClickHouse
+  - Avoid fan-out by pre-aggregating events at the account-day grain before the join with the subscription fee
+  - Verify the MRR reconciliation with a singular test and read the distribution by health status
+  - Deliver the dashboard with a numerical baseline, residual risk and a measurable next operational step
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+An Italian B2B scale-up has three misaligned raw sources in ClickHouse: subscriptions from Stripe (`raw_stripe.subscriptions`), deals from HubSpot (`raw_hubspot.deals`) and product usage events (`raw_app.feature_events`). This is a scenario built with example numbers that brings the module's skills together in a single project.
+
+Until yesterday the numbers came out of manual queries. Stripe amounts in cents were added to HubSpot's euros, webhook retries produced duplicate subscriptions and Customer Success didn't know which paying companies had stopped using the platform for 14 days. The goal is to build the `sources`, `staging`, `intermediate`, `marts` and activation graph, certified by tests and ready to feed dashboards and the CRM.
+
+> **Key idea:** a mini analytics stack is complete only if it isolates cleaning in staging, brings events to the right grain before every join, proves the reconciliation of totals with a test and delivers both the KPIs and the operational action.
+
+## Cents added to euros and invisible at-risk customers
+
+The company has 2,400 customer accounts and wants to unify finance, sales and usage to govern growth and prevent churn. The three starting tables hide the typical traps. `raw_stripe.subscriptions` expresses the fee in cents (`mrr_cents = 49900` for €499.00), contains internal test accounts and duplicate rows when the webhook retries delivery. `raw_hubspot.deals` has amounts in euros but emails with inconsistent spaces and capitalisation.
+
+`raw_app.feature_events` records 50 million actions a month but isn't linked to the fee paid. An enterprise customer paying €2,000 a month can go without logging in for three weeks without any account manager receiving a warning. The project turns the three sources into a dbt architecture in four steps: clean, pre-aggregate, join with a contract, activate.
+
+## The architecture of the mini stack
+
+The graph has four levels with separate tasks. Staging cleans each source 1:1, the intermediate brings events to the `(account_id, activity_date)` grain, the mart joins fee and usage and assigns the health status, the activation layer prepares the rows for the CRM.
+
+```mermaid
+flowchart LR
+    S1["raw_stripe.subscriptions"] --> A["stg_stripe__subscriptions"]
+    S2["raw_hubspot.deals"] --> B["stg_hubspot__deals"]
+    S3["raw_app.feature_events"] --> C["stg_app__feature_events"]
+    C --> D["int_product__account_usage_daily"]
+    A --> E["fct_mrr_health_daily (incremental)"]
+    D --> E
+    E --> F["act_hubspot__churn_alerts"]
+    E --> G["Executive dashboard"]
+```
+
+| Model | Layer | Grain | Materialization | Main tests |
+|---|---|---|---|---|
+| `stg_stripe__subscriptions` | Staging | One row per `subscription_id` | `view` | `unique`, `not_null` |
+| `int_product__account_usage_daily` | Intermediate | One row per account and day | `table` | `unique` on pair |
+| `fct_mrr_health_daily` | Mart | One row per day and account | `incremental` | `unique`, `accepted_values`, reconciliation |
+| `act_hubspot__churn_alerts` | Activation | One row per at-risk account | `table` | `unique`, `not_null` |
+
+## Staging: declaring the sources and cleaning them
+
+The three sources are declared in a YAML file with a 6-hour freshness check on the ingestion column. The check signals when loading has stopped before anyone sees an old number.
+
+```yaml
+# models/staging/_sources.yml
+version: 2
+
+sources:
+  - name: stripe
+    schema: raw_stripe
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: {count: 6, period: hour}
+      error_after: {count: 12, period: hour}
+    tables:
+      - name: subscriptions
+```
+
+The staging model for Stripe does four things: it deduplicates webhook retries keeping the latest version of each `subscription_id`, converts cents to euros, normalises the email and excludes internal test domains. After this model no column in cents should circulate in the project.
+
+```sql
+-- models/staging/stripe/stg_stripe__subscriptions.sql
+-- Deduplicates webhook retries, converts cents to euros and excludes internal tests.
+SELECT
+    subscription_id,
+    account_id,
+    lower(trim(billing_email)) AS billing_email_clean,
+    lower(plan_tier) AS plan_tier,
+    lower(status) AS subscription_status,
+    toDecimal64(mrr_cents / 100.0, 2) AS mrr_eur,
+    toDate(started_at) AS started_date,
+    toDateTime(updated_at, 'UTC') AS updated_at_utc
+FROM {{ source('stripe', 'subscriptions') }}
+WHERE billing_email NOT LIKE '%@ourcompany.example'
+ORDER BY _ingested_at DESC
+LIMIT 1 BY subscription_id;
+```
+
+## Intermediate: pre-aggregating events before the join
+
+Directly joining subscriptions, one row per account, with events, thousands of rows per account, and summing the fee is the most destructive modelling mistake, known as fan-out. A numerical example makes it evident. A customer pays €500 a month and their users generate 2,000 events: the `LEFT JOIN` repeats the subscription row 2,000 times, and `sum(mrr_eur)` returns 500 × 2,000 = €1,000,000 instead of €500, that is 2,000 times the true value.
+
+The fix is an intermediate model that reduces events to the `(account_id, activity_date)` grain before any join. The 50 million events a month become at most one row per account and day, so no more than 2,400 × 30 = 72,000 rows a month.
+
+```sql
+-- models/intermediate/product/int_product__account_usage_daily.sql
+-- Pre-aggregates events to the exact grain (account_id, activity_date) to avoid fan-out in joins.
+{{ config(materialized='table', order_by='(account_id, activity_date)') }}
+
+SELECT
+    account_id,
+    toDate(occurred_at_utc) AS activity_date,
+    uniqExact(user_id) AS daily_active_users,
+    countIf(event_type = 'core_workflow_completed') AS core_workflows_completed,
+    max(occurred_at_utc) AS last_event_at_utc
+FROM {{ ref('stg_app__feature_events') }}
+GROUP BY account_id, activity_date;
+```
+
+## The mart: fee and usage health on the same row
+
+The `fct_mrr_health_daily` mart has one row per day and account. It sums the fee of active subscriptions, reads the usage of the last 14 days from the intermediate model and assigns a status: `CRITICAL_DORMANT` if the last day of activity goes back at least 14 days or is missing altogether, `AT_RISK` if the workflows completed in the window are fewer than 5, otherwise `HEALTHY`.
+
+```sql
+-- models/marts/core/fct_mrr_health_daily.sql
+-- One row per (snapshot_date, account_id). A rerun on the same day replaces the rows.
+{{
+    config(
+        materialized = 'incremental',
+        engine = 'MergeTree()',
+        unique_key = '(snapshot_date, account_id)',
+        incremental_strategy = 'delete_insert',
+        partition_by = 'toYYYYMM(snapshot_date)',
+        order_by = '(snapshot_date, health_status, account_id)'
+    )
+}}
+
+WITH active_subs AS (
+    SELECT
+        today() AS snapshot_date,
+        account_id,
+        argMax(billing_email_clean, updated_at_utc) AS billing_email_clean,
+        argMax(plan_tier, updated_at_utc) AS plan_tier,
+        sum(mrr_eur) AS total_mrr_eur
+    FROM {{ ref('stg_stripe__subscriptions') }}
+    WHERE subscription_status = 'active'
+    GROUP BY account_id
+),
+
+usage_14d AS (
+    SELECT
+        account_id,
+        sum(core_workflows_completed) AS workflows_last_14d,
+        dateDiff('day', max(activity_date), today()) AS days_since_last_active
+    FROM {{ ref('int_product__account_usage_daily') }}
+    WHERE activity_date >= today() - 14
+    GROUP BY account_id
+)
+
+SELECT
+    s.snapshot_date,
+    s.account_id,
+    s.billing_email_clean,
+    s.plan_tier,
+    s.total_mrr_eur,
+    coalesce(u.workflows_last_14d, 0) AS workflows_last_14d,
+    coalesce(u.days_since_last_active, 999) AS days_since_last_active,
+    multiIf(
+        coalesce(u.days_since_last_active, 999) >= 14, 'CRITICAL_DORMANT',
+        coalesce(u.workflows_last_14d, 0) < 5, 'AT_RISK',
+        'HEALTHY'
+    ) AS health_status
+FROM active_subs AS s
+LEFT JOIN usage_14d AS u
+    ON s.account_id = u.account_id
+SETTINGS join_use_nulls = 1;
+```
+
+In ClickHouse a `LEFT JOIN` with no match returns by default the type's default value and not `NULL`, so an account with no events would have `days_since_last_active` equal to 0 and end up among the healthy ones. The `join_use_nulls = 1` setting restores the standard behaviour, so `coalesce` assigns 999 and the account with no activity in the window becomes `CRITICAL_DORMANT`.
+
+## Tests, reconciliation and delivery
+
+The mart's contract declares key, accepted values and types. Alongside, a singular test compares the mart's total MRR with the Stripe sum after deduplication: if the difference exceeds half a cent, the test returns a row and `dbt build` stops.
+
+```yaml
+# models/marts/core/_core__models.yml
+version: 2
+
+models:
+  - name: fct_mrr_health_daily
+    description: "One row per day and active account, with fee and usage health status."
+    config:
+      contract:
+        enforced: true
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          combination_of_columns: [snapshot_date, account_id]
+    columns:
+      - name: snapshot_date
+        data_type: Date
+      - name: account_id
+        data_type: String
+        tests: [not_null]
+      - name: billing_email_clean
+        data_type: String
+      - name: plan_tier
+        data_type: String
+      - name: total_mrr_eur
+        data_type: Decimal(18, 2)
+      - name: workflows_last_14d
+        data_type: UInt64
+      - name: days_since_last_active
+        data_type: Int32
+      - name: health_status
+        data_type: String
+        tests:
+          - accepted_values:
+              values: ['HEALTHY', 'AT_RISK', 'CRITICAL_DORMANT']
+```
+
+```sql
+-- tests/assert_mrr_matches_stripe.sql
+-- Fails if today's mart MRR differs from deduplicated Stripe by more than half a cent.
+WITH mart AS (
+    SELECT sum(total_mrr_eur) AS mrr FROM {{ ref('fct_mrr_health_daily') }} WHERE snapshot_date = today()
+),
+stripe AS (
+    SELECT sum(mrr_eur) AS mrr FROM {{ ref('stg_stripe__subscriptions') }} WHERE subscription_status = 'active'
+)
+SELECT mart.mrr AS mart_mrr, stripe.mrr AS stripe_mrr
+FROM mart CROSS JOIN stripe
+WHERE abs(mart.mrr - stripe.mrr) > 0.005;
+```
+
+```bash
+# Source freshness check, then full build of the graph with tests
+dbt source freshness
+dbt build --select +fct_mrr_health_daily+
+```
+
+## The dashboard arithmetic: baseline, exposure and action
+
+The dashboard's final query returns, by health status, the number of accounts, the exposed MRR and the share of the total.
+
+```sql
+-- Executive dashboard query: MRR by health status with share of the total.
+SELECT
+    health_status,
+    count() AS active_accounts,
+    sum(total_mrr_eur) AS mrr_exposed_eur,
+    round(sum(total_mrr_eur) * 100.0 / sum(sum(total_mrr_eur)) OVER (), 1) AS share_of_total_mrr_pct,
+    round(avg(days_since_last_active), 1) AS avg_days_inactive
+FROM analytics_prod.fct_mrr_health_daily
+WHERE snapshot_date = today()
+GROUP BY health_status
+ORDER BY mrr_exposed_eur DESC;
+```
+
+With example numbers, the certified baseline is 2,400 active accounts for an MRR of €480,000, with a gap of €0 against Stripe. Without webhook deduplication, if duplicates were worth 7% of the fee, staging would show 480,000 × 1.07 = €513,600, that is €33,600 of non-existent revenue.
+
+The distribution is this: `HEALTHY` weighs 81.5% equal to €391,200, `AT_RISK` weighs 11.0% equal to €52,800 and `CRITICAL_DORMANT` weighs 7.5% equal to €36,000 over 145 customers. The sum matches: 391,200 + 52,800 + 36,000 = €480,000 and 81.5 + 11.0 + 7.5 = 100%. The average fee of the 145 dormant customers is 36,000 / 145 = €248.3 a month, against an overall average of 480,000 / 2,400 = €200. The value is €48.3 higher, so the risk is concentrated on customers larger than average, information that the aggregate number doesn't show.
+
+As an action, the 145 dormant customers pass from the `act_hubspot__churn_alerts` model to the CRM, deduplicated on the key and filtered by consent, and open a priority task for Customer Success. Every delivery to management also includes the residual risk, for example the 3% of enterprise customers who use a module via API not yet tracked and who might appear dormant without being so, and the next step: integrate the API logs into `int_product__account_usage_daily` within the sprint and measure the 30-day save rate on the 145 contacted.
+
+## A single dbt project or several projects with dbt Mesh
+
+After going into production for finance, sales and product a scale decision remains: a single repository or several linked projects, the configuration called dbt Mesh. The practical rule is to stay on a single project as long as the team counts fewer than 15-20 analytics engineers and the models are fewer than 600-800. A single graph, a single CI and direct `ref()`s between finance, product and marketing have high value at those sizes.
+
+You move to several projects, with `access: public` models and cross-project dependencies, only when autonomous teams in different countries or business units have incompatible release cycles and code permissions. The typical mistake is splitting a team of 4 people into 4 repositories, one per area: every column added in `stg_stripe` and consumed by marketing requires three coordinated pull requests. A single project with `marts/finance/`, `marts/marketing/`, `marts/product/` subfolders and `CODEOWNERS` rules gives the necessary governance without that cost.
+
+## Three mistakes that make the final check fail
+
+These three mistakes are the ones a review finds most often in the final project. Each produces a plausible but wrong number, which is the worst condition.
+
+### Joining tables with different grain without pre-aggregating
+
+The symptom is an MRR of millions of euros for a €500 customer, as in the example of €1,000,000. It seems reasonable because a single query answers the question. It happens because the join repeats the subscription row for every event. You fix it with the intermediate model at the account-day grain and the `unique` test on the mart's key.
+
+### Leaving the cents conversion outside staging
+
+The symptom is a report that overstates revenue by 100 times in some models and not in others. It seems reasonable because division by 100 can be done where needed. What happens is that someone forgets to divide in one model and the wrong value propagates. You fix it with a clear rule: no `_cents` column or column with integer timestamps leaves the staging layer alive.
+
+### Delivering models without reconciliation, documentation and a next step
+
+The symptom is accepted work that nobody can defend when a number is challenged. It seems reasonable because the `.sql` files work. What happens is that column descriptions, the dashboard's exposure, the test comparing MRR with Stripe and the critical reading with baseline, residual risk and action are missing. You fix it by delivering the verified business solution, not just the table.
+
+## Final test of the project
+
+The metric that closes the module is a green `dbt build` pipeline, with €0 of discrepancy between the marts and Stripe and complete traceability from raw data to the action in the CRM.
+
+1. Does the full graph compile and run with `dbt build` returning zero errors on the generic tests and on the reconciliation test?
+
+<details>
+<summary>Show answer</summary>
+
+Yes, when `dbt build --select +fct_mrr_health_daily+` ends with no errors and the `assert_mrr_matches_stripe` test returns zero rows. A failed test must stop the downstream models, including the activation one, and must not be silenced with a `warn`.
+
+</details>
+
+2. An account pays €800 a month and produces 1,500 events in a month. What is its MRR if you join the raw events without pre-aggregating, and which model avoids it?
+
+<details>
+<summary>Show answer</summary>
+
+It's worth 800 × 1,500 = €1,200,000, that is 1,500 times the real value. `int_product__account_usage_daily` avoids it, reducing events to one row per account and day before the join with the fee.
+
+</details>
+
+3. The distribution shows `AT_RISK` at 11.0% of an MRR of €480,000. How many euros are exposed and which check do you run on the sum?
+
+<details>
+<summary>Show answer</summary>
+
+It's 480,000 × 0.11 = €52,800. You check that the three bands sum to the certified total: 391,200 + 52,800 + 36,000 = €480,000, and that the shares sum to 100%.
+
+</details>
+
+4. The `act_hubspot__churn_alerts` model must meet three conditions before feeding the CRM. Which ones?
+
+<details>
+<summary>Show answer</summary>
+
+It must have a single row for the key used by the CRM, with `unique` and `not_null` tests, must exclude accounts without privacy consent and must compute a `payload_hash` to send only the real changes. A circuit breaker on the delta's volume completes the protection.
+
+</details>
+
+5. When would you move from a single dbt project to several linked projects?
+
+<details>
+<summary>Show answer</summary>
+
+When the team exceeds 15-20 analytics engineers and the models exceed 600-800, and above all when autonomous teams have incompatible release cycles and code access permissions. With 4 people a single project with subfolders and `CODEOWNERS` remains preferable.
+
+</details>

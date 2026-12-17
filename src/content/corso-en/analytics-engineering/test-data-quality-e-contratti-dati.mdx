@@ -1,0 +1,307 @@
+---
+enSlug: "semantic-layer-and-metric-definitions"
+translationReviewed: true
+title: "Semantic layer and metric definitions"
+description: "Define entities, dimensions, measures and simple, ratio and derived metrics only once in MetricFlow YAML, understand why AOV and margin can be neither averaged nor summed and verify the definitions with mf validate-configs and mf query."
+module: "Module 16: Analytics engineering with dbt"
+order: 7
+category: Analysis
+headerImage: /course-headers/analytics-engineering-test-data-quality-e-contratti-dati-ginnytech-ad.webp
+headerImageAlt: "Semantic Layer - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "45 min"
+prerequisites:
+  - analytics-engineering/seed-macro-e-package-riusabili
+learningObjectives:
+  - Define in YAML a semantic model with entities, dimensions and additive measures and the simple, ratio and derived metrics that follow from it
+  - Show with a numerical calculation why a precomputed ratio can't be averaged and a daily distinct count can't be summed
+  - Decide whether an indicator belongs to the SQL mart or to the semantic layer and verify the definitions with the mf validate-configs and mf query commands
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario with example numbers: the `fct_orders` table is certified, has `unique` and `not_null` tests on the key and a contract on the types. Yet in a meeting three departments present three different values of AOV, the average order value. Marketing calculates `avg(gross_amount_eur)` including cancelled orders. Finance calculates net revenue divided by paid orders. An analyst working in a spreadsheet takes the average of the daily averages. Nobody got the table wrong: each rewrote the formula inside their own tool, and the formula is the part the table can't protect.
+
+A test guarantees that the row is correct, but a metric is a rule about how to aggregate many rows, and that rule depends on the question asked: by day, by country, by month. The semantic layer exists to write the rule once, in Git, with an owner, and to have it applied automatically by every tool that queries the data.
+
+> **Key idea:** sums belong to tables, divisions and distinct counts belong to the semantic layer. A ratio is always computed as the sum of the numerator divided by the sum of the denominator, at the grain required by the question.
+
+## Why formulas diverge even with a perfect table
+
+The starting picture is simple. The `marts.fct_orders` table contains completed and cancelled orders, gross and net amounts of VAT and discounts. Every downstream tool, Metabase, Tableau, a Python notebook, a shared sheet, queries it and must choose three things: which amount column to use, which statuses to exclude, how to aggregate. If the choice is in the head of whoever writes the chart, there are as many definitions as people.
+
+The divergences arise from three distinct mechanisms. The first is the forgotten filter: marketing omits `status = 'completed'` and counts orders that generated no revenue. The second is the wrong column: product uses the gross amount where finance uses the net. The third is the wrong aggregation, the most insidious, because it produces a plausible number: a ratio or a distinct count precomputed by day and then re-aggregated in the dashboard.
+
+A maintenance cost comes on top. When management decides to exclude from the official AOV the free B2B sampling orders, whoever defined the formula in 45 charts scattered across three tools has to open them one by one. If the formula were in a single place, the change would be one line in a pull request.
+
+```mermaid
+flowchart LR
+    A["fct_orders (certified mart)"] --> B["Semantic model: entities, dimensions, measures"]
+    B --> C["Metrics: simple, ratio, derived"]
+    C --> D["Metabase"]
+    C --> E["Python notebook"]
+    C --> F["Spreadsheet"]
+    C --> G["Management report"]
+```
+
+The diagram shows the correct direction of dependencies: tools no longer read the table with their own formulas, they read the metrics, which in turn rest on the table's semantic model.
+
+## Semantic model: entities, dimensions and measures
+
+A semantic model is declared on top of a dbt model, for example `ref('fct_orders')`, and describes the table with three types of elements. Entities are the hooks for joins: a primary key, `order_id`, and a foreign key, `customer_id`, which allows linking `fct_orders` to `dim_customers` without writing a `JOIN` by hand. Dimensions are the axes of grouping and filtering: the primary time dimension, `order_date`, and categorical attributes like `country_code` and `status`. Measures are the atomic aggregations, that is the building blocks on which metrics are built: a sum, a count, a distinct count.
+
+```yaml
+# models/semantic/sem_orders.yml
+semantic_models:
+  - name: orders
+    description: "One order per row, order grain."
+    model: ref('fct_orders')
+    defaults:
+      agg_time_dimension: order_date
+    entities:
+      - name: order
+        type: primary
+        expr: order_id
+      - name: customer
+        type: foreign
+        expr: customer_id
+    dimensions:
+      - name: order_date
+        type: time
+        type_params:
+          time_granularity: day
+      - name: country_code
+        type: categorical
+      - name: status
+        type: categorical
+    measures:
+      - name: net_revenue_eur
+        agg: sum
+        expr: net_amount_eur
+      - name: cogs_eur
+        agg: sum
+        expr: cogs_amount_eur
+      - name: orders_count
+        agg: count_distinct
+        expr: order_id
+      - name: paying_customers
+        agg: count_distinct
+        expr: customer_id
+```
+
+The measures declared here are additive by construction: the sum of two days' revenue is the revenue of the two days. This property is what allows the semantic layer to re-aggregate them at any grain. No ratios appear: an AOV isn't a measure, it's a metric built on two measures.
+
+## Simple, ratio and derived metrics
+
+Metrics compose measures by adding business filters. A `simple` metric exposes a measure with a hard-wired filter: the net revenue of completed orders. A `ratio` metric divides two metrics: AOV is completed net revenue divided by completed orders. A `derived` metric combines metrics with an expression: the contribution margin is net revenue minus cost of goods sold.
+
+```yaml
+# models/semantic/metrics_orders.yml
+metrics:
+  - name: net_revenue_completed
+    label: "Net revenue (completed orders)"
+    description: "Sum of net_amount_eur on orders with status completed."
+    type: simple
+    type_params:
+      measure:
+        name: net_revenue_eur
+    filter: |
+      {{ Dimension('order__status') }} = 'completed'
+    meta:
+      owner: "finance-team"
+      tier: "tier_1_board"
+
+  - name: cogs_completed
+    label: "Cost of goods sold (completed orders)"
+    type: simple
+    type_params:
+      measure:
+        name: cogs_eur
+    filter: |
+      {{ Dimension('order__status') }} = 'completed'
+
+  - name: completed_orders
+    label: "Completed orders"
+    type: simple
+    type_params:
+      measure:
+        name: orders_count
+    filter: |
+      {{ Dimension('order__status') }} = 'completed'
+
+  - name: aov_net_eur
+    label: "Net AOV"
+    description: "Net revenue divided by number of orders, both on completed orders."
+    type: ratio
+    type_params:
+      numerator: net_revenue_completed
+      denominator: completed_orders
+    meta:
+      owner: "finance-team"
+
+  - name: net_margin_eur
+    label: "Contribution margin"
+    type: derived
+    type_params:
+      expr: net_revenue_completed - cogs_completed
+      metrics:
+        - net_revenue_completed
+        - cogs_completed
+```
+
+The filter `status = 'completed'` is repeated in the three simple metrics and not in the charts: no analyst can forget it, because they don't write it. The `meta` block records the named owner, the one who approves any change in a pull request. The naming constraint is equally important: if two genuinely different concepts exist, for example invoiced revenue and cash collected, they are given unambiguous domain names, `gross_invoiced_revenue_eur` and `net_collected_mrr_eur`, and not numbered versions of the same acronym.
+
+## Step-by-step calculation: why averages and sums go wrong
+
+The case of the average of averages is shown with two days. Monday has 1,000 orders of €100, so €100,000 of revenue. Sunday has 10 orders of €50, so €500. The daily AOV is €100 on Monday and €50 on Sunday.
+
+1. Average of the daily averages: (100 + 50) / 2 = €75.00.
+2. Ratio of the totals: (100,000 + 500) / (1,000 + 10) = 100,500 / 1,010 = €99.50.
+3. Error: (99.50 − 75.00) / 99.50 = 24.6%, that is the average of averages underestimates AOV by about a quarter.
+
+The unweighted average gives the same weight to a day of 10 orders and one of 1,000. The same goes for percentage margin. With a cost of goods sold of €60,000 on Monday and €400 on Sunday, the margin is (100,000 − 60,000) / 100,000 = 40% on Monday and (500 − 400) / 500 = 20% on Sunday. The average of the two is 30%, while the true margin is (100,500 − 60,400) / 100,500 = 40,100 / 100,500 = 39.9%. The semantic layer avoids the error because it always computes the sum of the numerator and the sum of the denominator at the required grain and divides only at the end.
+
+Distinct counts have a different defect: they can't be summed. Customer `C-10` buys on Monday, Wednesday and Friday: they appear with value 1 on each of the three days and the sum gives 3, but the customer is only one. Over a whole week, if the daily unique customers are 900, 850, 800, 1,000, 1,100, 950 and 700, the sum is 900 + 850 + 800 + 1,000 + 1,100 + 950 + 700 = 6,300. If the really distinct customers in the week are 4,000, because many buy again, the sum overestimates by 57.5%, given by 6,300 / 4,000 = 1.575. There is no formula to derive 4,000 from the seven counts: the information on who came back was lost in the precomputation.
+
+| Metric | Precomputed per day | Aggregated to the month with | Result |
+| --- | --- | --- | --- |
+| Net revenue | daily sum | sum of sums | correct |
+| Orders | daily count | sum of counts | correct |
+| AOV | daily ratio | average of ratios | wrong by 24.5 points in the example |
+| Unique customers | daily distinct count | sum of counts | wrong by 2,300 customers in the example |
+
+## What SQL the semantic layer generates
+
+To see what a definition produces it's worth writing the equivalent query by hand. The one that follows reproduces, in ClickHouse dialect, the behaviour of the previous metrics: it filters once, computes the measures at the required grain and divides last. MetricFlow supports a defined set of warehouses, so check the compatibility of your adapter before adopting it: where it isn't available, this form remains the reference model for certified views.
+
+```sql
+-- SQL equivalent of the aov_net_eur and net_margin_eur metrics, computed at month x country grain
+WITH base_measures AS (
+    SELECT
+        toStartOfMonth(o.order_date) AS metric_time_month,
+        o.country_code AS order__country_code,
+        -- additive measures with the metric's filter built in
+        sumIf(o.net_amount_eur, o.status = 'completed') AS m_net_revenue_eur,
+        sumIf(o.cogs_amount_eur, o.status = 'completed') AS m_cogs_eur,
+        uniqExactIf(o.order_id, o.status = 'completed') AS m_completed_orders,
+        -- distinct count computed at the required grain, never summed from the days
+        uniqExactIf(o.customer_id, o.status = 'completed') AS m_paying_customers
+    FROM {{ ref('fct_orders') }} AS o
+    WHERE o.order_date >= '2026-01-01'
+    GROUP BY metric_time_month, order__country_code
+)
+SELECT
+    metric_time_month,
+    order__country_code,
+    m_net_revenue_eur AS net_revenue_eur,
+    m_paying_customers AS paying_customers,
+    -- ratio: sum of the numerator divided by sum of the denominator, division last
+    round(m_net_revenue_eur / nullIf(m_completed_orders, 0), 2) AS aov_net_eur,
+    -- derived: margin and percentage margin from the aggregates
+    m_net_revenue_eur - m_cogs_eur AS net_margin_eur,
+    round((m_net_revenue_eur - m_cogs_eur) * 100.0 / nullIf(m_net_revenue_eur, 0), 2) AS net_margin_pct
+FROM base_measures
+ORDER BY metric_time_month DESC, net_revenue_eur DESC
+```
+
+When you need to re-aggregate distinct counts without rereading the atomic table, ClickHouse offers the binary states `uniqState` and `uniqMerge`, which keep a mergeable probabilistic summary and not the final number.
+
+```sql
+-- Daily table with the state of distinct customers, re-aggregable to week and month
+CREATE TABLE IF NOT EXISTS analytics_prod.daily_customers_state
+(
+    dt Date,
+    country_code LowCardinality(String),
+    customers_state AggregateFunction(uniq, String)
+)
+ENGINE = AggregatingMergeTree()
+ORDER BY (dt, country_code);
+
+-- The month is obtained by merging states, not by summing daily counts
+SELECT
+    toStartOfMonth(dt) AS metric_time_month,
+    uniqMerge(customers_state) AS paying_customers
+FROM analytics_prod.daily_customers_state
+GROUP BY metric_time_month;
+```
+
+The merging of states gives an approximate count with an error of a few parts per thousand, acceptable for a dashboard but not for an accounting number, where you use `uniqExact` on the atomic table.
+
+## SQL mart or semantic layer: where each indicator lives
+
+The practical question is which indicators to write in the table and which in the semantic layer. The criterion is the additive property. In the mart go the attributes true at atomic row level and purely additive, like `net_amount_eur = gross_amount_eur - discount_eur - vat_eur`, `delivery_days` or the `is_first_order` flag. In the semantic layer go the metrics that depend on the window and dimensions chosen at query time: all ratios, like AOV, conversion rate, ROAS and churn, and all distinct counts, like active users and unique buyers.
+
+The typical confusion is precomputing `conversion_rate` in a fixed table. As soon as a user filters by device or groups by week, that column stops making sense. Separating additive row facts, in the mart, from aggregation formulas, in the semantic layer, solves the problem at the root.
+
+The verification of definitions is done from the command line, in the repository, like any other quality check.
+
+```bash
+# Checks syntax, references and consistency of semantic models and metrics
+dbt parse
+mf validate-configs
+
+# Lists the available metrics and queries AOV by month and country
+mf list metrics
+mf query --metrics aov_net_eur --group-by metric_time__month,order__country_code --order metric_time__month
+
+# Same metric with no dimensions: must return the ratio of totals, not the average of months
+mf query --metrics aov_net_eur
+```
+
+The last query contains the most useful check: the value with no dimensions must match the ratio of the totals, not the average of the monthly values. If in a meeting two tools return different numbers for the same metric, this is the proof to run.
+
+If you don't use the commercial semantic layer server and read the data with an open-source tool like Metabase or Superset directly on ClickHouse, you can get the same mathematical guarantee by keeping in the mart the measures as composable states and exposing the ratio formulas in a certified dataset. The principle doesn't change: a single definition, in a single place.
+
+## Typical mistakes in defining metrics
+
+### Averaging a precomputed ratio column
+
+The symptom is a monthly AOV that doesn't match the ratio between monthly revenue and monthly orders, and that gets worse the more the days have different volumes. It happens because the table aggregated by day already contains `daily_aov` and the BI tool applies `avg()` when the user looks at the quarter. It seems reasonable because `avg` is the default operation on a numeric column. You fix it by keeping in the table the numerator and denominator, `net_revenue_eur` and `orders_count`, and dividing only at the last stage with `sum(num) / nullIf(sum(den), 0)`.
+
+### Summing daily distinct counts
+
+The symptom is a number of monthly active customers higher than the total customer base, or that grows only because the month has more days. With the seven daily counts of the example the sum is 6,300 and the really distinct customers are 4,000. It happens because a `uniq` precomputed per day looks like an additive number like the others. You fix it by recomputing the distinct count at the grain required from the atomic table, or by keeping the `uniqState` states and merging them with `uniqMerge`.
+
+### Multiplying versions of the same metric to please each department
+
+The symptom is a catalogue with `mrr_v1`, `mrr_finance`, `mrr_sales_new` and `mrr_board`, with nobody knowing which to use. It happens because creating a new name is quicker than negotiating a common definition. The fix is a single named owner per metric, written in the `meta` block, who approves changes in pull requests, and distinct domain names only when the concepts are truly different.
+
+## Check on the metrics catalogue
+
+1. Monday has 1,000 orders of €100 and Sunday 10 orders of €50: what AOV does the semantic layer report for the two days together and why isn't it €75?
+
+<details>
+<summary>Show answer</summary>
+
+The semantic layer reports €99.50, calculated as (100,000 + 500) / (1,000 + 10) = 100,500 / 1,010. The value of €75 is the average of the two daily AOVs, which gives the same weight to a day of 10 orders and one of 1,000. A ratio is always calculated by first summing numerator and denominator at the required grain.
+
+</details>
+
+2. Customer C-10 buys on Monday, Wednesday and Friday: how many unique customers does a sum of daily counts give, and how do you obtain the correct value?
+
+<details>
+<summary>Show answer</summary>
+
+The sum of the daily counts gives 3, while the customer is only one. The correct value is obtained by recomputing the distinct count at the required grain, for example `uniqExact(customer_id)` over the week from the atomic table, or by merging `uniqState` states with `uniqMerge` if you need a cheap re-aggregation and an error of a few parts per thousand is acceptable.
+
+</details>
+
+3. Where do you write `delivery_days` and where do you write `conversion_rate`: in the mart or in the semantic layer?
+
+<details>
+<summary>Show answer</summary>
+
+`delivery_days` is a row attribute, additive and true at the level of the single order, so it goes in the mart. `conversion_rate` is a ratio that depends on the chosen grouping, so it goes in the semantic layer as a ratio metric, with numerator and denominator kept as additive measures. A precomputed conversion column stops making sense as soon as the user changes the filter or the granularity.
+
+</details>
+
+4. Two tools return different AOV values for the same month: which check do you run first?
+
+<details>
+<summary>Show answer</summary>
+
+Run `mf query --metrics aov_net_eur` with the same grouping and compare the value with that of the two tools. Then check that both apply `status = 'completed'` and the same amount column. If a tool computes the ratio from already-divided columns, the difference is usually the average of ratios in place of the ratio of totals, and the fix is to move the formula into the metric.
+
+</details>

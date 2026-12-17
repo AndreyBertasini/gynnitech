@@ -1,0 +1,253 @@
+---
+enSlug: "dbt-fundamentals-and-project-structure"
+translationReviewed: true
+title: "dbt fundamentals and project structure"
+description: >-
+  How to structure a dbt project on ClickHouse: sources declared in YAML with freshness checks, models linked with source() and ref(), per-layer configuration in dbt_project.yml and isolated schemas for each developer, CI and production.
+module: "Module 16: Analytics engineering with dbt"
+order: 3
+category: Technical
+headerImage: /course-headers/analytics-engineering-progetto-dbt-fonti-e-ambienti-martech-ginnytech-ad.webp
+headerImageAlt: >-
+  dbt project structure - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - analytics-engineering/dbt-e-ruolo-dell-analytics-engineer
+learningObjectives:
+  - Structure a dbt project in staging, intermediate and marts
+  - Declare sources in YAML and link models with source() and ref()
+  - Separate development and production environments with isolated schemas
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Constructed scenario with example numbers: a team opens a dbt project with 80 `.sql` files in the same `models/` folder, and inside the queries writes `FROM prod_raw.stripe_invoices` and `JOIN analytics.clean_users` instead of using `source()` and `ref()`. On the first run dbt can't rebuild the dependencies and launches the final models before the intermediate ones. The next day a developer tries a filter on their own branch, runs `dbt run` from their laptop and empties the production table, because development and production point to the same schema.
+
+## Models in the wrong order and production overwritten from a laptop
+
+The project transforms CRM, payment and web tracking data on ClickHouse. In the initial repository three setup mistakes add up, and each is explained by the same cause: dbt is used as a simple executor of SQL files, without the primitives that make it a compiler.
+
+The first mistake is hand-written table names. dbt discovers which model depends on which other only by reading the `{{ ref() }}` and `{{ source() }}` calls; with static names, to it the 80 models have no links and it starts them in unpredictable order on 4 parallel threads. So it happens that `fct_orders` reads `stg_orders` before the latter has finished loading, and the day's report is incomplete.
+
+The second mistake is a `profiles.yml` in which the developers' local profile and the nightly job point to the same `analytics` schema. The third is the absence of a sources file with a freshness check: dbt recomputes the models even when the ingestion connector has been stopped for two days.
+
+> **Key idea:** a dbt project is a graph, not a folder of queries. The graph comes only from `source()` and `ref()`, the layer rules are written once in `dbt_project.yml` and everyone works in their own schema.
+
+## The dependency graph, the folder hierarchy and the environments
+
+A professional dbt project rests on three mechanisms. The first is the compilation of the directed acyclic graph (DAG) through `source()` for raw tables and `ref()` for internal models. In dbt a model is a `.sql` file with a single `SELECT` statement: you never write `CREATE TABLE` or `INSERT INTO`, because dbt wraps the query in the correct DDL for ClickHouse. Replacing the physical names with the two macros gives two advantages. The first is guaranteed order: all parents are completed before their children, and with graph operators you select parts of the project, for example `dbt build --select +fct_orders` runs `fct_orders` and all its ancestors. The second is dynamic schema resolution, `dev_mario.stg_stripe__invoices` on Mario's laptop and `analytics_prod.stg_stripe__invoices` in production, without changing a line of SQL.
+
+The second mechanism is the folder hierarchy tied to `dbt_project.yml`. The `models/` directory is split into `staging/<source>/`, `intermediate/<domain>/` and `marts/<department>/`, and the common settings of each layer are declared once at folder level. The third is the sources' freshness check in the `_<source>__sources.yml` file, which fails or warns before the run when the upstream data is old.
+
+```mermaid
+flowchart LR
+    S1["source: hubspot.deals"] --> A["stg_hubspot__deals"]
+    S2["source: app.users"] --> B["stg_app__users"]
+    A --> C["int_sales__deals_with_users"]
+    B --> C
+    C --> D["fct_deals_won"]
+    D --> E["sales dashboard"]
+```
+
+An example with constructed numbers shows the value of the graph. Four models have build times of 40 seconds (`stg_orders`), 30 seconds (`stg_users`), 50 seconds (`int_orders_enriched`, which depends on both) and 20 seconds (`fct_orders`, which depends on the intermediate). dbt sees that the two staging models are independent and builds them in parallel: 40 seconds, the maximum of the two. The 50 seconds of the intermediate follow, and the 20 of the fact, for a total of 40 + 50 + 20 = 110 seconds. On a single thread the time would be 40 + 30 + 50 + 20 = 140 seconds: the graph's parallelism saves 30 seconds, about 21%. The difference grows with the number of independent models, and only `ref()` makes it possible.
+
+## Sources declared with a freshness check
+
+Every raw table is declared in a YAML file next to the staging models that read it. The `loaded_at_field` field indicates the column with the load timestamp, and the thresholds decide when dbt warns or fails.
+
+```yaml
+# models/staging/hubspot/_hubspot__sources.yml
+version: 2
+sources:
+  - name: hubspot
+    schema: prod_raw
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: {count: 6, period: hour}
+      error_after: {count: 12, period: hour}
+    tables:
+      - name: deals
+        description: "Sales opportunities loaded by the HubSpot connector"
+```
+
+The rule reads through two numerical cases. If the last loaded row has an `_ingested_at` of 7 hours ago, the delay exceeds 6 hours and stays under 12: dbt issues a warning and continues. If the connector has been stopped for 13 hours, the delay exceeds the error threshold and `dbt source freshness` returns a failure, which the orchestrator uses to avoid building the marts on old data. The check is no luxury: without it, a connector blocked for two days produces a mart that looks healthy and is actually frozen.
+
+## Per-layer configuration in dbt_project.yml and isolated targets
+
+Common settings are written per folder. This way `{{ config(...) }}` in the single file is needed only for specific properties, like `unique_key` or `order_by` of an incremental model.
+
+```yaml
+# dbt_project.yml (excerpt)
+name: martech
+profile: martech
+models:
+  martech:
+    staging:
+      +materialized: view      # light projection, no storage cost
+    intermediate:
+      +materialized: view
+    marts:
+      +materialized: table
+      +engine: "MergeTree()"
+```
+
+```yaml
+# ~/.dbt/profiles.yml (excerpt): one target per environment, no password in the file
+martech:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      host: "{{ env_var('CH_HOST') }}"
+      port: 8443
+      user: "{{ env_var('CH_USER') }}"
+      password: "{{ env_var('CH_PASSWORD') }}"
+      schema: "dbt_dev_{{ env_var('DBT_DEV_USER') }}"
+      threads: 4
+    prod:
+      type: clickhouse
+      host: "{{ env_var('CH_HOST') }}"
+      port: 8443
+      user: "{{ env_var('CH_PROD_USER') }}"
+      password: "{{ env_var('CH_PROD_PASSWORD') }}"
+      schema: analytics_prod
+      threads: 8
+```
+
+The `dev` target builds into the personal schema (`dbt_dev_mario`), CI uses an ephemeral schema per pull request like `dbt_ci_pr_142`, and only the orchestrator holds the credentials of the `prod` target. Passwords live in environment variables, not in the file.
+
+## Staging with source() and marts with ref()
+
+Staging is the only place where `source()` appears. The model standardises types, normalises strings and deduplicates technical retries, keeping for each `deal_id` only the last loaded row.
+
+```sql
+-- models/staging/hubspot/stg_hubspot__deals.sql
+-- The only model that reads the raw source: standardises types and deduplicates by deal_id
+SELECT
+    deal_id,
+    lower(trim(contact_email)) AS contact_email_clean,
+    lower(deal_stage) AS deal_stage,
+    toDecimal64(amount_eur, 2) AS deal_amount_eur,
+    toDateTime(closed_at, 'UTC') AS closed_at_utc
+FROM {{ source('hubspot', 'deals') }}
+ORDER BY _ingested_at DESC
+LIMIT 1 BY deal_id
+```
+
+```sql
+-- models/marts/sales/fct_deals_won.sql
+-- Mart linked in the DAG only through ref(), with ClickHouse engine and sorting key
+{{
+    config(
+        materialized = 'table',
+        engine = 'MergeTree()',
+        order_by = '(closed_date, deal_id)'
+    )
+}}
+SELECT
+    d.deal_id,
+    u.user_id,
+    u.company_segment,
+    toDate(d.closed_at_utc) AS closed_date,
+    d.deal_amount_eur
+FROM {{ ref('stg_hubspot__deals') }} AS d
+INNER JOIN {{ ref('stg_app__users') }} AS u
+    ON d.contact_email_clean = u.email_clean
+WHERE d.deal_stage = 'closedwon'
+```
+
+The commands launched from the laptop and from the release server show the advantage of separate environments: the same code builds two different schemas.
+
+```bash
+# Development: builds fct_deals_won and its ancestors in the personal schema
+dbt build --select +fct_deals_won --target dev
+
+# Production (orchestrator only): checks freshness, then builds everything
+dbt source freshness --target prod
+dbt build --target prod
+```
+
+A query on `system.tables` confirms from ClickHouse that Mario's run wrote only in `dbt_dev_mario` and left `analytics_prod` untouched:
+
+```sql
+-- Check on ClickHouse: where the two models were built
+SELECT
+    database AS schema_env,
+    name AS table_name,
+    engine,
+    total_rows,
+    metadata_modification_time AS last_built_at
+FROM system.tables
+WHERE database IN ('analytics_prod', 'dbt_dev_mario', 'dbt_ci_pr_142')
+  AND name IN ('stg_hubspot__deals', 'fct_deals_won')
+ORDER BY database ASC, name ASC
+```
+
+## The cost of a schema change with and without ref()
+
+A numerical case makes the value of the two macros concrete. Suppose the production database moves from `analytics` to `analytics_prod` and that 80 models have the name hard-wired in the `FROM`. You need 80 edits, and at 3 min each the work costs 80 × 3 = 240 min, that is 4 hours, to which you add the review of 80 files and the risk of forgetting one. With `ref()` and `source()` the physical name lives in a single place, the `schema` field of the target in `profiles.yml`: the change is one line and costs 1 × 3 = 3 min. The reduction is (240 − 3) ÷ 240 = 98.75%, and above all the risk of a forgotten model drops to zero, because dbt resolves the names on every compilation.
+
+The same reasoning applies to freshness tests and documentation. The lineage that dbt generates from the graph shows, for each mart, which sources feed it, and a data analyst can read in a few seconds which raw tables a number depends on. Without `source()` and `ref()` this map has to be rebuilt by hand, and stops being reliable at the first unrecorded change.
+
+## Folders by source in staging and by domain in marts
+
+A recurring doubt concerns the criterion for grouping subfolders. The rule is asymmetric: inside `staging/` you group by source system (`stripe/`, `hubspot/`, `postgres_erp/`), because the models of a single source share loading mode, types and quirks. Inside `intermediate/` and `marts/` you group by business domain (`finance/`, `marketing/`, `core/`), because whoever consumes a mart thinks in terms of business processes that combine several sources, not in terms of which software generated the row.
+
+Getting the symmetry wrong produces two opposite defects. With department folders inside `staging/` you end up duplicating the staging of the same HubSpot table, once for marketing and once for sales. With source folders inside `marts/` the BI has to do manual joins between Stripe and the ERP. The double-underscore convention (`stg_stripe__payment_intents`) separates unambiguously the source name from the entity name, even when the entity already contains an underscore, and allows governance scripts to read names mechanically.
+
+A naming convention can be measured. If in a project of 80 models 76 respect the prefixes `stg_`, `int_`, `fct_` and `dim_`, compliance is 76 ÷ 80 = 95%, and the 4 non-conforming models are the work list. The same goes for the graph: in the compiled `manifest.json` there should be no root model that doesn't start from a `source()` or a `seed`.
+
+## Typical mistakes in a project's structure
+
+### Writing static schema and table names
+
+The symptom is `FROM raw_db.orders` inside a model. It seems harmless because the query works. But it disables the heart of the tool: the lineage breaks, `dbt build --select +fct_sales` doesn't know it must update `stg_customers` first, and development and CI runs read from or write to production tables. The cure is to replace every physical name with `source()` or `ref()`.
+
+### Repeating config() in every file
+
+The symptom is the same `{{ config(materialized='view', schema='staging') }}` block at the top of 120 files. It seems explicit, but a single new file that forgets it is enough to break the layer's consistency. The cure is to declare materialization, schema and tags once at folder level in `dbt_project.yml`, reserving `config()` for the single model's properties.
+
+### Sharing a development schema
+
+The symptom is an analyst, Anna, who is testing the renaming of a column in `stg_orders` and sees the view change under her feet because Marco ran `dbt run` on the same `dbt_dev` schema. It happens because the single configuration is the simplest to write. The cure is one schema per person (`dbt_dev_anna`, `dbt_dev_marco`), an ephemeral schema for every pull request and only the orchestrator with write permissions on `analytics_prod`.
+
+## Check on the project structure
+
+1. A model contains `FROM prod_raw.stripe_invoices`. What are the two concrete consequences for the graph and the environments?
+
+<details>
+<summary>Show answer</summary>
+
+The model has no links in the graph, so dbt doesn't know it must wait for the table to load and doesn't show the dependency in the lineage. In addition the physical name always points to `prod_raw`, so even a development run reads from production, and if the model wrote to a hard-wired schema it would overwrite it. The correct replacement is `{{ source('stripe', 'invoices') }}` in a staging model.
+
+</details>
+
+2. A source has thresholds of 6 and 12 hours. The last load was 9 hours ago. What does `dbt source freshness` do?
+
+<details>
+<summary>Show answer</summary>
+
+The 9-hour delay exceeds the warning threshold (6 hours) but not the error threshold (12 hours), so dbt issues a warning and the outcome stays positive. If the delay rose to 13 hours, the command would fail and the orchestrator could block the build of the marts.
+
+</details>
+
+3. In the 80-model project, 72 respect the prefixes `stg_`, `int_`, `fct_` and `dim_`. What is the compliance and how many models must you rename?
+
+<details>
+<summary>Show answer</summary>
+
+Compliance is 72 ÷ 80 = 90%. There remain 80 − 72 = 8 models to rename to reach 100%.
+
+</details>
+
+4. Why are the `marts/` folders grouped by domain and not by source?
+
+<details>
+<summary>Show answer</summary>
+
+Because whoever consumes a mart thinks in terms of business process, for example finance or marketing, and that process combines data from several sources. Source folders in the marts would force the BI to do manual joins between Stripe and the ERP, pushing back outside dbt the logic that the mart was supposed to contain.
+
+</details>

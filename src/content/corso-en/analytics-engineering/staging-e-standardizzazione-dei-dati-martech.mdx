@@ -1,0 +1,275 @@
+---
+enSlug: "tests-data-contracts-and-trust-in-dbt-models"
+translationReviewed: true
+title: "Tests, data contracts and trust in models"
+description: "Declare unique, not_null, accepted_values and relationships tests in YAML, enforce model contracts on staging, block the marts with dbt build and test formulas with unit tests, starting from a join that inflates revenue by 20%."
+module: "Module 16: Analytics engineering with dbt"
+order: 4
+category: Technical
+headerImage: /course-headers/analytics-engineering-staging-e-standardizzazione-dei-dati-martech-ginnytech-ad.webp
+headerImageAlt: "Tests and data quality - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "45 min"
+prerequisites:
+  - analytics-engineering/progetto-dbt-fonti-e-ambienti-martech
+learningObjectives:
+  - Declare in YAML the unique, not_null, accepted_values and relationships tests on the keys and statuses of a model and read the violation query that dbt compiles
+  - Enable a model contract with explicit types on staging and marts and explain which schema change the contract catches before deploy
+  - Quantify the effect of a fan-out join on rows and revenue and block it with dbt build, singular tests and a unit test on the attribution logic
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Reconstructed case with example numbers: the `int_orders_enriched` model of an e-commerce business joins orders with the discount codes table through a `LEFT JOIN` on `promo_code`. Nobody noticed that in the coupons table the code `WELCOME10` appears three times, once for each of the three campaigns that reused it. Every order that used that code finds three matching rows and becomes three rows in the output. `dbt run` prints all rows in green, because SQL never flags a join that multiplies, and the month-end dashboard shows 20% more revenue. Two days later a microservice changes the type of `amount_eur` from number to string and the BI views stop computing sums.
+
+Neither incident is a syntax error. They are violations of rules that the team knows and has not written down anywhere: the coupon key is unique, the amount is a decimal. A dbt test is exactly this, a rule declared in a file, which the machine verifies on every run in place of a person.
+
+> **Key idea:** trust in a model doesn't come from having looked at a few rows by hand, but from rules written in YAML on the grain and type of each column, run before the model is read by anyone else.
+
+## How dbt turns a test into a query that looks for violations
+
+The mechanism of dbt tests is simpler than it seems. Every test declared in YAML is compiled into a `SELECT` that returns the rows that violate the rule. If the query returns 0 rows the test passes, if it returns one or more it fails. This convention holds for generic tests, for hand-written singular tests and for source tests, and it is the reason a violation is always inspectable: you can run the compiled query and see which rows are wrong.
+
+There are two families. Generic tests are parametric and reusable: you apply them to a column by writing their name under the model. Singular tests are `.sql` files in the `tests/` folder and contain a project-specific query, for example the reconciliation between a staging model and a mart. Since version 1.8 there is also a third family, unit tests, which don't query the real data but verify a model's SQL logic on a few invented rows declared in the YAML.
+
+The difference between real data and logic is the key to choosing. A test on real data answers the question: does the data that arrived today respect the rules? A unit test answers another question: does the formula I wrote produce the right result on the edge cases I know, even if today they haven't yet shown up in the data? The two checks don't replace each other and are examined further on.
+
+The moment the test runs matters as much as the test itself. A check run after the model has already been written to production describes damage, while a check run right after building the node and before its children prevents it. The difference between `dbt run` followed by `dbt test` and the single command `dbt build` lies entirely here, and takes up a whole section.
+
+## The four generic tests on keys, statuses and relationships
+
+The four built-in generic tests cover the most frequent invariants. `unique` verifies that no value appears twice. `not_null` verifies that there are no missing values. `accepted_values` verifies that a column contains only values from a list. `relationships` verifies referential integrity, that is that every value of a foreign key exists in the table it points to.
+
+| Test | What the violation query looks for | Defect it catches |
+| --- | --- | --- |
+| `unique` | Values that appear more than once | Joins that multiply, reused keys |
+| `not_null` | Rows with a missing value | Keys lost in a join or a cast |
+| `accepted_values` | Values outside the declared list | New statuses not handled in sums |
+| `relationships` | Foreign keys with no row in the target table | Orphan orders, dimensions not loaded |
+
+The rules are written in the `_<layer>__models.yml` files, next to the column descriptions. The criterion is to write `unique` and `not_null` on the primary key of every model, `accepted_values` on status columns and `relationships` on the foreign keys of the marts.
+
+```yaml
+# models/staging/shop/_shop__models.yml
+version: 2
+
+models:
+  - name: stg_marketing__coupons
+    description: "One coupon per row, with coupon_id key and campaign channel."
+    columns:
+      - name: coupon_id
+        data_tests:
+          - unique
+          - not_null
+      - name: promo_code
+        description: "Code used in the cart. Must be unique in the lookup table."
+        data_tests:
+          - unique
+          - not_null
+
+  - name: fct_orders
+    columns:
+      - name: order_id
+        data_tests:
+          - unique
+          - not_null
+      - name: status
+        data_tests:
+          - accepted_values:
+              values: ["created", "paid", "shipped", "completed", "cancelled", "refunded"]
+      - name: customer_id
+        data_tests:
+          - relationships:
+              to: ref('dim_customers')
+              field: customer_id
+              config:
+                where: "order_date >= today() - 7"   # only the recent window
+                store_failures: true                 # saves the violating rows
+```
+
+Two details deserve attention. The first is the `unique` test on `promo_code` in the coupon staging: it is the one that would have blocked the incident, because `WELCOME10` appears three times and the violation query would return a row with `n_records = 3`. The second is the `config` section of the last test: `where` limits the check to the last 7 days and `store_failures: true` writes the failed rows to an inspection table, so whoever investigates doesn't have to rerun the query.
+
+For composite keys, for example `order_id` and `order_line_number`, there is the `unique_combination_of_columns` test of the `dbt_utils` package, which avoids concatenating strings by hand.
+
+## Step-by-step calculation: how much a join on a non-unique key inflates
+
+To understand why `unique` on the right-hand side of a join is the most important rule, it's worth calculating the effect of the defect. Take a month with 100,000 orders and net revenue of €7,500,000, that is an average order of €75. Of these orders, 12,500 used the code `WELCOME10`, with an average amount of €60, for a real value of 12,500 × 60 = €750,000.
+
+In the coupons table `WELCOME10` appears 3 times. The `LEFT JOIN` therefore produces, for each of the 12,500 orders, 3 rows instead of 1. The calculation proceeds in these steps:
+
+1. Excess rows: 12,500 orders × (3 − 1) = 25,000 added rows, so the mart contains 100,000 + 25,000 = 125,000 rows, an increase of 25%.
+2. Excess revenue: €750,000 × (3 − 1) = €1,500,000, so the sum in the mart is 7,500,000 + 1,500,000 = €9,000,000.
+3. Relative error on revenue: 1,500,000 / 7,500,000 = 20%.
+
+Orders without a discount don't change, so the defect isn't visible by looking at a single row or a random order: three quarters of the mart are correct and the only signal is in the totals. That's why the grain test must be in the right place. A `unique` test on `fct_orders.order_id` after the join would have returned 12,500 duplicate keys. A `unique` test on `stg_marketing__coupons.promo_code` before the join would have stopped the defect at the source, with a single duplicate key to fix.
+
+There is an asymmetry to remember. The test after the join says that something has broken and catches any cause of multiplication, even future ones. The test on the right-hand side says where it broke, and usually leads to the fix in a few minutes. You need both.
+
+## Model contract: the typed signature of an interface
+
+Tests verify the data, the contract verifies the shape. In SQL the `CREATE TABLE AS SELECT` command accepts whatever columns the query produces: if someone renames `net_amount_eur` to `net_revenue` or changes the type of `amount_eur`, the database gladly creates the new table and the problem shows up only when a downstream consumer breaks.
+
+A model contract reverses this logic. When you enable `contract: {enforced: true}`, dbt compares the columns produced by the query with the list of `name` and `data_type` declared in the YAML. If they don't match, the model's build fails at compile time, before writing to the database. The contract is mandatory for all columns: if even one is missing, dbt rejects the declaration.
+
+```yaml
+# models/marts/_marts__models.yml
+version: 2
+
+models:
+  - name: fct_orders
+    config:
+      contract:
+        enforced: true      # the build fails if query and signature don't match
+    columns:
+      - name: order_id
+        data_type: String
+      - name: customer_id
+        data_type: String
+      - name: promo_code
+        data_type: String
+      - name: order_date
+        data_type: Date
+      - name: status
+        data_type: String
+      - name: amount_eur
+        data_type: Decimal(12, 2)
+```
+
+With this declaration the change of `amount_eur` from `Decimal(12, 2)` to string in the second incident is stopped by the build, with an error that lists the column and the two types compared. The contract doesn't replace tests: it guarantees that the table has the promised shape, not that the values are correct. It should be enabled where there is a consumer, that is on marts and on staging models shared by several models, and not on every intermediate model, where maintaining hundreds of typed columns costs more than it protects.
+
+## dbt build, fail-fast and CI: stopping the branch before the children
+
+The third ingredient is the order of execution. If the orchestrator launches `dbt run` and then `dbt test` in two steps, the models are all built, even those fed by corrupted data, and the test arrives after the damage is done. If at 03:00 the coupon source contains a duplicate, `dbt run` overwrites `fct_orders` in production with the inflated revenue, and at 03:20 `dbt test` fails and sends an alarm while the management dashboards are already reading the table.
+
+`dbt build` builds the graph in order and, for each node, runs its tests right after creating it and before moving on to the children. If the `unique` test on `stg_marketing__coupons` fails, dbt skips the nodes that depend on it, and `fct_orders` stays as it was the evening before.
+
+```bash
+# Production: builds node by node and skips the children of a node with a failed test
+dbt build --target prod --fail-fast
+
+# Pull request: only the modified models and their descendants, compared with the production state
+dbt build --select state:modified+ --defer --state ./prod-artifacts --target ci
+
+# After a failure: reruns the staging tests saving the rows that violate the rule
+dbt test --select stg_marketing__coupons --store-failures
+```
+
+The `--fail-fast` option interrupts the whole run at the first error, useful in CI because it avoids burning minutes on an already compromised graph. The `--select state:modified+` option together with `--defer` and `--state` implements what is called Slim CI: dbt builds only the nodes changed by the pull request and their descendants, and for everything else uses the production tables. With 140 models and a pull request that touches 3, the CI time drops from tens of minutes to a few minutes.
+
+The final step is to connect the command to the pipeline. If `dbt build` exits with a non-zero code, the pull request check turns red and the merge is blocked. The fan-out of the example would never reach production: CI would see `mart_orders = 125,000` against `stg_orders = 100,000` in the reconciliation test and would stop the merge.
+
+## Singular tests and unit tests: real data or logic with fake data
+
+Besides the four generic ones, two tools cover what column rules cannot express. The singular test is a query in `tests/` that must return 0 rows and is written for invariants between tables. The most useful one in the project is the reconciliation between staging and mart: not one order nor one cent must be lost or multiplied along the joins.
+
+```sql
+-- tests/assert_fct_orders_matches_staging_revenue.sql
+-- Passes if it returns 0 rows: the mart must reconcile with staging, day by day
+WITH staging_totals AS (
+    SELECT
+        toDate(occurred_at) AS dt,
+        count() AS stg_orders,
+        sum(amount_eur) AS stg_revenue_eur
+    FROM {{ ref('stg_shop__orders') }}
+    WHERE toDate(occurred_at) >= today() - 7
+    GROUP BY dt
+),
+mart_totals AS (
+    SELECT
+        order_date AS dt,
+        count() AS mart_orders,
+        sum(amount_eur) AS mart_revenue_eur
+    FROM {{ ref('fct_orders') }}
+    WHERE order_date >= today() - 7
+    GROUP BY dt
+)
+SELECT
+    s.dt,
+    s.stg_orders,
+    m.mart_orders,
+    abs(s.stg_revenue_eur - m.mart_revenue_eur) AS diff_eur
+FROM staging_totals AS s
+FULL OUTER JOIN mart_totals AS m
+    ON s.dt = m.dt
+WHERE s.stg_orders != m.mart_orders
+   OR abs(s.stg_revenue_eur - m.mart_revenue_eur) > 0.01
+```
+
+The unit test, instead, tests a formula. If the session staging extracts a campaign's medium from a UTM string with a regular expression, you want to know it handles uppercase, empty values and missing parameters, cases that in today's data might not yet appear. You declare four input rows and the four expected rows in the YAML, and dbt runs the model only on those.
+
+```yaml
+# models/staging/tracking/_tracking__unit_tests.yml
+unit_tests:
+  - name: test_utm_medium_normalization
+    description: "The UTM medium normalisation handles uppercase, empty and missing values."
+    model: stg_tracking__sessions
+    given:
+      - input: source('tracking', 'sessions_raw')
+        rows:
+          - {session_id: "s1", utm_medium: "CPC"}
+          - {session_id: "s2", utm_medium: " email "}
+          - {session_id: "s3", utm_medium: ""}
+          - {session_id: "s4", utm_medium: null}
+    expect:
+      rows:
+        - {session_id: "s1", medium: "cpc"}
+        - {session_id: "s2", medium: "email"}
+        - {session_id: "s3", medium: "(none)"}
+        - {session_id: "s4", medium: "(none)"}
+```
+
+The selection criterion is this: tests on real data run on all models on every build, unit tests are written only for logic that contains branches and edge cases, like attributions with `CASE WHEN`, extractions with regular expressions and tiered discounts. Writing a unit test for a column rename creates hundreds of lines of mocks to maintain without protecting anything. Relying only on data tests for a tax formula, instead, leaves uncovered the `ELSE` branches that will blow up only at year-end.
+
+## Typical mistakes in configuring tests and contracts
+
+### Testing only the final mart and not the key on the right side of a join
+
+The symptom is revenue that doesn't reconcile with accounting even with all tests green. It happens because attention is concentrated on the published table and the lookup tables are taken for granted as clean. In SQL, with 100,000 orders on the left and 2 rows for the same key on the right, the join produces 200,000 rows without any error. The fix is to put `unique` and `not_null` on the column used in the `ON` clause of every table that enters a potentially multiplying join, and to add in the mart a reconciliation test with staging.
+
+### Launching dbt run and then dbt test as separate steps
+
+The symptom is a quality alarm that arrives after the dashboards have already read wrong data. The separation seems natural, build and then verify, and indeed it's the habit inherited from the first tutorials. The defect is that between the two steps the production table has already been overwritten. You fix it by replacing the two steps with `dbt build`, where each test with `severity: error` acts as a switch for the child nodes, and leaving as `warn` only the checks that must not block anything.
+
+### Running heavy tests on the whole history on every hourly build
+
+The symptom is a build that slows down week after week without any model changing. A `unique` or `relationships` test without `where` on an incremental table of 5 billion rows rechecks every hour years of data that can no longer change. The fix is to confine the test to the recent rolling window, for example `where: "order_date >= today() - 7"`, and leave the full check to a separate weekly job.
+
+## Check before approving a pull request on models
+
+1. Does the model declare its grain, that is what a row represents, and is it protected by `unique` and `not_null` on the corresponding key?
+
+<details>
+<summary>Show answer</summary>
+
+The grain must appear in the model's YAML description and be verified by a test. For `fct_orders` the key is `order_id`, so `unique` and `not_null` are needed on that column. For a table with a composite key, for example order and order line, use `dbt_utils.unique_combination_of_columns`. Without this declaration nobody can say whether an increase in rows is business growth or multiplication from a join.
+
+</details>
+
+2. A mart has 100,000 orders and the code `WELCOME10` appears 3 times in the coupons, with 12,500 orders using it: how many rows and how much additional revenue does the join produce, and which test would have stopped it?
+
+<details>
+<summary>Show answer</summary>
+
+The extra rows are 12,500 × 2 = 25,000, so the mart reaches 125,000 rows. With €60 orders, the extra revenue is 12,500 × 60 × 2 = €1,500,000. It would have been stopped by `unique` on `promo_code` in the coupon staging, and after the join also by `unique` on `order_id` and the reconciliation test with staging.
+
+</details>
+
+3. In production you have `dbt run` at 03:00 and `dbt test` at 03:20: what changes by moving to `dbt build`?
+
+<details>
+<summary>Show answer</summary>
+
+With `dbt build` each node's tests run right after its construction and before its children. If a test with error severity fails on a staging model, dbt skips the models that depend on it and the production table keeps the previous version. In the separate setup the tables are overwritten at 03:00 and the problem is discovered at 03:20, with the dashboards already exposed.
+
+</details>
+
+4. When do you choose a unit test instead of a test on real data?
+
+<details>
+<summary>Show answer</summary>
+
+Choose a unit test to test a model's logic on known edge cases, like an attribution `CASE WHEN` or a regular expression for UTMs, passing a few rows and verifying the expected rows. Choose tests on real data to verify on every build that the data that arrived today contains no duplicates, gaps or values outside the list. The two checks answer different questions and are used together, each where needed.
+
+</details>

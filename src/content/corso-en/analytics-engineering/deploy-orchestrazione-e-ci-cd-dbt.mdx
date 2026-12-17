@@ -1,0 +1,311 @@
+---
+enSlug: "reverse-etl-and-the-activation-layer-with-dbt"
+translationReviewed: true
+title: "Reverse ETL and the activation layer with dbt"
+description: >-
+  How to build in dbt an activation layer for Reverse ETL: an act_ model
+  deduplicated on the CRM key, a GDPR consent filter, payload_hash to
+  send only the delta and a circuit breaker on volume, with the API quota arithmetic.
+module: "Module 16: Analytics engineering with dbt"
+order: 11
+category: Decision
+headerImage: /course-headers/analytics-engineering-deploy-orchestrazione-e-ci-cd-dbt-ginnytech-ad.webp
+headerImageAlt: >-
+  Reverse ETL - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 32 min
+prerequisites:
+  - analytics-engineering/semantic-layer-e-metriche-riusabili
+learningObjectives:
+  - Build an act_ model at contact grain with a single row per CRM upsert key
+  - Calculate the API quota saving obtained by sending only records with a changed payload_hash
+  - Configure a consent filter and a circuit breaker so that an upstream bug doesn't produce wrong communications
+  - Decide between Reverse ETL from the warehouse and direct streaming based on latency and computation complexity
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A B2B company computes in the warehouse a churn risk score (`churn_risk_score`) and customer value (`ltv_eur`). To bring them into HubSpot a Reverse ETL connector points directly at a view not deduplicated on email, with no filter on marketing consent and with a full recomputation every hour of `500,000` contacts (constructed scenario with example numbers).
+
+On the first synchronisation the connector creates `14,000` duplicate contacts, exhausts the daily quota of API calls in a few minutes, blocking the website forms, and sends promotional emails to `3,200` people who had revoked consent. The Reverse ETL tool works as expected. It received a wrong table.
+
+> **Key idea:** Reverse ETL is safe only if it reads from an `act_` model built for that recipient: one row per tool key, consents filtered at the source, only the rows with a changed `payload_hash` and a switch that stops sending when the delta exceeds a threshold.
+
+## Fourteen thousand duplicates and a quota exhausted in a few minutes
+
+Reverse ETL closes the circle of the data architecture: instead of leaving scores and segments in dashboards that someone has to remember to open, it brings them into the tools where sales reps, customer success and marketing work. The company in the case uses ClickHouse and dbt and wants to synchronise the results to HubSpot, Salesforce and the advertising platforms' Conversion APIs.
+
+The improvised integration produces three incidents, one for each shortcut. The first concerns the key: `dim_customers` is unique per `customer_id`, but the same person may have opened two accounts with the same email, while HubSpot uses the email as the contact identifier. Sending both rows generates `409 Conflict` errors and duplicate records for sales reps.
+
+The second concerns volume. The job sends on every round all `500,000` profiles even though in the last hour `1,200` have changed, and the `PATCH` calls saturate the CRM's limit, so much that the main site's webhooks start to fail. The third concerns consent: the model doesn't check the marketing flag and doesn't exclude accounts to be deleted, so a campaign goes out to people who had unsubscribed.
+
+Behind the three incidents lies a basic asymmetry. A columnar warehouse withstands huge scans and forgives a wrong chart for half an hour. An operational tool instead has slow APIs with tight quotas, rigid natural keys like email or VAT number and, above all, irreversible effects: a message sent can't be recalled.
+
+## Why an operational tool is not a dashboard
+
+It's worth fixing the differences before writing the model, because each becomes a rule of the activation layer.
+
+| Characteristic | BI dashboard | Operational tool (CRM, ads, marketing automation) | Consequence in the model |
+|---|---|---|---|
+| Key | Any dimension of the chart | A rigid natural key (email, `external_id`, VAT number) | One row per key, with a `unique` test |
+| Write volume | Reading millions of rows | API quota limited per hour or per day | Send only the delta with `payload_hash` |
+| Error | A wrong number, correctable | Irreversible external action | Consent filter and circuit breaker |
+| Schema | Any columns | Predefined properties of the tool | Names and types aligned to the recipient's API |
+
+The `act_` model exists to absorb these four differences in a single place. A Reverse ETL connector like Hightouch, Census or a custom script must never read a generic `fct_` or `dim_`: it reads only the model built for its own recipient, and the rest of the warehouse is free to evolve without breaking the CRM.
+
+```mermaid
+flowchart LR
+    A["dim_customers (grain: customer_id)"] --> B["act_hubspot__contacts (one row per email_clean)"]
+    P["stg_privacy__revocations"] --> B
+    B --> C["payload_hash per row"]
+    C --> D{"Delta versus the last successful send"}
+    D -->|"delta below threshold"| E["API sync to HubSpot"]
+    D -->|"delta above threshold"| F["Block and human approval"]
+    E --> G["sync_state updated"]
+```
+
+## The act_ model: one row per key, consents at the source
+
+The `act_hubspot__contacts` model has by contract exactly one row per `email_clean`, tested with `unique` and `not_null`. The columns already have the names of the HubSpot properties, so the connector doesn't have to do mapping, and `NULL`s are replaced by explicit values so as not to delete fields filled in by hand by sales reps.
+
+The deduplication must be deterministic. When the same email appears on several `customer_id`s, the model keeps the profile with the highest LTV and, on a tie, the most recent, while the LTV value exposed is the sum of the profiles. The consent filter acts before any aggregation: whoever doesn't have consent for that purpose doesn't enter the model.
+
+```sql
+-- models/marts/activation/act_hubspot__contacts.sql
+-- Guarantees: one row per email_clean, consent filtered at the source, deterministic payload_hash.
+{{
+    config(
+        materialized = 'table',
+        engine = 'MergeTree()',
+        order_by = '(email_clean)'
+    )
+}}
+
+WITH customers_valid AS (
+    SELECT
+        lower(trim(email)) AS email_clean,
+        customer_id,
+        company_name,
+        plan_tier,
+        total_ltv_eur,
+        churn_risk_tier,
+        updated_at
+    FROM {{ ref('dim_customers') }}
+    WHERE email != ''
+      AND is_gdpr_erased = 0
+      AND is_test_account = 0
+      AND marketing_consent_granted = 1
+),
+
+deduplicated_by_email AS (
+    -- If the same email appears on several customer_ids, keeps the profile with the highest and most recent LTV.
+    SELECT
+        email_clean,
+        argMax(customer_id, (total_ltv_eur, updated_at)) AS primary_customer_id,
+        argMax(company_name, (total_ltv_eur, updated_at)) AS hs_company_name,
+        argMax(plan_tier, (total_ltv_eur, updated_at)) AS hs_plan_tier,
+        sum(total_ltv_eur) AS hs_lifetime_value_eur,
+        argMax(churn_risk_tier, (total_ltv_eur, updated_at)) AS hs_churn_risk
+    FROM customers_valid
+    GROUP BY email_clean
+)
+
+SELECT
+    email_clean,
+    primary_customer_id,
+    hs_company_name,
+    hs_plan_tier,
+    hs_lifetime_value_eur,
+    hs_churn_risk,
+    -- Record fingerprint: changes only if at least one synchronised attribute has changed.
+    hex(MD5(concat(
+        toString(primary_customer_id), '|',
+        hs_company_name, '|',
+        hs_plan_tier, '|',
+        toString(hs_lifetime_value_eur), '|',
+        hs_churn_risk
+    ))) AS payload_hash,
+    now() AS dbt_computed_at
+FROM deduplicated_by_email;
+```
+
+The contract on the model makes explicit what the recipient can expect, and the singular test below verifies that no revoked email has ever gone out.
+
+```yaml
+# models/marts/activation/_activation__models.yml
+version: 2
+
+models:
+  - name: act_hubspot__contacts
+    description: "One row per email_clean with active marketing consent, ready for the upsert into HubSpot."
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: email_clean
+        data_type: String
+        tests:
+          - unique
+          - not_null
+      - name: primary_customer_id
+        data_type: String
+      - name: hs_company_name
+        data_type: String
+      - name: hs_plan_tier
+        data_type: String
+      - name: hs_lifetime_value_eur
+        data_type: Decimal(18, 2)
+      - name: hs_churn_risk
+        data_type: String
+        tests:
+          - accepted_values:
+              values: ['LOW', 'MEDIUM', 'HIGH']
+      - name: payload_hash
+        data_type: String
+        tests:
+          - not_null
+      - name: dbt_computed_at
+        data_type: DateTime
+```
+
+```sql
+-- tests/assert_act_hubspot_contacts_no_revoked_consent.sql
+-- The test fails if even a single revoked email appears in the activation model.
+SELECT a.email_clean
+FROM {{ ref('act_hubspot__contacts') }} AS a
+INNER JOIN {{ ref('stg_privacy__revocations') }} AS r
+    ON a.email_clean = lower(trim(r.email));
+```
+
+## Payload hash: sending only the delta, with the quota numbers
+
+The `payload_hash` column is a fingerprint of all the attributes the connector synchronises. The connector compares it with that of the last successful send, saved in a `sync_state_hubspot_contacts` table, and transmits only the new rows or those with a different hash. A contact that doesn't change generates no call.
+
+The saving is calculated with the case's numbers (example numbers). The base counts 500,000 contacts, in the last hour 1,200 have changed and the CRM quota is 250,000 calls a day. A full hourly send produces 500,000 calls on every round, that is 2 times the entire daily quota already in the first round. A delta-only send produces 1,200 calls: 1,200 / 500,000 = 0.24% of the original volume, so a reduction of 99.76%.
+
+Over a day of 24 rounds, and assuming the same delta on every round, the calls become 1,200 × 24 = 28,800 rows sent, equal to 28,800 / 250,000 = 11.52% of the daily quota. The residual margin, 100% − 11.52% = 88.48%, is what lets the site webhooks and the other integrations breathe. With a send duration of about 4 sec per round instead of several minutes, the operating cost drops along with the quota.
+
+```sql
+-- Delta extraction: only new contacts or contacts with a changed hash compared to the last synchronised state.
+SELECT
+    cur.email_clean,
+    cur.hs_lifetime_value_eur,
+    cur.hs_churn_risk,
+    cur.payload_hash
+FROM analytics_prod.act_hubspot__contacts AS cur
+LEFT JOIN analytics_prod.sync_state_hubspot_contacts AS prev
+    ON cur.email_clean = prev.email_clean
+WHERE prev.email_clean = ''
+   OR cur.payload_hash != prev.payload_hash;
+```
+
+In ClickHouse the `LEFT JOIN` with no match returns the type's default value and not `NULL`, which is why the comparison is with the empty string. It's a dialect detail that changes from engine to engine and that an integration test on the model should cover.
+
+## The circuit breaker before the API call
+
+If an upstream bug makes 40% of the base appear modified, for example because `churn_risk_tier` is recomputed wrongly and takes 200,000 contacts to `HIGH`, the hash changes for everyone and the delta becomes enormous. The system interprets it as a legitimate update and starts writing. The circuit breaker is a guard check that compares the delta's volume with a threshold before any external call.
+
+With the previous numbers, a 10% threshold on 500,000 contacts equals 50,000 rows. The normal delta of 1,200 rows is 1,200 / 500,000 = 0.24% and passes. The anomalous delta of 200,000 rows is 200,000 / 500,000 = 40% and exceeds the threshold by 40 − 10 = 30 percentage points: the job stops and waits for human approval. The threshold value depends on the recipient and the normal volatility of the data, and must be tuned by observing the first weeks of synchronisation.
+
+```sql
+-- Safety gate to run before the batch to HubSpot.
+WITH delta AS (
+    SELECT cur.email_clean
+    FROM analytics_prod.act_hubspot__contacts AS cur
+    LEFT JOIN analytics_prod.sync_state_hubspot_contacts AS prev
+        ON cur.email_clean = prev.email_clean
+    WHERE prev.email_clean = '' OR cur.payload_hash != prev.payload_hash
+)
+SELECT
+    (SELECT count() FROM analytics_prod.act_hubspot__contacts) AS total_contacts,
+    count() AS changed_contacts,
+    round(changed_contacts * 100.0 / nullIf(total_contacts, 0), 2) AS delta_pct,
+    if(delta_pct <= 10.0, 'SAFE_TO_SYNC', 'CIRCUIT_BREAKER_TRIPPED') AS sync_verdict
+FROM delta;
+```
+
+In the daily flow the building and testing of the model precede the gate, so the synchronisation starts only from a green `act_`.
+
+```bash
+# Builds the activation layer and its ancestors, tests included: if a test fails, the sync doesn't start
+dbt build --select +act_hubspot__contacts
+
+# Runs only the tests on the activation model, for example after a consent fix
+dbt test --select act_hubspot__contacts
+```
+
+## Warehouse with dbt or direct streaming: when to choose which
+
+Should an attribute reach the CRM through the warehouse or through a real-time event? The answer depends on how computed the data is and how urgent. Cumulative LTV, churn propensity score, RFM segment, ERP billing status and identity reconciliation between web and stores require deep history, joins between sources and aggregations: they belong to `act_` models, with a latency of 15-60 minutes that for a sales rep is irrelevant.
+
+Direct streaming, with Kafka or a server-side tag, is suited to transactional triggers based on a single atomic event, like the password reset email, the OTP code or the immediate order confirmation. The typical mistake is computing the `Lifetime Value` inside the JavaScript code of the site or of a tag manager to ship it straight to the CRM. The number that arrives ignores the bank transfers recorded in the ERP and the returns, because only the warehouse sees site, app, CRM and accounting together.
+
+A separate case is advertising Customer Match, where platforms require the email hashed with SHA-256 and not in clear. In ClickHouse the `act_ads__audiences` model can compute `lower(hex(SHA256(email_clean)))` and let only the fingerprint leave the warehouse, reducing the exposure of personal data.
+
+## Three mistakes in implementing Reverse ETL
+
+The following three mistakes recur almost identically in different companies. Each has a symptom recognisable in production and a fix that lies entirely in the dbt model.
+
+### Synchronising a table not deduplicated on the tool's key
+
+The symptom is a customer record that sometimes shows `€12,000` of LTV and sometimes `€0`, and the connector reporting `409 Conflict` at irregular intervals. It seems reasonable because `dim_customers` is already unique per `customer_id` and the email is chosen as the upsert key only when configuring the connector. In reality an old inactive account and a new account with the same email are sent in unpredictable order, and when the zero one arrives last the valuable customer's record is reset to zero. You fix it by consolidating to one row per `lower(trim(email))` in the `act_` model and protecting the key with `unique`.
+
+### Delegating consent to the CRM's filters
+
+The symptom is a campaign that went out to an unsubscribed contact. It seems reasonable because platforms offer filters on lists and every campaign can exclude those who revoked. It takes just one new operator creating a list without that filter for an unlawful communication to go out. You fix it by applying the filter in the model, so that whoever doesn't have consent for that purpose doesn't leave the warehouse, or travels only as an explicit suppression event.
+
+### Synchronising without a blocking threshold on the delta
+
+The symptom is a mass external action that nobody had authorised: emails sent, tasks assigned to salespeople, advertising budget moved. It seems reasonable because in a dashboard a wrong number for half an hour is fixed with a refresh. In Reverse ETL writing to the CRM produces irreversible effects. You fix it with the circuit breaker: if the delta exceeds the threshold, for example 50,000 rows or 10% of the base, the job stops and waits for human approval, and an alert also reports the rate of rows rejected by the API.
+
+## Check before activating a sync in production
+
+The metric that governs the activation layer is the Sync Success Rate, that is the share of records accepted by the API on the first attempt, which must stay at least at 99.9%, together with zero duplicate-key errors and zero quota violations. The following five questions verify the conditions for that number to stay true.
+
+1. Does the connector read only from an `act_<tool>__<entity>` model with contract `enforced: true`, or can it still point at a generic `dim_` or `fct_`?
+
+<details>
+<summary>Show answer</summary>
+
+It must read only from an `act_` model. A generic `dim_` or `fct_` changes for reasons that concern other consumers, and a change to the grain or columns could end up in HubSpot without anyone having decided it. The contract `enforced: true` blocks the build if the model's columns or types diverge from what's declared.
+
+</details>
+
+2. A base of 800,000 contacts has an hourly delta of 2,400 rows and a 10% threshold. Does the job start or stop, and after how many rows would it stop?
+
+<details>
+<summary>Show answer</summary>
+
+The delta is 2,400 / 800,000 = 0.3%, far below 10%, so the job starts. The threshold corresponds to 800,000 × 10% = 80,000 rows: above that number the circuit breaker blocks the send and requires human approval.
+
+</details>
+
+3. A contact changes only the `dbt_computed_at` field because the model is recomputed every hour. Why doesn't `dbt_computed_at` go inside `payload_hash`?
+
+<details>
+<summary>Show answer</summary>
+
+Because it would change on every run and make all rows different from the previous state, cancelling the delta saving and tripping the circuit breaker. The hash must cover only the attributes that the recipient really receives.
+
+</details>
+
+4. Which of the two channels do you use to send an OTP code and which for a churn propensity score, and why?
+
+<details>
+<summary>Show answer</summary>
+
+The OTP code goes through direct streaming, because it's an atomic event that requires sub-second latency. The propensity score goes through the warehouse with an `act_` model, because it depends on history, joins between sources and aggregations that only the warehouse sees together, and a latency of 15-60 minutes is acceptable.
+
+</details>
+
+5. A reviewer finds an `act_` model that filters consent only in a final `WHERE`, after the `GROUP BY` on email. What risk does it introduce?
+
+<details>
+<summary>Show answer</summary>
+
+If the consent flag is aggregated with `max()` after the grouping, an account with active consent and one revoked on the same email produces a row that looks permitted. The filter must be applied before the aggregation, on the source rows, so that the revoked profile contributes neither to the attribute nor to the LTV sent.
+
+</details>
