@@ -1,0 +1,238 @@
+---
+enSlug: "object-storage-how-it-really-works"
+translationReviewed: true
+title: "Object storage: how it really works"
+description: >-
+  What changes when data lives on S3 instead of a disk: flat keys, immutable objects, raw/curated/analytics zones, the Parquet format, versioning, encryption and lifecycle, with the calculations of time and cost.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 1
+category: Decision
+headerImage: /course-headers/s3-data-lake-introduzione-object-storage-ginnytech-ad.webp
+headerImageAlt: >-
+  Introduction to Object Storage - official lesson image on
+  GinnyTech, created by AD
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - data-warehousing/caso-studio
+learningObjectives:
+  - Explain why a prefix rename on S3 costs time and requests, and estimate its duration and cost
+  - Design naming, zones and file format of the lake so that queries read only the necessary bytes
+  - Configure versioning, default encryption, public access blocking and lifecycle on a bucket with the AWS CLI
+  - Measure with boto3 the average object size of a zone and identify the small files problem
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A data engineering team has just migrated its files from a file server to an Amazon S3 bucket and treats them as before: raw CSVs live alongside transformed Parquet files in the `data/` folder, and at the end of loading a script runs `aws s3 mv` to move from the staging folder to the production one. The case is reconstructed with example numbers, but it mirrors a very common migration. The bucket does not have versioning enabled and the extraction script, one night, overwrites `customers.parquet` with an empty file. The only copy of the history is gone.
+
+## Forty minutes to rename a folder that does not exist
+
+In the reconstructed case the company keeps 25 TB of CRM, ERP and web event data in a single bucket. The nightly load produces 80,000 files in the `staging/2026-11/` folder, for a total of 160 GB, and promotes them with a command that on a Linux disk would be instantaneous. On S3 the same operation keeps the pipeline busy for forty minutes, and for all that time whoever reads the production folder sees half old files and half new ones.
+
+The reason is that S3 has no folders. A bucket is a giant map from key to object, and the `/` character is an ordinary character of the name. Moving a prefix means copying each object under a new key and then deleting the old one, one by one.
+
+> **Key idea:** S3 is a store of immutable objects with a flat namespace, not a disk with directories; a data lake must be designed around this nature, writing immediately to the final path and protecting every zone with versioning and encryption.
+
+The rest of the lesson starts from here. First we look at how the store is really built, then we work out the cost of the rename and of the format, finally we configure the protections and decide the structure of the buckets.
+
+## Flat keys and immutable objects
+
+An object storage such as Amazon S3, Google Cloud Storage, Cloudflare R2 or MinIO reaches a declared durability of eleven nines, that is 99.999999999%, and practically unlimited scalability by giving up three characteristics of POSIX file systems. It replaces them with HTTP primitives: `PUT`, `GET`, `DELETE`, `LIST`.
+
+First, there are no physical directories. The key `curated/sales/orders/year=2026/month=11/part-001.parquet` is a single string, and the graphical console shows it as a tree because the `ListObjectsV2` API accepts the `Prefix` and `Delimiter` parameters. The following command makes it visible: the "folders" come back as `CommonPrefixes`, that is groups of keys that share the beginning up to the delimiter.
+
+```bash
+# List the "subprefixes" of a prefix: S3 computes them on the fly from the keys
+aws s3api list-objects-v2 \
+  --bucket acme-lake-prod-curated \
+  --prefix curated/sales/orders/year=2026/ \
+  --delimiter / \
+  --query 'CommonPrefixes[].Prefix'
+```
+
+Second renunciation: objects are immutable. You do not modify a row inside a file nor append a block at the end: you write the whole object with a `PUT` or replace it with a new one. Third: there is no atomic rename. Changing the key means copying and deleting.
+
+In return S3 offers, since December 2020, strong read-after-write consistency, and request limits that scale per prefix: at least 3,500 write requests (`PUT`, `COPY`, `POST`, `DELETE`) and 5,500 read requests (`GET`, `HEAD`) per second for each prefix. A lake with tables partitioned into distinct prefixes exploits this parallelism effortlessly.
+
+| Characteristic | Local file system | Amazon S3 |
+|---|---|---|
+| Structure | Real directories with inodes | Keys in a flat space |
+| Renaming a folder | Updates a pointer, constant time | Copies and deletes every object, linear time |
+| Modifying a file | In place, even for a single byte | Rewrite of the whole object |
+| Atomicity across files | Depends on the system | None between different objects |
+| Scalability | Limited by the disk | Practically unlimited |
+
+## Three zones and a naming convention that reads without documentation
+
+A bucket without rules becomes a data swamp, with paths like `final_dump_v2/customers.csv` that nobody dares to delete. The defense is to divide the lake into zones with a different contract and to write a single naming convention, valid for all.
+
+The **raw** zone receives data in the exact format of the source, append-only: it is not overwritten and not deleted by hand. It is the memory from which any table can be rebuilt even after years. The **curated** zone contains validated, typed and deduplicated data, in a compressed columnar format such as Parquet with Zstandard, or governed by a table format such as Iceberg. The **analytics** zone exposes aggregations ready for Athena, Trino or ClickHouse.
+
+```mermaid
+flowchart LR
+    SRC["Sources<br/>CRM, ERP, web events"] --> RAW["raw/<br/>original format, append only"]
+    RAW -->|"validation, types, dedup"| CUR["curated/<br/>Parquet zstd, 128-512 MB"]
+    CUR -->|"aggregations"| ANA["analytics/<br/>tables for BI and SQL"]
+    ANA --> Q["Athena, Trino, ClickHouse"]
+```
+
+The recommended path scheme is `s3://<company>-lake-<environment>-<zone>/<domain>/<table>/year=YYYY/month=MM/part-<uuid>.parquet`. The `key=value` pairs in the prefixes follow the Hive convention: SQL engines recognize them as partitions and read only the prefixes that the query filter makes relevant. In the raw zone the extraction date is added, for example `extracted_date=2026-11-12`, so each delivery remains distinguishable.
+
+## The cost of the rename, in time and in requests
+
+Let us return to the opening case with the example numbers and work out the calculation step by step. The `aws s3 mv --recursive` command performs a server-side copy for each object and then a deletion. Suppose 80,000 objects for 160 GB, a CLI that copies about 33 objects per second and a price of €0.005 per 1,000 `COPY` requests.
+
+1. The copy requests are 80,000 and the deletion requests as many, that is 160,000 requests in total.
+2. The execution time is 80,000 / 33.3 = 2,400 seconds, equal to 40 minutes, during which the production folder is incomplete.
+3. The cost of the `COPY` requests is (80,000 / 1,000) × 0.005 = €0.40, negligible. Deletions are not billed.
+4. Until the staging folder is cleaned up, the data exist twice: 160 GB more at €0.023 per month per GB makes €3.68.
+5. Writing directly into the final prefix zeroes steps 1, 2 and 3: zero copies, zero waiting, zero windows of inconsistent reading.
+
+The lesson of the numbers is that the damage is not the bill, but the 40 minutes of intermediate state visible to readers. To obtain an atomic switch without moving bytes you need the manifests of a table format such as Iceberg, studied in the dedicated lesson: the table changes version with a single metadata update.
+
+## Parquet versus CSV: sizing what the query must read
+
+An analytical query usually touches a few columns out of many. With CSV, rows and columns are mixed in the text, so to read `country` and `amount` the engine downloads the whole file. With Parquet the data are organized by column and compressed, and byte-range requests download only the blocks of the requested columns.
+
+Take a dataset of example numbers: 100 GB of CSV with 50 columns, which in Parquet compressed with Zstandard drops to 13 GB. A query reads 2 columns of similar weight and Athena bills €5 per terabyte scanned.
+
+1. In CSV the query scans all 100 GB, that is 0.1 TB, and costs 0.1 × 5 = €0.50.
+2. In Parquet it reads 2 columns out of 50, so 13 × 2 / 50 = 0.52 GB, equal to 0.00052 TB, and costs 0.00052 × 5 = €0.0026.
+3. The ratio is 0.50 / 0.0026 ≈ 192 times less money and, as a first approximation, as many fewer bytes to transfer.
+4. With 100 queries per day for 30 days, that is 3,000 queries per month, spending goes from 3,000 × 0.50 = €1,500 to 3,000 × 0.0026 = €7.80.
+5. Storage also drops: 100 × 0.023 = €2.30 per month against 13 × 0.023 = €0.30.
+
+The size of the individual files matters as much as the format. Every opened file requires at least one request and an initial latency of tens of milliseconds. The same 13 GB in 256 MB files is about 52 objects, while in 1 MB files it becomes 13,312 objects to open, each with its own latency. The reference range is 128-512 MB per file in the curated and analytics zones.
+
+This script checks the health of a prefix: it computes the average object size and flags small files. The indicator is simple, but it intercepts the most frequent degradation of a lake fed by micro-batches.
+
+```python
+# check_object_size.py: average object size in an S3 prefix
+import boto3
+
+s3 = boto3.client("s3", region_name="eu-central-1")
+paginator = s3.get_paginator("list_objects_v2")
+
+total_bytes, count, small = 0, 0, 0
+for page in paginator.paginate(
+    Bucket="acme-lake-prod-curated", Prefix="sales/orders/year=2026/month=11/"
+):
+    for obj in page.get("Contents", []):
+        total_bytes += obj["Size"]
+        count += 1
+        if obj["Size"] < 16 * 1024 * 1024:  # under 16 MB: small file
+            small += 1
+
+avg_mb = total_bytes / count / 1024 / 1024 if count else 0
+print(f"{count} objects, average {avg_mb:.1f} MB, small {small}")
+if count and avg_mb < 100:
+    raise SystemExit("Average size under 100 MB: schedule a compaction")
+```
+
+## Versioning, encryption and lifecycle: configuring a bucket
+
+Three protections must be enabled on day one on every bucket, because adding them later requires deciding what to do with the data already written. **Versioning** turns every overwrite and every deletion into a new version: a `DELETE` does not destroy the bytes, it adds a *delete marker*, and the previous file remains recoverable. **Default encryption** (SSE-S3 or SSE-KMS with a customer-managed key) encrypts every object on write. **Public access blocking** prevents a wrong policy or ACL from exposing the bucket to the Internet.
+
+The following commands configure a raw zone bucket with all three protections.
+
+```bash
+# Create the raw zone bucket in eu-central-1
+aws s3api create-bucket --bucket acme-lake-prod-raw --region eu-central-1 \
+  --create-bucket-configuration LocationConstraint=eu-central-1
+
+# Block every form of public access
+aws s3api put-public-access-block --bucket acme-lake-prod-raw \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+# Versioning enabled: overwrites and deletions become recoverable
+aws s3api put-bucket-versioning --bucket acme-lake-prod-raw \
+  --versioning-configuration Status=Enabled
+
+# Default encryption with a KMS key dedicated to the raw zone
+aws s3api put-bucket-encryption --bucket acme-lake-prod-raw \
+  --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"alias/lake-raw"},"BucketKeyEnabled":true}]}'
+```
+
+Versioning, by itself, makes the cost grow, because old versions remain billable. **Lifecycle** keeps it under control: it moves cold data to a cheaper class, deletes non-current versions after a period and abandons multipart uploads left half done. The configuration is written in JSON.
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "raw-lifecycle",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "" },
+      "Transitions": [{ "Days": 90, "StorageClass": "STANDARD_IA" }],
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 30 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    }
+  ]
+}
+```
+
+The rule is applied with `aws s3api put-bucket-lifecycle-configuration --bucket acme-lake-prod-raw --lifecycle-configuration file://lifecycle-raw.json`. With this configuration an accidental overwrite remains recoverable for 30 days, then the space is freed.
+
+## One bucket or several buckets: the structure choice
+
+At the beginning the team must decide whether to create a single bucket divided into `raw/`, `curated/` and `analytics/` prefixes, or distinct buckets by zone and environment, such as `acme-lake-prod-raw` and `acme-lake-prod-curated`.
+
+Physical separation pays off when the zones have different rules. The raw zone contains personal data and requires its own KMS key, longer versioning and restricted permissions. The curated zone has different lifecycle and consumers. Mixing development and production in the same bucket is the worst case: a lifecycle rule written to clean up tests can delete real data. A single bucket per environment, with prefixes for zones, is acceptable in a small team with a single administrative domain, a single encryption key and permissions delegated to Lake Formation.
+
+The opposite extreme, a bucket per table, needlessly complicates IAM, KMS and monitoring, and runs into the default limit of buckets per account. The practical rule is one bucket per combination of environment and zone, and prefixes for everything below.
+
+## Three typical mistakes when using S3 as a file system
+
+### Moving prefixes with `aws s3 mv` in pipelines
+
+The symptom is a pipeline that stays stuck for tens of minutes after finishing the real work, and readers who see incomplete folders. It happens because `mv` on a disk is instantaneous and the habit carries over to S3 without checks. The fix is to write directly to the final path with the final name, or to use a table format that publishes the new version with a single pointer change.
+
+### Keeping CSV and JSON in the curated and analytics zones
+
+The symptom is a query bill that grows with the data and slow queries even on few fields. It happens because CSV is readable and every tool opens it, and the cost emerges only at steady state. As the calculation above shows, for the same query you go from €0.50 to €0.0026. The fix is to convert to Parquet with `zstd` compression on the way to curated and leave text only in raw.
+
+### Overwriting a fixed path without versioning
+
+The symptom is the discovery, after three days, that the extraction you need was replaced by a partial one, with no chance of recovering it. It happens because a fixed name like `raw/crm/customers.parquet` seems convenient for readers. The fix is twofold: paths with the extraction date in raw and versioning enabled, so that even a wrong write leaves a previous version.
+
+## Check before opening the first bucket
+
+1. A pipeline must promote 120,000 objects from `staging/` to `prod/` and today uses `aws s3 mv`. At 40 objects per second how long does the switch take and how do you eliminate it?
+
+<details>
+<summary>Show answer</summary>
+
+It takes 120,000 / 40 = 3,000 seconds, that is 50 minutes, during which `prod/` is incomplete. You eliminate it by having the job write directly to the final prefix, or by publishing the new version with a table format such as Iceberg, where the switch is a single metadata update without copies.
+
+</details>
+
+2. A table is 200 GB of CSV and a query reads 4 columns out of 40. In Parquet the dataset weighs 26 GB. How many GB does the query read in the two formats?
+
+<details>
+<summary>Show answer</summary>
+
+In CSV it reads all 200 GB. In Parquet, assuming columns of similar weight, it reads 26 × 4 / 40 = 2.6 GB. The reduction is 200 / 2.6 ≈ 77 times, with a direct effect on cost if the service bills by bytes scanned.
+
+</details>
+
+3. The average of the objects in `curated/sales/orders/` turns out to be 3 MB over 40 GB. How many files are there and what do you do?
+
+<details>
+<summary>Show answer</summary>
+
+The files are about 40 × 1,024 / 3 ≈ 13,650. The average is far below the 128-512 MB range, so the lake has the small files problem: every query opens thousands of objects. You schedule a compaction that rewrites the data into files of about 256 MB, which brings the count to about 160, and fix the write job so that it no longer produces micro-files.
+
+</details>
+
+4. An analyst deletes `raw/crm/customers.parquet` by mistake in a bucket with versioning enabled. Is the file lost?
+
+<details>
+<summary>Show answer</summary>
+
+No. The deletion added a delete marker, but the previous version still exists: you restore it by removing the marker or by copying the desired version as the new current version. The lifecycle rule on non-current versions, set to 30 days, defines how long recovery remains possible.
+
+</details>

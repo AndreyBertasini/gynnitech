@@ -1,0 +1,220 @@
+---
+enSlug: "delta-lake-acid-transactions-on-the-data-lake"
+translationReviewed: true
+title: "Delta Lake: ACID transactions on the data lake"
+description: "Use Delta Lake on S3 without disabling its protections: transaction log, schema enforcement, MERGE with partition pruning, OPTIMIZE ZORDER and VACUUM with safe retention."
+module: "Module 10: Data lake and lakehouse on S3"
+order: 11
+category: Technical
+headerImage: /course-headers/s3-data-lake-delta-lake-ginnytech-ad-v3.webp
+headerImageAlt: "Delta Lake: ACID transactions on the data lake - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 45 min
+learningObjectives:
+  - Write a key-based MERGE with a partition predicate and estimate the data read compared with a MERGE without a predicate
+  - Configure schema enforcement and controlled evolution with mergeSchema and ALTER TABLE ADD COLUMNS
+  - Plan OPTIMIZE with ZORDER on 2 or 3 columns and VACUUM with a retention of at least 168 hours
+prerequisites:
+  - s3-data-lake/backup-dr
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+Every hour a Spark job updates the customer contracts table, `curated.subscriptions_delta`, with the status changes arriving from the CRM. One day the source team mistakenly writes the column `subscrption_amount` instead of `subscription_amount`. The job does not fail: it adds the wrong column to the table and fills the right one with `NULL` for all the new rows. The same afternoon an operator, to free space, launches `VACUUM` with a retention of zero hours while the month-end queries are still reading the snapshot from two minutes earlier, and those queries die with a `FileNotFoundException`.
+
+It is a constructed scenario, with example numbers, on a table of 150 million contracts and about 90 GB of Parquet. Delta Lake has no defect in this story: the team manually switched off the protections the format offers by default.
+
+> **Key idea:** Delta Lake is a Parquet file plus an ordered log of transactions. All the guarantees, from atomicity to schema, depend on that log, and every shortcut that bypasses it (global autoMerge, MERGE without partition, VACUUM at zero hours) brings back the problem of loose files on S3 that the format was meant to solve.
+
+## The transaction log
+
+On S3 a Delta table is a folder with the data Parquet files and a `_delta_log/` subfolder. The log contains JSON files numbered in sequence (`00000000000000000000.json`, `00000000000000000001.json`, and so on), one for each commit. Each file lists atomic actions: `add` for added Parquet files, `remove` for those logically removed, `metaData` for the schema and the partitioning. The state of the table at version *V* is the ordered application of all the actions up to *V*. The format is described in the 2020 paper by Armbrust and colleagues ([Delta Lake: High-Performance ACID Table Storage over Cloud Object Stores](https://www.vldb.org/pvldb/vol13/p3411-armbrust.pdf)).
+
+Rereading hundreds of JSON files on every query would be slow, so every 10 commits (default value) Delta writes a **checkpoint** in Parquet that summarizes the state. A reader starts from the latest checkpoint and applies the following JSON files. This explains why different engines (Spark, Trino, Athena, ClickHouse) can rebuild the same state: they read the same log and therefore know which Parquet files belong to the current version.
+
+```mermaid
+flowchart LR
+    W["Writer<br/>(Spark MERGE)"] -->|"1. writes new Parquet"| D["data files<br/>start_month=2026-11/"]
+    W -->|"2. atomic commit<br/>(JSON file n+1)"| L["_delta_log/<br/>0000...0042.json"]
+    L --> C["checkpoint every 10 commits<br/>(Parquet)"]
+    R["Reader<br/>(Athena, ClickHouse)"] -->|"reads the log"| L
+    R -->|"reads only the files<br/>of the snapshot"| D
+```
+
+The order of the steps is the ACID guarantee: the new Parquet files are written first, but become visible only when the JSON commit appears in the log. On S3 the conditional creation of the commit file prevents two writers from obtaining the same version number, and the loser detects the conflict and retries or fails. A reader that started on a version keeps reading that one: this is snapshot isolation.
+
+## Schema enforcement and controlled evolution
+
+By default Delta rejects a write if the dataframe's schema does not match the table's: missing column, unknown column or incompatible type. The error occurs before writing to the log, so the table stays intact. It is exactly the protection that would have stopped the typo in our scenario.
+
+The incident arose because `spark.databricks.delta.schema.autoMerge.enabled = true` was set globally, "to avoid handling exceptions". With autoMerge on, any new column is added silently. Schema evolution is legitimate when it is intended, but it must be an explicit, tested operation, applied to that single write.
+
+```python
+# Schema enforcement: the write with a wrong column is rejected; evolution is explicit and targeted
+from delta.tables import DeltaTable
+from pyspark.sql import SparkSession
+from pyspark.sql.utils import AnalysisException
+
+spark = SparkSession.builder.getOrCreate()
+TABLE = "s3://acme-lake-prod/curated/subscriptions_delta/"
+
+updates = spark.read.table("staging.hourly_updates")
+bad = updates.withColumnRenamed("mrr_eur", "mrr_eurr")   # typo in the column name
+
+try:
+    # Without mergeSchema, Delta blocks the write before the commit to _delta_log
+    bad.write.format("delta").mode("append").save(TABLE)
+except AnalysisException as exc:
+    print("write rejected:", str(exc).splitlines()[0])
+
+# Intended evolution: new column foreseen by the contract, declared in the migration repository
+spark.sql("ALTER TABLE curated.subscriptions_delta ADD COLUMNS (cancel_reason STRING)")
+
+# mergeSchema only on this write, never as a global setting
+(updates.withColumn("cancel_reason", updates["status"].cast("string"))
+        .write.format("delta").mode("append")
+        .option("mergeSchema", "true").save(TABLE))
+```
+
+The practical rule is to keep enforcement always on and treat new columns as migrations with `ALTER TABLE ... ADD COLUMNS`, reserving `mergeSchema` for targeted cases. Every column added silently is a contract changed without anyone having signed it.
+
+## MERGE with a partition predicate
+
+The table is partitioned by `start_month` and contains 60 months of history. A `MERGE` that joins only on `sub_id` forces the engine to look for those `sub_id` values in all partitions, because nothing tells it where they are. By adding to the `ON` condition a predicate on the partition column, the engine reads and rewrites only the selected partitions.
+
+```sql
+-- Spark SQL with Delta: hourly upsert with a predicate on the start_month partition in the ON condition
+MERGE INTO curated.subscriptions_delta AS target
+USING staging.hourly_updates AS source
+    ON target.sub_id = source.sub_id
+   AND target.start_month >= DATE '2026-01-01'
+WHEN MATCHED AND source.op = 'CANCEL' THEN
+    UPDATE SET target.status = 'cancelled', target.updated_at = source.updated_at
+WHEN MATCHED THEN
+    UPDATE SET target.mrr_eur = source.mrr_eur, target.updated_at = source.updated_at
+WHEN NOT MATCHED THEN
+    INSERT (sub_id, customer_id, country_code, start_month, status, mrr_eur, updated_at)
+    VALUES (source.sub_id, source.customer_id, source.country_code, source.start_month,
+            source.status, source.mrr_eur, source.updated_at);
+```
+
+The effect is calculated on the example data. The table weighs about 90 GB over 60 months, so 90 GB ÷ 60 = 1.5 GB per monthly partition. Without a predicate the engine examines all 90 GB. With `start_month >= 2026-01-01` and a current date of November 2026, the partitions involved are 11 (from January to November), so 11 × 1.5 GB = 16.5 GB, that is 18% of the data and a reduction of 82%. If the business logic guarantees that updates touch only contracts of the last month, the predicate can narrow to one partition and the read drops to 1.5 GB, 1.7% of the data. The `MERGE` time follows approximately the bytes read and rewritten, and is the reason why an hourly job that used to last 14 minutes can drop to a few minutes without any other intervention.
+
+The predicate has a price: if an update arrives for a contract older than the limit, the `MERGE` does not find it and treats it as new, creating a duplicate. For this reason the limit must be chosen on the basis of a verifiable business rule, and the `sub_id` key must be checked downstream with a uniqueness test.
+
+## OPTIMIZE with ZORDER and VACUUM
+
+Every `MERGE` creates new files and marks as `remove` those replaced, but the old files stay on S3. Two scheduled maintenance tasks close the cycle. `OPTIMIZE` compacts small files into files of about 1 GB, and with `ZORDER BY` it sorts them along a multidimensional curve so that rows with close values in the indicated columns end up in the same files, making file skipping effective on read. `VACUUM` physically deletes from S3 the files removed for longer than the indicated retention.
+
+```sql
+-- Daily maintenance of the Delta table (Spark SQL / Databricks)
+-- ZORDER on 2 high-cardinality columns, never on the partition column start_month
+OPTIMIZE curated.subscriptions_delta
+WHERE start_month >= DATE '2026-10-01'
+ZORDER BY (customer_id, country_code);
+
+-- 7-day retention: protects in-flight readers and recent time travel
+VACUUM curated.subscriptions_delta RETAIN 168 HOURS;
+```
+
+Two frequent mistakes concern `ZORDER`. The first is including the partition column: inside each folder `start_month` has a single value, so sorting by it does nothing and wastes bits of the interleaving. The second is using too many columns: the spatial locality of the curve dilutes beyond 2 or 3 columns, and with 6 columns each gets a contribution too small to make files skippable.
+
+The `VACUUM` retention has two effects. The first is protecting in-flight queries: a query started on version 41 reads files that the `MERGE` that created version 42 marked `remove`, and a `VACUUM` at 0 hours deletes them from under its feet. The second is time travel: an old version can be read only as long as its files exist. The default value of seven days (`delta.deletedFileRetentionDuration`) is a compromise, and the safety check `retentionDurationCheck` exists precisely to prevent going below it by distraction. If longer time travel is needed, both `delta.deletedFileRetentionDuration` and `delta.logRetentionDuration` are increased.
+
+A cost calculation helps size the retention. The hourly `MERGE` rewrites about 1.5 GB per day for the current partition and, updating a share of scattered files, suppose 20 GB of replaced files per day. With a 7-day retention, 20 GB × 7 = 140 GB of files awaiting `VACUUM` stay on S3, which at USD 23 per TB per month cost 0.14 TB × 23 = USD 3.22. It is a small cost for having a week of time travel and safety for readers; raising the retention to 30 days would cost 0.6 TB × 23 = USD 13.8, still modest compared with the audit it enables.
+
+## Reading the table from ClickHouse
+
+Since Delta is an open format, engines other than Spark read the same S3 folder. In ClickHouse the `deltaLake` function reads the `_delta_log`, determines which Parquet files belong to the latest snapshot and ignores the obsolete ones.
+
+```sql
+-- ClickHouse: direct read of a Delta table on S3 (the log decides which Parquet files to read)
+SELECT
+    country_code,
+    status,
+    count() AS subscriptions,
+    sum(mrr_eur) AS total_mrr_eur
+FROM deltaLake('https://s3.eu-central-1.amazonaws.com/acme-lake-prod/curated/subscriptions_delta/')
+WHERE start_month >= toDate('2026-01-01')
+  AND country_code = 'IT'
+GROUP BY country_code, status
+ORDER BY total_mrr_eur DESC;
+```
+
+If *deletion vectors* are enabled on the table, external engines must support the corresponding read protocol. Otherwise you run `REORG TABLE ... APPLY (PURGE)` before the external read, which rewrites the files eliminating the rows marked as deleted. The *Change Data Feed* is a further feature useful to propagate downstream only the rows modified by a `MERGE`, but it must be enabled at table level and is a topic of its own.
+
+## Delta Lake or Iceberg
+
+The two dominant formats for making an S3 data lake transactional are Apache Iceberg and Delta Lake, both on top of Parquet files. The choice depends on the ecosystem more than on the technique.
+
+| Criterion | Apache Iceberg | Delta Lake |
+|---|---|---|
+| Metadata | Catalog pointing to `metadata.json` and manifests | `_delta_log/` in the table folder |
+| Partitioning | Hidden, with partition evolution | By explicit columns |
+| Strong ecosystem | Athena, Trino, Flink, Snowflake, ClickHouse | Spark and Databricks |
+| When to prefer it | Multi-engine architectures on AWS | Spark-centered transformations and machine learning |
+
+The choice is not an irreversible constraint, because the data is Parquet in both cases and only the metadata changes. With Delta UniForm (properties such as `delta.universalFormat.enabledFormats = 'iceberg'`) every commit of the `_delta_log` also generates the Iceberg metadata on the same Parquet files, and the table is readable from both ecosystems without duplicating storage. Apache XTable offers a similar conversion.
+
+## Three mistakes to avoid in production
+
+### MERGE without a partition predicate
+
+The symptom is an hourly job that slows with every month of history, rewriting hundreds of files to update a few thousand rows. It happens because `ON target.sub_id = source.sub_id` seems a complete condition, but does not tell the engine where to look. The remedy is to add to the condition the predicate on the partition column, chosen with a business rule, and verify in the execution plan how many files are read.
+
+### ZORDER with the partition column or with too many columns
+
+The symptom is a long `OPTIMIZE` that does not improve point queries. It happens because `ZORDER BY (start_month, customer_id, country_code, plan_id, sales_rep_id, currency)` seems prudent, while in reality it dilutes the curve. The remedy is to limit it to 2 or 3 high-cardinality columns used in filters and leave out the partition columns.
+
+### VACUUM with a retention below 168 hours
+
+The symptom is a long query that fails halfway with `FileNotFoundException`, accompanied by the loss of recent time travel. It happens when `retentionDurationCheck` is disabled to free space, ignoring that readers use snapshots that do not block writers. The remedy is to keep at least 7 days of retention and, if space is a problem, reduce the volume rewritten by the `MERGE` rather than the retention.
+
+## Check before going into production
+
+1. A 90 GB table over 60 monthly partitions is updated with a `MERGE` whose predicate covers 11 partitions. How many GB does the engine read and what share does it avoid?
+
+<details>
+<summary>Show answer</summary>
+
+Each partition weighs 90 ÷ 60 = 1.5 GB, so 11 partitions are 16.5 GB. The engine avoids 90 − 16.5 = 73.5 GB, that is 82% of the data. With a predicate on a single partition it would read 1.5 GB.
+
+</details>
+
+2. A colleague proposes `ZORDER BY (start_month, customer_id, country_code, plan_id)` on a table partitioned by `start_month`. What do you correct?
+
+<details>
+<summary>Show answer</summary>
+
+You remove `start_month`, because inside each partition it has only one value and sorting by it produces nothing. You also reduce the columns to 2 or 3 high-cardinality ones that are really filtered, for example `customer_id` and `country_code`.
+
+</details>
+
+3. The hourly `MERGE` replaces 20 GB of files per day. How much space do they occupy awaiting `VACUUM` with a 7-day retention and how much do they cost at USD 23 per TB per month?
+
+<details>
+<summary>Show answer</summary>
+
+20 GB × 7 = 140 GB, that is 0.14 TB. The cost is 0.14 × 23 = USD 3.22 per month. With a 30-day retention it would be 600 GB and USD 13.8: a small expense compared with the value of safety for readers.
+
+</details>
+
+4. A job writes a dataframe with a column renamed by mistake. With enforcement active and without autoMerge what happens, and what happens with global autoMerge?
+
+<details>
+<summary>Show answer</summary>
+
+With enforcement active the write is rejected before the commit to the `_delta_log` and the table stays intact. With global autoMerge the wrong column is added and the correct one receives `NULL` values for the new rows, silent damage that downstream reports discover only afterwards.
+
+</details>
+
+5. A Delta table must be read by Athena, Trino and Spark. How do you avoid duplicating storage?
+
+<details>
+<summary>Show answer</summary>
+
+You enable Delta UniForm, which generates the Iceberg metadata at every commit on the same Parquet files, or you use the `deltaLake` function or a Delta connector in the engines that support it. In both cases the data remains a single copy on S3.
+
+</details>

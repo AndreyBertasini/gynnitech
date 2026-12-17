@@ -1,0 +1,288 @@
+---
+enSlug: "data-lake-backup-and-disaster-recovery"
+translationReviewed: true
+title: "Backup and disaster recovery of the data lake"
+description: "Design backup, cross-account replication and restore of an S3 data lake: RPO and RTO per zone, Object Lock, replication costs and a timed restore drill."
+module: "Module 10: Data lake and lakehouse on S3"
+order: 10
+category: Technical
+headerImage: /course-headers/s3-data-lake-backup-dr-ginnytech-ad-v3.webp
+headerImageAlt: "Backup and disaster recovery of the data lake - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 40 min
+learningObjectives:
+  - Configure versioning, cross-region replication to a separate account and Object Lock, excluding replication of delete markers
+  - Set RPO and RTO per lake zone and estimate the monthly and one-off cost of replication
+  - Choose between local version rollback and recovery from the vault bucket, and time a restore drill on a partition
+prerequisites:
+  - s3-data-lake/monitoring
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+On a Tuesday afternoon a badly written cleanup job launches a recursive deletion of all object versions under `raw/` older than 2025. The bucket is called `acme-lake-prod`, lives in Frankfurt and contains five years of accounting and behavioral data that the transactional databases, now limited to the last six months, no longer have. Nobody worries until an analyst notices that queries on the history return zero rows. Whoever had discarded the backup had done so with a sentence that sounds solid: "S3 has eleven nines of durability".
+
+This is a constructed scenario, with example numbers, but every one of its ingredients really appears in data lake incidents. S3 durability measures the probability of losing an object because of an infrastructure failure. It says nothing about what happens when an authenticated user, a script or an attacker with a valid credential orders that object destroyed: AWS carries out the order with the same reliability with which it keeps the data.
+
+> **Key idea:** durability protects against disks, backup protects against people. A data lake disaster recovery plan is an isolated copy (another account, another region, immutable), a recovery objective written in numbers and a restore tested with a stopwatch.
+
+## Why eleven nines are not enough
+
+In the incident described above the problem is not physical redundancy, which worked perfectly: the three data centers of the region erased the bytes in under a minute, exactly as requested. The problem is that the protection plan presupposed only one type of threat.
+
+The real threats are at least three, and require different defenses. The first is human or software error on a prefix: an overly broad `DELETE`, a job that overwrites a table with wrong data, a Terraform deploy that destroys the bucket. The second is account compromise: a stolen privileged IAM key, ransomware that encrypts or deletes everything it reaches with those credentials. The third is the loss of a region, rare but with long effects, because the data is present but unreachable.
+
+A replica in the same account, with propagation of deletions, counters only the third. Against the first two it is worse than useless, because it turns one error into two identical and simultaneous errors. This is why the DR discussion starts from isolation before the copy: the right question is not "where do I replicate" but "who can delete the replica".
+
+| Threat | Example | Main defense | Where the defense lives |
+|---|---|---|---|
+| Error on a prefix | Cleanup job that deletes partitions | Versioning and rollback of delete markers | Same bucket |
+| Compromised credential | Ransomware with administrator role | Replication to a separate account with Object Lock | Vault account |
+| Regional loss | Prolonged unavailability of eu-central-1 | Cross-region replication with S3 RTC | Second region |
+| Lost metadata | Emptied Glue catalog, lost Iceberg metadata folder | Catalog export and replication of the whole table prefix | Vault account |
+
+## RPO and RTO per lake zone
+
+Before touching a replication rule you need two numbers for each zone. The **RPO** (Recovery Point Objective) is the maximum amount of data the company accepts to lose, measured in time: an RPO of 15 minutes means that at worst the last 15 minutes of writes are lost. The **RTO** (Recovery Time Objective) is the maximum time within which the service must be usable again after the incident.
+
+The two numbers are not the same for the whole lake, and treating them as such is the quickest way to spend too much or protect too little. The `raw/` zone contains the source data that no other system holds any more: it is not regenerable, so its RPO must be low and the copy immutable. The `curated/` zone is derived from `raw/` through dbt or Spark pipelines: if the pipeline is deterministic, an RTO of eight hours obtained by rerunning it can be cheaper than continuous replication. The `analytics/` zone contains marts that regenerate in minutes and do not justify their own replication.
+
+| Zone | Regenerable? | RPO | RTO | Strategy |
+|---|---|---|---|---|
+| `raw/` | No | 15 minutes | 4 hours | Cross-account replication with RTC and Object Lock |
+| `curated/` (critical tables) | Yes, but in 10 hours | 1 hour | 1 hour | Cross-account replication, without RTC |
+| `curated/` (derived tables) | Yes, in 2 hours | 24 hours | 8 hours | Rerun the pipeline from `raw/` |
+| `analytics/` | Yes, in minutes | 24 hours | 2 hours | No replication, versioning only |
+
+This matrix must be agreed with the business and written in the restore procedure, next to the name of whoever approves it. An RPO of 15 minutes has a cost, which we will see later with numbers, and the business chooses differently when someone shows them the figure.
+
+## Versioning, replication and Object Lock together
+
+Three S3 features make up the defense, and each covers a gap in the others. **Versioning** keeps every overwritten version and turns a simple deletion into a *delete marker*, a special object that hides the current version without removing it. **Replication** copies new objects to another bucket, asynchronously. **Object Lock** makes versions immutable until an expiry date: in Compliance mode not even the root user can shorten the retention.
+
+```mermaid
+flowchart LR
+    A["Prod bucket<br/>acme-lake-prod<br/>eu-central-1"] -->|"Async replication<br/>RTC 15 min"| B["Vault bucket<br/>acme-lake-dr-vault<br/>eu-west-1, other account"]
+    A -.->|"Delete markers<br/>NOT replicated"| B
+    C["Production role"] -->|"writes and deletes"| A
+    C -. "no DeleteObjectVersion<br/>permission" .-> B
+    B --> D["Object Lock<br/>Compliance 35 days"]
+```
+
+The diagram contains the rule that holds up everything else: the role that operates in production has no deletion permission in the vault, and the vault does not replicate delete markers. Even if an attacker obtained the production credentials, they could destroy `acme-lake-prod` but not touch the copies.
+
+For critical buckets the configuration starts from versioning and replication. The following command creates the vault with Object Lock already enabled (it cannot be enabled after creation without AWS support) and sets the default retention.
+
+```bash
+# Creates the vault bucket in the security account (profile 'vault'), with Object Lock enabled
+aws s3api create-bucket \
+  --bucket acme-lake-dr-vault \
+  --region eu-west-1 \
+  --create-bucket-configuration LocationConstraint=eu-west-1 \
+  --object-lock-enabled-for-bucket \
+  --profile vault
+
+# Default retention: 35 days in Compliance mode on every new version
+aws s3api put-object-lock-configuration \
+  --bucket acme-lake-dr-vault \
+  --object-lock-configuration '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Days":35}}}' \
+  --profile vault
+
+# Versioning on the production bucket (the vault gets it with Object Lock)
+aws s3api put-bucket-versioning \
+  --bucket acme-lake-prod \
+  --versioning-configuration Status=Enabled \
+  --profile prod
+```
+
+The replication rule is a JSON document. Note the three choices that matter: filter on the `raw/` prefix only, `DeleteMarkerReplication` disabled and `ReplicationTime` with a 15-minute threshold. With `AccessControlTranslation` the vault becomes the owner of the replicated objects, so the production role no longer has any rights over them.
+
+```json
+{
+  "Role": "arn:aws:iam::111111111111:role/s3-replication-raw-to-vault",
+  "Rules": [
+    {
+      "ID": "raw-to-vault",
+      "Priority": 1,
+      "Status": "Enabled",
+      "Filter": { "Prefix": "raw/" },
+      "DeleteMarkerReplication": { "Status": "Disabled" },
+      "SourceSelectionCriteria": {
+        "SseKmsEncryptedObjects": { "Status": "Enabled" }
+      },
+      "Destination": {
+        "Bucket": "arn:aws:s3:::acme-lake-dr-vault",
+        "Account": "222222222222",
+        "StorageClass": "GLACIER_IR",
+        "AccessControlTranslation": { "Owner": "Destination" },
+        "EncryptionConfiguration": {
+          "ReplicaKmsKeyID": "arn:aws:kms:eu-west-1:222222222222:key/replica-key-id"
+        },
+        "ReplicationTime": { "Status": "Enabled", "Time": { "Minutes": 15 } },
+        "Metrics": { "Status": "Enabled", "EventThreshold": { "Minutes": 15 } }
+      }
+    }
+  ]
+}
+```
+
+The file is applied with `aws s3api put-bucket-replication --bucket acme-lake-prod --replication-configuration file://replica-raw.json`. Replication copies only the objects created after activation: the existing history requires an S3 Batch Replication, to be launched once.
+
+## What an RPO of 15 minutes costs
+
+The numbers that follow are examples and use rounded rates; before deciding they must be replaced with the up-to-date ones for your region. Take the `raw/` zone of 40 TB, which grows by 1.2 TB per month, and count 1 TB as 1,000 GB for simplicity.
+
+The first cost is the initial copy of the history. Inter-region transfer costs about USD 0.02 per GB, so 40,000 GB × 0.02 USD/GB = USD 800. The S3 Replication Time Control surcharge costs about USD 0.015 per replicated GB, so 40,000 GB × 0.015 USD/GB = USD 600. The initial copy costs in total 800 + 600 = USD 1,400 one-off.
+
+The second cost is recurring. Vault storage in `GLACIER_IR` at about USD 4 per TB per month gives 40 TB × 4 USD/TB = USD 160 per month. Every month 1.2 TB of new data arrives, that is 1,200 GB × (0.02 + 0.015) USD/GB = USD 42 of transfer and RTC. The steady-state monthly cost is therefore 160 + 42 = USD 202, to which replication requests are added, negligible with files of hundreds of megabytes.
+
+The third calculation is the one the business appreciates: USD 202 per month against rebuilding five years of non-regenerable history. If the discussion is about an RPO of 15 minutes versus 24 hours, the difference is the RTC cost alone: the new data would cost 1,200 GB × 0.02 USD/GB = USD 24 per month without RTC and USD 42 with RTC, so the surcharge for the tighter level is 42 − 24 = USD 18 per month. These are small figures, and precisely for this reason they must be put in black and white.
+
+Note finally an economic trap: `GLACIER_IR` has a retrieval cost of about USD 0.03 per GB. Restoring a whole 40 TB zone would cost 40,000 GB × 0.03 USD/GB = USD 1,200 of retrieval, plus USD 800 of transfer to the production region, for a total of USD 2,000. This is why the restore procedure distinguishes the cases, as explained in the next section.
+
+## Local rollback or recovery from the vault
+
+After an incident there are two paths, and choosing the wrong one costs hours and thousands of dollars. **Local rollback** acts on the primary bucket: you remove the delete markers or promote a previous version of an object. **Recovery from the vault** copies the data from the secondary bucket back to production.
+
+The practical rule is that for the large majority of everyday incidents, such as a job that overwrote or deleted a partition in the last few days, local rollback is enough. The original versions are all still in the primary bucket, at zero network cost, and are restored in a few minutes. Recovery from the vault is needed when the local versions have been destroyed, the account is compromised or the region is unavailable.
+
+The numerical comparison makes it evident. A job put delete markers on a 90 GB partition. Removing them locally costs only API requests and finishes in a couple of minutes. If instead the same partition were brought back from the vault at an effective throughput of 1.5 GB per second, 90 GB ÷ 1.5 GB/s = 60 seconds of copying, plus 90 GB × 0.03 USD/GB = USD 2.70 of retrieval and 90 GB × 0.02 USD/GB = USD 1.80 of transfer, for USD 4.50 in total. It is acceptable for one partition. Repeated for the whole zone it becomes USD 2,000 and, at that throughput, 40,000 GB ÷ 1.5 GB/s ≈ 26,667 seconds, that is about 7.4 hours.
+
+The following Python script removes the delete markers of a prefix with boto3, a typical local rollback operation.
+
+```python
+# Local rollback: removes the delete markers of a prefix, bringing previous versions back into view
+import boto3
+
+s3 = boto3.client("s3", region_name="eu-central-1")
+BUCKET = "acme-lake-prod"
+PREFIX = "curated/sales/orders/dt=2026-11-10/"
+
+paginator = s3.get_paginator("list_object_versions")
+to_delete = []
+for page in paginator.paginate(Bucket=BUCKET, Prefix=PREFIX):
+    for marker in page.get("DeleteMarkers", []):
+        if marker["IsLatest"]:
+            # Deleting the most recent marker makes the underlying version reappear
+            to_delete.append({"Key": marker["Key"], "VersionId": marker["VersionId"]})
+
+# delete_objects accepts at most 1000 keys per call
+for i in range(0, len(to_delete), 1000):
+    s3.delete_objects(Bucket=BUCKET, Delete={"Objects": to_delete[i:i + 1000], "Quiet": True})
+
+print(f"Removed {len(to_delete)} delete markers under {PREFIX}")
+```
+
+For Apache Iceberg tables there is a third, even faster route: if the job wrote wrong data without physically deleting the old files, it is enough to go back to a previous snapshot with the Spark procedure `CALL system.rollback_to_snapshot`, which does not move a single byte.
+
+## The restore drill
+
+A DR plan that nobody has ever tried is a statement of intent. Once a quarter you must simulate the loss of a real partition in a test environment, restore it and compare the result with a baseline recorded before the incident. The drill measures the actual time, which is the true RTO, and brings out the blockers that no document anticipates.
+
+The following script copies a partition from the vault to a test prefix, then checks object count and total bytes against the expected values. The role that runs it needs the `kms:Decrypt` permission on the vault key, and forgetting it is the classic cause of failure of the first drill.
+
+```python
+# Restore drill: restores a partition from the vault and compares objects and bytes with the baseline
+import time
+import boto3
+
+vault = boto3.client("s3", region_name="eu-west-1")
+prod = boto3.client("s3", region_name="eu-central-1")
+
+SRC_BUCKET = "acme-lake-dr-vault"
+DST_BUCKET = "acme-lake-prod"
+SRC_PREFIX = "raw/sales/orders/dt=2026-11-10/"
+DST_PREFIX = "restore-drill/raw/sales/orders/dt=2026-11-10/"
+EXPECTED = {"objects": 360, "bytes": 90 * 10**9}   # baseline recorded before the incident
+
+start = time.time()
+count, total = 0, 0
+for page in vault.get_paginator("list_objects_v2").paginate(Bucket=SRC_BUCKET, Prefix=SRC_PREFIX):
+    for obj in page.get("Contents", []):
+        dst_key = DST_PREFIX + obj["Key"][len(SRC_PREFIX):]
+        # Managed copy: use the same role the emergency procedure would really use
+        prod.copy({"Bucket": SRC_BUCKET, "Key": obj["Key"]}, DST_BUCKET, dst_key,
+                  SourceClient=vault)
+        count += 1
+        total += obj["Size"]
+
+elapsed_min = (time.time() - start) / 60
+ok = count == EXPECTED["objects"] and total == EXPECTED["bytes"]
+print(f"objects={count} bytes={total} minutes={elapsed_min:.1f} result={'PASSED' if ok else 'FAILED'}")
+```
+
+The comparison of count and size catches gross losses. For a stronger certification you also compare the SHA-256 checksums of the objects, which S3 can compute on write, or the row count and the sum of revenue read with Athena on the restored partition.
+
+The drill must be completed with the catalog. An Iceberg table restored without its own `metadata/` folder and without the definition in the Glue Data Catalog is a heap of Parquet files of which nobody can any longer say which belong to the last valid snapshot. The daily export of the definitions is a CLI line to put in a scheduler.
+
+```bash
+# Daily export of the definitions of all tables of a Glue database, saved in the vault
+aws glue get-tables --database-name curated --region eu-central-1 \
+  --query 'TableList' --output json > glue-curated-$(date +%F).json
+
+aws s3 cp glue-curated-$(date +%F).json \
+  s3://acme-lake-dr-vault/catalog-export/ --profile vault
+```
+
+## Three mistakes that cancel the backup
+
+### Replicating delete markers to a bucket in the same account
+
+The symptom appears on the worst day: the deletion made on the production bucket is present on the copy too, and the versions have disappeared from both. The configuration seemed reasonable because the documentation presents replication of deletions as a synchronization convenience, and because a backup "always equal to production" seems easier to reason about. The remedy is to disable `DeleteMarkerReplication`, put the destination bucket in a separate account and give the production role zero `s3:DeleteObjectVersion` permissions on it.
+
+### Backing up only the Parquet files
+
+The symptom is a very slow restore: the data is there, but nobody knows which files form the latest version of the table. It happens because only `data/` is replicated, which contains the heavy bytes, and `metadata/` with the `vN.metadata.json` files and the manifest lists is forgotten. In the data folder the valid files stay mixed with those replaced by compactions and deletes. The remedy is to replicate the whole table prefix and save the catalog export every day, as in the bash block above.
+
+### Documenting an RTO that was never measured
+
+The symptom is a document that declares "RTO 2 hours, RPO 15 minutes" and a first real restore that lasts a day. It happens because the IAM role of the restore operation lacks `kms:Decrypt` on the vault key, or because nobody knows how to delete 50,000 delete markers in bulk without writing code. The remedy is the quarterly drill: you time it, record the outcome next to the declared RTO and correct every deviation.
+
+## Check of the DR plan
+
+1. Is the vault bucket in a different account from production and does the production role have zero deletion permissions on it?
+
+<details>
+<summary>Show answer</summary>
+
+The test is simple: with the production credentials you try `aws s3api delete-object --version-id` on the vault and you must get `AccessDenied`. If the operation succeeds, the vault does not protect against account compromise, whatever region it is in.
+
+</details>
+
+2. A 90 GB partition received delete markers by mistake. With an effective throughput of 1.5 GB/s from the vault, how much does recovery from the vault cost and how long does it take, and why is it usually not the right choice?
+
+<details>
+<summary>Show answer</summary>
+
+Recovery from the vault takes 90 GB ÷ 1.5 GB/s = 60 seconds and costs 90 × 0.03 + 90 × 0.02 = 2.70 + 1.80 = USD 4.50. It is not prohibitive, but local rollback removes the delete markers in two minutes without moving data, at the cost of API requests alone, and for this reason it is the first choice when the versions are still in the primary bucket.
+
+</details>
+
+3. The `raw/` zone is 40 TB, grows by 1.2 TB per month and the replica goes to `GLACIER_IR` with RTC. What is the steady-state monthly cost with the example rates?
+
+<details>
+<summary>Show answer</summary>
+
+Storage costs 40 TB × 4 USD/TB = USD 160, the new data costs 1,200 GB × (0.02 + 0.015) USD/GB = USD 42, so 160 + 42 = USD 202 per month. The initial copy of the history is instead 40,000 GB × 0.035 USD/GB = USD 1,400 one-off.
+
+</details>
+
+4. Why does replicating only the `data/` folder of an Iceberg table make the restore slow and risky?
+
+<details>
+<summary>Show answer</summary>
+
+Without `metadata/` the pointers to the snapshots and the lists of valid files are lost, so the data folder contains both the current files and those superseded by compactions and deletions. Rebuilding the latest correct state requires manual analysis. The whole table prefix must be replicated, together with the catalog export.
+
+</details>
+
+5. When was the last restore drill performed and with what outcome, if the declared RTO is 30 minutes?
+
+<details>
+<summary>Show answer</summary>
+
+The acceptable answer reports a date within the last 90 days, a timed duration under 30 minutes and the comparison of objects, bytes and rows with the baseline. Any other answer means that the declared RTO is a hypothesis and that the next drill must be set before the next release.
+
+</details>

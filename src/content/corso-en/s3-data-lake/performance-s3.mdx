@@ -1,0 +1,222 @@
+---
+enSlug: "query-performance-and-optimization-on-s3"
+translationReviewed: true
+title: "Query performance and optimization on S3"
+description: >-
+  Reduce the bytes read from a Parquet table on S3 with Row Group sorting, statistics for joins, caching and pre-aggregations, measuring the result in MB scanned.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 7
+category: Technical
+headerImage: /course-headers/s3-data-lake-performance-s3-ginnytech-ad-v3.webp
+headerImageAlt: "Query performance and optimization on S3 - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 40 min
+prerequisites:
+  - s3-data-lake/governance
+learningObjectives:
+  - Calculate the MB read by a query before and after Row Group sorting and recognize the weight of Parquet footers
+  - Verify with PyArrow that the min/max statistics of the Row Groups are disjoint on the filter column
+  - Enable column statistics in Glue and result reuse in Athena from the command line
+  - Choose between linear sorting, Z-order and Bloom filters based on the real filters of the queries
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A query joins a fact table of 800 million rows to three dimension tables and filters on a single email address. It takes 95 seconds and reads 180 GB, on every run, even though the files are already Parquet and partitioned by month. This is a constructed scenario with example numbers: the failure it tells is often met when you stop at folder partitioning and overlook what happens inside the files.
+
+## Ninety-five seconds on a table that is already Parquet
+
+The month's transaction dataset weighs 180 GB compressed. The analyst launches a query with a filter on `customer_email` and `country_code`, plus joins with the store master data and the contract master data. The plan analysis with `EXPLAIN ANALYZE` shows three bottlenecks.
+
+The first concerns the data: rows are written in the order in which they arrive, so every Row Group contains emails from the whole alphabet. In the file footer the minimum of `customer_email` is a value that starts with `a` and the maximum one that starts with `z`, for every Row Group of every file. The min/max statistics exclude nothing and the engine downloads the entire column from the 700-plus files of the month.
+
+The second concerns the catalog: there are no cardinality statistics on the tables, so the join optimizer does not know which table is small. It chooses a join with network redistribution of all 800 million rows, instead of the broadcast of a dimension of a few thousand rows.
+
+The third is repetition: the same query rerun two minutes later downloads the 180 GB again, because no cache keeps the blocks already read.
+
+> **Key idea:** after partition pruning, the bytes read are cut down with four distinct levers, internal sorting of the files, statistics for joins, caching and pre-aggregation, and each is verified by measuring the MB scanned before and after.
+
+## The four levers after pruning
+
+Partition pruning removes the out-of-range folders, but inside the folder there is still a lot to do. The four levers operate on different physical levels and must be applied in order, because each reduces the work the next one acts on.
+
+```mermaid
+flowchart TD
+    A["Partition pruning (folders)"] --> B["Data skipping in the file (min/max, Bloom filter)"]
+    B --> C["Table statistics (join order and type)"]
+    C --> D["Local cache and result reuse"]
+    D --> E["Pre-aggregation for repeated KPIs"]
+```
+
+Data skipping in the file depends on how the data is written. A 256 MB file with 128 MB Row Groups exposes two min/max ranges per column: if the data is sorted by `country_code` and then by `customer_email`, those ranges are narrow and disjoint between different Row Groups. The engine reads the footer with an HTTP Range request, compares the searched value with the ranges and downloads only the Row Groups that can contain it.
+
+Table statistics serve the Cost-Based Optimizer, the component that decides the join order and whether a table must be replicated on all workers (broadcast) or whether both must be redistributed by key. Without row counts and distinct values, the CBO falls back on heuristics, and with large tables the heuristic is wrong by orders of magnitude.
+
+Caching and result reuse eliminate the rereading of the same information. Pre-aggregation, finally, avoids recomputing the same metrics every time over billions of rows when a dashboard always asks for totals by country and day.
+
+## Sorting the data and checking the Row Groups with PyArrow
+
+The quickest check on the quality of the sorting is to read the Row Group statistics of a sample file. The following block writes a sorted file and prints, for each Row Group, the minimum and maximum of the filter column:
+
+```python
+# Writes a sorted sample and verifies that the Row Groups have disjoint ranges
+import pyarrow.parquet as pq
+
+table = pq.read_table("orders_sample.parquet")
+
+# Sort by the most selective filter columns, in the same order as the WHERE
+table = table.sort_by([("country_code", "ascending"), ("customer_email", "ascending")])
+
+pq.write_table(
+    table,
+    "orders_sorted.parquet",
+    compression="zstd",
+    row_group_size=500_000,
+    write_statistics=True,
+)
+
+meta = pq.ParquetFile("orders_sorted.parquet").metadata
+names = [meta.schema.column(i).name for i in range(meta.num_columns)]
+col = names.index("country_code")
+
+for i in range(meta.num_row_groups):
+    stats = meta.row_group(i).column(col).statistics
+    # Disjoint ranges between consecutive groups mean effective skipping
+    print(i, stats.min, stats.max)
+```
+
+If the output shows, for example, Row Group 0 with range `AT..DE`, Row Group 1 with `DE..FR` and Row Group 5 with `IT..IT`, a query with `country_code = 'IT'` discards almost all the groups. If instead every row prints `AT US`, the statistics are useless and the sorting must be redone.
+
+High-cardinality columns that are not in the first positions of the sort, such as `order_id` or `trace_id`, have wide ranges even in sorted data. For these, Parquet Bloom filters add to the footer a compact structure that can say with certainty that a value is not present in a block. With Spark they are enabled per column with the write option `parquet.bloom.filter.enabled#customer_email`. A Bloom filter can give false positives, but not false negatives: in the worst case one more block is read, no row is lost.
+
+## How many MB the query really reads, before and after
+
+A worked numerical example on the month's table, with 1 TB equal to 1,000 GB for simplicity and an indicative price of USD 5 per TB scanned (check the price list of your region):
+
+1. Before: the query reads 180 GB, so the cost is 180 / 1,000 × 5 = USD 0.90 per run. With a dashboard that launches it 400 times a month you reach 400 × 0.90 = USD 360.
+2. Table files after the rewrite: 180,000 MB / 256 MB = 703 files, each with 2 Row Groups of 128 MB, for a total of 1,406 Row Groups.
+3. Footers to read: the engine reads one footer per file, suppose 0.2 MB each, so 703 × 0.2 MB = 140.6 MB.
+4. Row Groups to download: with data sorted by `country_code` and `customer_email`, the search for an Italian customer's email falls into 1 Row Group of 128 MB.
+5. Total read: 140.6 MB + 128 MB = 268.6 MB, that is 0.2686 GB.
+6. Cost after: 0.2686 / 1,000 × 5 = USD 0.00134 per run, and 400 × 0.00134 = USD 0.54 per month.
+
+The byte reduction is 1 − 268.6 / 180,000 = 99.85%. Note that the 140.6 MB of footers weigh more than the useful Row Group: beyond a certain number of files the metadata cost dominates, and this is the reason why the file size must not be reduced below 128 MB even to improve skipping. Times must always be measured on your own engine; at this scale the work is reduced to reading a few hundred MB, which generally finishes in a few seconds even on a serverless engine.
+
+## Table statistics and join choice
+
+For the second bottleneck, Athena uses the column statistics of the Glue Data Catalog. They are generated with a Glue task, which can be started from the command line:
+
+```bash
+# Starts the column statistics computation on a Glue table
+aws glue start-column-statistics-task-run \
+  --database-name acme_lake \
+  --table-name orders_sorted \
+  --role arn:aws:iam::123456789012:role/GlueColumnStatsRole \
+  --sample-size 100
+
+# Checks the outcome of the task
+aws glue get-column-statistics-task-runs \
+  --database-name acme_lake \
+  --table-name orders_sorted \
+  --max-results 1
+```
+
+On Trino with the Hive or Iceberg connector the equivalent command is `ANALYZE acme_lake.orders_sorted`. Statistics must be regenerated after every major load, otherwise the CBO works on an old snapshot.
+
+The advantage can be calculated. Suppose the query projects 40 bytes per row from the fact table and the store dimension has 50,000 rows of 200 bytes, on a cluster of 8 workers. With redistribution of both tables, the fact table crosses the network: 800,000,000 rows × 40 bytes = 32,000 MB. With broadcast, the dimension is copied to every worker: 50,000 × 200 bytes = 10 MB, for 8 workers equal to 80 MB. The ratio is 32,000 / 80 = 400 times less network traffic. Without statistics the CBO does not know the dimension is small and chooses the 32 GB route, often stopping with an out-of-memory error.
+
+## Local cache, result reuse and pre-aggregations
+
+For dashboards, the third level is not redoing what has already been done. In Athena you can request the reuse of the results of a recent execution, with a maximum age:
+
+```bash
+# Runs the query reusing the result of an identical execution in the last 60 minutes
+aws athena start-query-execution \
+  --query-string "SELECT country_code, count(*) AS orders FROM acme_lake.orders_sorted WHERE dt = DATE '2026-11-16' GROUP BY country_code" \
+  --work-group dashboard-bi \
+  --result-reuse-configuration "ResultReuseByAgeConfiguration={Enabled=true,MaxAgeInMinutes=60}"
+```
+
+An execution that reuses a result does not scan data and therefore does not cost for the bytes. On self-managed Trino the filesystem cache is enabled in the catalog properties (`fs.cache.enabled=true` and `fs.cache.directories` pointing to the local NVMe disk): the blocks read from S3 stay on the node and the second read happens from the local disk.
+
+For repetitive metrics pre-aggregation is more effective than the cache. A daily KPI table is built with a CTAS:
+
+```sql
+-- Athena: daily KPI table, the partition column dt goes at the end of the SELECT
+CREATE TABLE acme_lake.orders_daily_kpi
+WITH (
+    format = 'PARQUET',
+    write_compression = 'ZSTD',
+    external_location = 's3://acme-lake-prod/curated/orders_daily_kpi/',
+    partitioned_by = ARRAY['dt']
+) AS
+SELECT
+    country_code,
+    count(*)        AS orders,
+    sum(amount_eur) AS revenue_eur,
+    CAST(date(occurred_at) AS date) AS dt
+FROM acme_lake.orders_sorted
+GROUP BY country_code, CAST(date(occurred_at) AS date);
+```
+
+With 20 countries and 365 days the table has about 7,300 rows: the dashboard reads kilobytes instead of gigabytes, and the recomputation cost is paid only once per day.
+
+## Linear sorting or Z-order
+
+If almost all queries include the same leading column, for example `tenant_id` or `country_code`, linear sorting `ORDER BY col1, col2` is the right choice: the statistics of `col1` are very tight and those of `col2` are tight within each value of `col1`. The limit is that queries that filter only by `col2` do not benefit, because `col2` is sorted only within each `col1`.
+
+Z-order, available on Delta Lake and as a rewrite function on Iceberg, interleaves the bits of several columns and keeps rows that are similar on all of them close together in space. It pays off when two or three columns are filtered independently, for example `customer_id` in some queries and `product_id` in others. Beyond three or four columns the resolution per dimension shrinks and the benefit collapses, while the rewrite cost remains. For point lookups on the remaining columns, sorting on the two main ones plus Bloom filters on the others is usually the combination easiest to maintain.
+
+## Three mistakes that cancel the optimizations
+
+### Converting to Parquet without sorting
+
+The symptom is a Parquet table that is small but as slow as the original CSV on selective queries. It seems reasonable because Parquet is columnar and the conversion seems sufficient already. The cause is that without `ORDER BY` every Row Group contains scattered values of every column, so min/max discard nothing. The fix is to rewrite with sorting on the filter columns and verify the statistics with the PyArrow script seen above.
+
+### Not regenerating statistics after the load
+
+The symptom is a join that used to work and after a large backfill goes out of memory or becomes ten times slower. The cause is that the catalog contains row counts and cardinalities of the old state of the table, and the CBO chooses a plan suited to a table that no longer exists. The fix is to put the regeneration of statistics in the load job, right after writing the partitions.
+
+### Rereading hot data every time
+
+The symptom is a dashboard with high median latency and a cost proportional to the number of users. It seems normal because every user runs their own query. The cause is the absence of cache and result reuse: the same partitions of the last 7 days are downloaded dozens of times. The fix combines result reuse with an age of 15-60 minutes for identical reports and pre-aggregated tables for fixed KPIs.
+
+## Check on the slow query
+
+1. A query reads 90 GB at USD 5 per TB: how much does it cost, and how much would it cost after a 99.5% reduction in bytes?
+
+<details>
+<summary>Show answer</summary>
+
+Before: 90 / 1,000 × 5 = USD 0.45. After: the bytes drop to 90 GB × 0.5% = 0.45 GB, and the cost is 0.45 / 1,000 × 5 = USD 0.00225, about a fifth of a cent.
+
+</details>
+
+2. After the rewrite the files are 703 with 0.2 MB footers: why does reducing the files to 64 MB not necessarily improve the query?
+
+<details>
+<summary>Show answer</summary>
+
+With 64 MB files the number of files doubles, about 1,406, and the footers go from 703 × 0.2 = 140.6 MB to 1,406 × 0.2 = 281.2 MB. More metadata is read and more objects are opened, while skipping does not improve correspondingly.
+
+</details>
+
+3. How do you verify that the sorting produced useful statistics on the `country_code` column?
+
+<details>
+<summary>Show answer</summary>
+
+You read the footer of a sample file with PyArrow and print the minimum and maximum for each Row Group. If the ranges of consecutive Row Groups are disjoint or nearly so, skipping works. If every group covers the whole range, the sorting was not applied or is not on the right column.
+
+</details>
+
+4. A join between 800 million rows of 40 bytes and a 10 MB dimension on 8 workers: how many MB cross the network with redistribution and how many with broadcast?
+
+<details>
+<summary>Show answer</summary>
+
+With redistribution the fact table passes: 800,000,000 × 40 bytes = 32,000 MB. With broadcast the dimension goes to every worker: 10 MB × 8 = 80 MB. The difference is 400 times, and it is the reason why statistics must be kept up to date.
+
+</details>

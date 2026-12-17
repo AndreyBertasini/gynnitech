@@ -1,0 +1,327 @@
+---
+enSlug: "project-complete-data-lake-on-s3"
+translationReviewed: true
+title: "Project: a complete data lake on S3"
+description: "Final lab: turn 100 GB of CSV into a three-zone S3 lakehouse with Iceberg on Athena, MERGE of returns, time travel, quality gates and a benchmark under 5 seconds."
+module: "Module 10: Data lake and lakehouse on S3"
+order: 12
+category: Lab
+headerImage: /course-headers/s3-data-lake-caso-studio-ginnytech-ad.webp
+headerImageAlt: "Project: a complete data lake on S3 - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 50 min
+learningObjectives:
+  - Build a three-zone S3 data lake with encryption, lifecycle and Block Public Access configured from the CLI
+  - Create a partitioned Iceberg table in Athena and apply a MERGE of returns, verifying it with time travel
+  - Demonstrate with bytes scanned, time and cost that a monthly query on 100 GB stays under 5 seconds
+prerequisites:
+  - s3-data-lake/iceberg
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A retail company with 120 stores has kept receipts and e-commerce events in a single bucket for a year, in the folder `s3://retail-dump/csv/`. That is 350 million rows, 100 GB of unpartitioned CSV. Every monthly query on Athena reads the whole archive, takes 68 seconds and costs USD 0.50, because Athena bills about USD 5 per terabyte scanned and 100 GB is 0.1 TB. When a customer returns a product ten days after the purchase, someone has to rewrite by hand the folder of the purchase day, and no check verifies the files before the store reports read them.
+
+The scenario is constructed, with example numbers, but it brings together in a single project the mechanisms of the module: lake zones, columnar format, transactional table, lifecycle and disaster recovery. The lab is complete when the three acceptance tests pass: monthly query under 5 seconds, returns applied with `MERGE` verifiable with time travel, new loads blocked if they do not pass the quality check.
+
+> **Key idea:** a data lake becomes a warehouse when files stop being an archive and become a table with clear boundaries between zones, a partitioned columnar format and transactional metadata that decides which files belong to the current state.
+
+## What does not work in the starting system
+
+The starting system has three limits that reinforce each other. The first is physical: CSV files have no schema, no columnar compression and no partitions, so any query on November's margin for the Electronics category in Italy must read 100 GB to examine a tiny fraction of rows. The second is logical: a return transforms an existing row, but an archive of CSV files cannot update a row, and correction scripts produce duplicates or block reads. The third is organizational: there is no file lifecycle and no quality check, so the errors of a source arrive directly in the reports.
+
+A first intuition about the target system is obtained by looking at where the scanned bytes end up. With CSV, every query reads all 45 columns of all months. With Parquet partitioned by month, the same query reads only the requested columns of the files of the month concerned, and inside those files it skips the blocks that the min and max statistics exclude. The final benchmark will show the exact calculation.
+
+## Zones, security and lifecycle
+
+The layout has three prefixes in the same bucket, `raw/`, `curated/` and `analytics/`, with distinct roles.
+
+| Zone | Content | Format | Who reads | Lifecycle |
+|---|---|---|---|---|
+| `raw/` | Immutable source payload, for audit and replay | Compressed CSV or JSON | Only transformation jobs | Deep Archive after 90 days |
+| `curated/` | Clean, deduplicated Iceberg table | Parquet with zstd | Analysts, dbt, BI | Standard and then Glacier Instant Retrieval |
+| `analytics/` | Aggregated marts for dashboards | Parquet | BI tools | Standard |
+
+```mermaid
+flowchart LR
+    S["Sources<br/>(POS and e-commerce)"] --> R["raw/<br/>immutable CSV"]
+    R --> W["Staging and checks<br/>(Write-Audit-Publish)"]
+    W -->|"MERGE if the checks pass"| C["curated/<br/>Iceberg table"]
+    C --> A["analytics/<br/>aggregated marts"]
+    C -.->|"time travel"| T["Audit and comparison<br/>pre and post return"]
+    R -.->|"15 min replication"| V["DR vault<br/>(other account)"]
+```
+
+Basic security is configured before writing the first piece of data. The following block creates the bucket, forbids any public access, sets encryption with a KMS key using the Bucket Key (which reduces KMS calls and therefore cost) and enables versioning, required for replication to the vault.
+
+```bash
+# Lake bucket with public access blocked, SSE-KMS encryption and versioning
+aws s3api create-bucket --bucket acme-retail-lake-prod --region eu-central-1 \
+  --create-bucket-configuration LocationConstraint=eu-central-1
+
+aws s3api put-public-access-block --bucket acme-retail-lake-prod \
+  --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+
+aws s3api put-bucket-encryption --bucket acme-retail-lake-prod \
+  --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"aws:kms","KMSMasterKeyID":"alias/acme-lake"},"BucketKeyEnabled":true}]}'
+
+aws s3api put-bucket-versioning --bucket acme-retail-lake-prod \
+  --versioning-configuration Status=Enabled
+```
+
+The lifecycle rules differentiate the zones and protect against the mistakes already seen in the lesson on storage classes: no transition to asynchronous classes for `curated/`, 128 KB filter for `raw/`, cleanup of incomplete multipart uploads and of non-current versions.
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "bucket-hygiene",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 14 }
+    },
+    {
+      "ID": "raw-archive",
+      "Status": "Enabled",
+      "Filter": { "And": { "Prefix": "raw/", "ObjectSizeGreaterThan": 131072 } },
+      "Transitions": [{ "Days": 90, "StorageClass": "DEEP_ARCHIVE" }]
+    },
+    {
+      "ID": "curated-queryable",
+      "Status": "Enabled",
+      "Filter": { "And": { "Prefix": "curated/", "ObjectSizeGreaterThan": 131072 } },
+      "Transitions": [{ "Days": 90, "StorageClass": "GLACIER_IR" }]
+    }
+  ]
+}
+```
+
+It is applied with `aws s3api put-bucket-lifecycle-configuration --bucket acme-retail-lake-prod --lifecycle-configuration file://lifecycle.json`. The `raw/` replication to the vault follows the scheme of the lesson dedicated to disaster recovery.
+
+## The Iceberg table, the MERGE of returns and time travel
+
+The table of the `curated/` zone is an Apache Iceberg object registered in the Glue Data Catalog. In Athena it is created with a DDL that declares the Parquet format, zstd compression and a hidden partition on the month of `occurred_at`. The hidden partition means that nobody has to add a `month` column and filter on it: a condition on the timestamp is enough to prune partitions.
+
+```sql
+-- Athena (engine v3): Iceberg table partitioned by month in the curated/ zone
+CREATE TABLE curated.omnichannel_sales (
+    receipt_id        string,
+    store_id          string,
+    customer_id       bigint,
+    country_code      string,
+    channel           string,
+    product_category  string,
+    status            string,
+    gross_amount_eur  decimal(12, 2),
+    net_amount_eur    decimal(12, 2),
+    occurred_at       timestamp
+)
+PARTITIONED BY (month(occurred_at))
+LOCATION 's3://acme-retail-lake-prod/curated/sales/omnichannel_sales/'
+TBLPROPERTIES (
+    'table_type' = 'ICEBERG',
+    'format' = 'parquet',
+    'write_compression' = 'zstd'
+);
+```
+
+The returns and the day's new receipts arrive in a staging table. A `MERGE INTO` applies them in a single transaction: every return updates the existing row, every unknown receipt is inserted. The condition on the 35-day window declares that returns concern recent purchases and limits the scan of the target table to a few monthly partitions.
+
+```sql
+-- Atomic application of receipts and returns (Athena, Iceberg tables)
+MERGE INTO curated.omnichannel_sales AS target
+USING raw.daily_receipts_staging AS source
+    ON target.receipt_id = source.receipt_id
+   AND target.occurred_at >= date_add('day', -35, localtimestamp)
+WHEN MATCHED AND source.status = 'returned' THEN
+    UPDATE SET status = 'returned', net_amount_eur = CAST(0.00 AS decimal(12, 2))
+WHEN NOT MATCHED THEN
+    INSERT (receipt_id, store_id, customer_id, country_code, channel,
+            product_category, status, gross_amount_eur, net_amount_eur, occurred_at)
+    VALUES (source.receipt_id, source.store_id, source.customer_id, source.country_code,
+            source.channel, source.product_category, source.status,
+            source.gross_amount_eur, source.net_amount_eur, source.occurred_at);
+```
+
+Every `MERGE` creates a snapshot, and time travel lets you read the state before the return. The second query compares the current net revenue with that of an hour earlier, which is exactly the measure of the impact of the last batch of returns.
+
+```sql
+-- Comparison between the current snapshot and the one from an hour ago (Athena, Iceberg time travel)
+SELECT 'current' AS version, count(*) AS receipts, sum(net_amount_eur) AS net_revenue_eur
+FROM curated.omnichannel_sales
+WHERE occurred_at >= TIMESTAMP '2026-11-01 00:00:00'
+UNION ALL
+SELECT 'one_hour_ago', count(*), sum(net_amount_eur)
+FROM curated.omnichannel_sales FOR TIMESTAMP AS OF (current_timestamp - INTERVAL '1' HOUR)
+WHERE occurred_at >= TIMESTAMP '2026-11-01 00:00:00';
+```
+
+The number of receipts is identical in the two rows because returns change the status and do not delete rows, while net revenue falls by the sum of the returned amounts. If the two counts differ, the `MERGE` inserted new rows in addition to applying the returns, and the comparison must be reread with that awareness.
+
+Compaction completes the cycle. After many micro-batches the table contains thousands of small files; the following command rewrites them into larger files and must be run on the recent partitions only.
+
+```sql
+-- Compaction of the small files of the current month (Athena)
+OPTIMIZE curated.omnichannel_sales REWRITE DATA USING BIN_PACK
+WHERE occurred_at >= TIMESTAMP '2026-11-01 00:00:00';
+```
+
+## The quality gate before publication
+
+The Write-Audit-Publish model separates writing from publication. The day's data lands in staging, an automatic check verifies it, and only if the check passes does the `MERGE` start. The two checks are simple and catch most real failures: duplicate keys, which would make the `MERGE` fail or skew it, and anomalous volume, which signals a broken source or an incomplete extraction.
+
+The following Python script runs the check queries in Athena with boto3 and returns a non-zero exit code if either check fails, so the orchestrator stops publication.
+
+```python
+# Quality gate: blocks the MERGE if there are duplicate keys or volume outside +-30% of the 7-day average
+import sys
+import time
+import boto3
+
+athena = boto3.client("athena", region_name="eu-central-1")
+OUTPUT = "s3://acme-retail-lake-prod/athena-results/"
+
+def run(sql: str) -> list[list[str]]:
+    qid = athena.start_query_execution(
+        QueryString=sql,
+        ResultConfiguration={"OutputLocation": OUTPUT},
+        WorkGroup="primary",
+    )["QueryExecutionId"]
+    while True:
+        state = athena.get_query_execution(QueryExecutionId=qid)["QueryExecution"]["Status"]["State"]
+        if state in ("SUCCEEDED", "FAILED", "CANCELLED"):
+            break
+        time.sleep(1)
+    if state != "SUCCEEDED":
+        sys.exit(f"query {qid} in state {state}")
+    rows = athena.get_query_results(QueryExecutionId=qid)["ResultSet"]["Rows"][1:]
+    return [[c.get("VarCharValue", "") for c in r["Data"]] for r in rows]
+
+duplicates = run("""
+    SELECT count(*) FROM (
+        SELECT receipt_id FROM raw.daily_receipts_staging
+        GROUP BY receipt_id HAVING count(*) > 1)
+""")[0][0]
+
+today, avg_rows = run("""
+    SELECT
+        (SELECT count(*) FROM raw.daily_receipts_staging),
+        (SELECT avg(c) FROM (
+            SELECT count(*) AS c FROM curated.omnichannel_sales
+            WHERE occurred_at >= date_add('day', -8, localtimestamp)
+              AND occurred_at <  date_trunc('day', localtimestamp)
+            GROUP BY date(occurred_at)))
+""")[0]
+
+deviation = abs(float(today) - float(avg_rows)) / float(avg_rows)
+print(f"duplicates={duplicates} rows_today={today} avg_7d={float(avg_rows):.0f} deviation={deviation:.1%}")
+if int(duplicates) > 0 or deviation > 0.30:
+    sys.exit("gate FAILED: publication blocked")
+```
+
+With an average of about 959,000 rows per day (350 million divided by 365), a 30% threshold accepts days between 671,000 and 1.25 million rows. A day of only 400,000 rows, which indicates a truncated extraction, has a deviation of (959,000 − 400,000) ÷ 959,000 ≈ 58% and is stopped. A Black Friday peak at 1.6 million rows has +67% and is stopped in turn, and it is right that a human confirms it: the threshold must be widened for known days, not removed.
+
+## The benchmark on 100 GB
+
+The benchmark closes the project with verifiable numbers. You launch the analytical query on the month of November for Italy and Electronics, selecting only the necessary columns, and read the bytes scanned and the time from the Athena execution details.
+
+```sql
+-- Acceptance query: no SELECT *, filter on month, country and category
+SELECT store_id, channel,
+       count(*) AS valid_receipts,
+       sum(net_amount_eur) AS net_revenue_eur
+FROM curated.omnichannel_sales
+WHERE occurred_at >= TIMESTAMP '2026-11-01 00:00:00'
+  AND occurred_at <  TIMESTAMP '2026-12-01 00:00:00'
+  AND country_code = 'IT'
+  AND product_category = 'Electronics'
+  AND status = 'completed'
+GROUP BY store_id, channel
+ORDER BY net_revenue_eur DESC;
+```
+
+The calculation starts from the size of the table. The 100 GB of CSV, converted to Parquet with zstd, take 14.8 GB over the whole year, that is 14.8 GB ÷ 12 ≈ 1.23 GB per monthly partition. Partition pruning reduces the read from 14.8 GB to 1.23 GB. Projecting only the columns used and skipping blocks thanks to the manifest statistics lower the read further to 310 MB.
+
+The scan ratio against the original data is 0.31 GB ÷ 100 GB = 0.31%, a reduction of 99.69%. With the rate of USD 5 per TB scanned, the query is worth 0.00031 TB × 5 USD/TB ≈ USD 0.0016 against the USD 0.50 of the CSV version. The time drops from 68.4 seconds to 1.4 seconds, so 98% less. Over 1,000 monthly queries the difference is USD 500 against about USD 1.60.
+
+| Metric | CSV in `raw/` | Iceberg in `curated/` | Change |
+|---|---|---|---|
+| Data size | 100 GB | 14.8 GB | −85.2% |
+| Bytes scanned by the query | 100 GB | 0.31 GB | −99.69% |
+| Execution time | 68.4 s | 1.4 s | −98% |
+| Cost per query | USD 0.50 | USD 0.0016 | −99.7% |
+| Monthly storage cost (USD 23/TB) | USD 2.30 | USD 0.34 | −85.2% |
+
+The benchmark numbers are example numbers that the lab must reproduce with real data. If the real read exceeds 450 MB or the time exceeds 5 seconds, the first thing to check is compaction: small files not sorted by country and category cancel much of the block skipping.
+
+## Athena and ClickHouse in the same stack
+
+One integration decision remains: which workloads to serve directly from S3 with Athena or Trino and which to move into ClickHouse. The rule depends on latency and concurrency. Historical analyses over several years, training datasets, audits and periodic reports tolerate 1–4 seconds and are served from the Iceberg table. Interactive dashboards with dozens of simultaneous users and times under 100 milliseconds are served from native ClickHouse MergeTree tables loaded with the last 90–365 days.
+
+The two levels are not alternatives. Storage at about USD 23 per TB per month in Standard is the open, transactional historical memory; ClickHouse is the fast engine that can also read Parquet and Iceberg directly from S3, so you can start from the Iceberg table and promote into ClickHouse only the marts that require it.
+
+## Three mistakes that make the acceptance test fail
+
+### Querying the raw zone instead of the curated table
+
+The symptom is a query of 68 seconds and USD 0.50 that seems to work, but every analyst launches it ten times a day. It happens because the CSV files are the first to exist and someone put them in an external Athena table for convenience. The remedy is to remove read permissions on the `raw/` zone from human users and BI tools, leaving them only to transformation jobs.
+
+### Loading in micro-batches without compacting or sorting
+
+The symptom is a slow query despite the monthly partition. It happens because 2,000 micro-batches of 50 MB leave the rows of Italy and Electronics scattered across all the files of the month: the partition is pruned, but inside the month the engine opens every file. The remedy is to run `OPTIMIZE ... REWRITE DATA USING BIN_PACK` after loads and, in engines that allow it, write with sorting by country and category.
+
+### Declaring time travel without having tried it
+
+The symptom shows up on the day you need to compare revenue before and after a return and the snapshot is gone. It happens when a `VACUUM` job configured with too short a retention has already removed the old snapshots. The remedy is to set the snapshot retention according to the required audit, at least seven days, and include in the acceptance test a `FOR TIMESTAMP AS OF` query with a verified outcome.
+
+## Final acceptance test of the project
+
+1. Is the bucket divided into the three zones, with Block Public Access, SSE-KMS encryption with Bucket Key, versioning and a lifecycle that does not move `curated/` to asynchronous classes?
+
+<details>
+<summary>Show answer</summary>
+
+The check is documentary and verifiable from the CLI: `get-public-access-block`, `get-bucket-encryption` and `get-bucket-lifecycle-configuration` must show respectively four true flags, the `aws:kms` algorithm with `BucketKeyEnabled` true and no transition of `curated/` to `GLACIER` or `DEEP_ARCHIVE`. The rules on `raw/` and `curated/` must include the 128 KB filter.
+
+</details>
+
+2. A monthly query reads 310 MB of a 100 GB dataset at USD 5 per TB. How much does it cost, what percentage does it scan and what is the saving compared with the CSV version?
+
+<details>
+<summary>Show answer</summary>
+
+310 MB is 0.31 GB, that is 0.00031 TB: the cost is 0.00031 × 5 ≈ USD 0.0016. The percentage scanned is 0.31 ÷ 100 = 0.31%. The CSV version costs 0.1 TB × 5 USD/TB = USD 0.50, so the saving per query is about USD 0.4984, equal to 99.7%.
+
+</details>
+
+3. After the `MERGE` of returns, the receipt count is identical in the two snapshots but net revenue fell by €18,400. Is this a consistent result?
+
+<details>
+<summary>Show answer</summary>
+
+Yes, it is consistent with a batch of returns only: the status of a row changes and its net amount goes to zero, but no row is added or removed. If the count had changed, the `MERGE` would also have inserted new receipts and the comparison would have to be redone separating the two effects.
+
+</details>
+
+4. With an average of 959,000 rows per day and a ±30% threshold, what range does the volume gate accept and what happens to a day of 400,000 rows?
+
+<details>
+<summary>Show answer</summary>
+
+The accepted range is between 959,000 × 0.7 ≈ 671,000 and 959,000 × 1.3 ≈ 1,247,000 rows. A day of 400,000 rows has a deviation of (959,000 − 400,000) ÷ 959,000 ≈ 58%, so the gate fails, the script exits with a non-zero code and the `MERGE` does not start.
+
+</details>
+
+5. Which workloads do you serve directly from the Iceberg table and which do you move to ClickHouse?
+
+<details>
+<summary>Show answer</summary>
+
+Multi-year historical analyses, audits, training sets and periodic reports that accept 1–4 seconds stay on Iceberg and Athena. The marts of interactive dashboards with many simultaneous users and latency under 100 milliseconds move to ClickHouse, typically on the last 90–365 days of data.
+
+</details>

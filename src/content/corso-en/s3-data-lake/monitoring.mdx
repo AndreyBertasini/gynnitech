@@ -1,0 +1,232 @@
+---
+enSlug: "data-lake-monitoring-and-data-quality"
+translationReviewed: true
+title: "Monitoring and data quality of the data lake"
+description: >-
+  How to stop a technically successful job from publishing wrong data: freshness checks, volume against the 7-day moving average, duplicate keys and file size, the Write-Audit-Publish pattern and alerts with threshold, severity and owner.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 9
+category: Technical
+headerImage: /course-headers/s3-data-lake-monitoring-ginnytech-ad-v3.webp
+headerImageAlt: "Monitoring and data quality of the data lake - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 36 min
+learningObjectives:
+  - Calculate the percentage deviation of a partition's volume from the 7-day moving average and compare it with a written threshold
+  - Write an Athena query that checks volume, duplicate keys, invalid values and freshness of a partition before publication
+  - Check with boto3 the number and size of the files of a partition to catch the small files problem
+  - Classify each check as blocking or as a warning and route the alert with severity and owner
+prerequisites:
+  - s3-data-lake/sicurezza
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+The nightly job that exports orders from the ERP to the data lake finishes at 03:00 with exit code `0` and regularly writes `dt=2026-11-12/orders.parquet`. The orchestrator, satisfied, starts the dbt models and refreshes the dashboards. At 09:00 the chief executive opens the report and sees yesterday's sales collapsed by 82%. The scenario is constructed with example numbers, but it has a very common dynamic: a silent change on the ERP discarded all foreign orders, and the file ended up with 18,120 rows instead of the usual 100,000, with no technical error at all.
+
+## A green job that publishes a fake 82 percent collapse
+
+For S3 and for the orchestrator, writing an 8 MB Parquet file instead of a 45 MB one is a perfect operation: the answer is `HTTP 200`. The success of the process says that the code did not crash, it says nothing about the content. In the same scenario two other silent incidents can be imagined. A connector, because of a retry error, writes the same extract twice with different names (`part-01.parquet` and `part-02.parquet`) in the same partition, and the day's revenue doubles. A third flow deposits 4,000 files of 12 KB instead of one compacted file, and the morning queries slow down without anyone understanding why.
+
+> **Key idea:** a data lake is reliable only if every partition is verified in its content, not only in its execution, before it becomes visible to users.
+
+The common cause of the three incidents is the absence of an observability contract executed between the write to S3 and the exposure to consumers. The rest of the lesson builds that contract: which checks, with which thresholds, at which point of the pipeline and with which message when they fail.
+
+## Five checks and the Write-Audit-Publish pattern
+
+An industrial data quality system looks at every new partition from five sides. The first is **freshness**: it is not enough that the file exists, it must have been written within the window promised to the business, for example 06:30, and the maximum business timestamp contained inside the data, `max(occurred_at)`, must reach the end of the day. The second is **volume** against history: today's rows and megabytes are compared with the average of the last seven days, not with a fixed threshold chosen at random.
+
+The third check concerns **semantic quality**: uniqueness of the primary key, percentage of `NULL` in critical columns, validity of domains such as positive amounts. The fourth is the **physical health** of the files: number of objects and average size in the partition, to immediately recognize the small files problem. The fifth is **alert routing**: every anomaly must reach a person with the diagnosis ready.
+
+These checks make sense only if they block publication. The **Write-Audit-Publish** pattern (write, verify, publish) achieves this: the job writes the new partition in an isolated area, an audit runs the five checks, and only if all pass does the partition become visible. With Iceberg the isolation is obtained with a branch or with a snapshot not yet promoted; with Hive tables you use a staging prefix and a copy to the final prefix.
+
+```mermaid
+flowchart LR
+    W["Write<br/>partition in staging"] --> A{"Audit<br/>5 checks"}
+    A -->|"all ok"| P["Publish<br/>promotion to production"]
+    A -->|"P1 violation"| Q["Quarantine<br/>alert with threshold and owner"]
+    P --> D["Dashboards and dbt models"]
+    Q -.->|"certified data from the day before"| D
+```
+
+The advantage is that the dashboard, in case of a block, keeps showing the certified data of the day before with a delay notice, instead of showing an invented collapse.
+
+## From the moving average to the threshold: the calculation
+
+The volume check is the most useful and the most misunderstood. You need a baseline, a threshold and a decision rule. Take the example numbers of the seven days preceding 12 November: 99,000, 101,000, 100,000, 102,000, 98,000, 100,000 and 100,000 rows. The threshold chosen by the domain owner is minus 30% and plus 50%.
+
+1. The sum of the seven days is 99,000 + 101,000 + 100,000 + 102,000 + 98,000 + 100,000 + 100,000 = 700,000 rows.
+2. The 7-day moving average is 700,000 / 7 = 100,000 rows.
+3. The accepted range goes from 100,000 × 0.70 = 70,000 to 100,000 × 1.50 = 150,000 rows.
+4. On 12 November the file contains 18,120 rows. The deviation is (18,120 − 100,000) / 100,000 = −0.8188, that is −81.9%, far beyond the −30% threshold: the partition is blocked.
+5. In the double-file case the rows are 200,000, so the deviation is +100%, beyond the +50%: this too is blocked. In addition the distinct keys stay at 100,000, and the difference 200,000 − 100,000 = 100,000 is the number of duplicate keys.
+6. For small files, 4,000 files of 12 KB weigh 48,000 KB, about 47 MB, so the volume is normal and the volume check does not trigger. But opening 4,000 files at 30 ms latency each: 4,000 × 0.03 = 120 seconds cumulative, about 7.5 seconds with 16 parallel readers, against 0.03 seconds for a single file.
+
+The last point explains why distinct checks are needed: none of the five sees all the failures on its own. A correct volume can coexist with duplicates offset by missing rows, and a healthy average size can hide a wrong filter.
+
+The baseline must be chosen with care. A seven-day average absorbs normal fluctuations well, but shifts in the presence of strong seasonality: a Monday after a weekend of low volumes is compared with an average that includes the weekdays. In that case you add a comparison with the same day of the previous week, or keep a different threshold per day. The threshold, moreover, must be written in the repository together with the owner's name, so that every change goes through a review and nobody can quietly widen it to silence an annoying alarm.
+
+A second aspect concerns false alarms. A threshold that is too tight makes the alert sound every week and people stop looking at it; one that is too wide lets through the 40% collapse that nobody notices. After the first weeks it is worth reviewing the recorded deviations and setting the threshold so that real alarms are rare and always actionable.
+
+## The content audit with Athena
+
+The following query, written for Athena on a `curated_sales.orders` table partitioned by `dt`, calculates in a single pass volume, duplicate keys, invalid records and missing hours at the end of the day for the latest partitions, and compares yesterday's partition with the moving average of the previous seven days.
+
+```sql
+-- Athena: audit of a partition against the 7-day moving average
+WITH daily AS (
+    SELECT
+        dt,
+        count(*)                                         AS row_count,
+        count(*) - count(DISTINCT order_id)              AS duplicate_keys,
+        count_if(amount_eur <= 0 OR customer_id IS NULL) AS invalid_records,
+        max(occurred_at)                                 AS max_event_ts
+    FROM curated_sales.orders
+    WHERE dt BETWEEN date '2026-11-04' AND date '2026-11-12'
+    GROUP BY dt
+),
+cmp AS (
+    SELECT
+        dt, row_count, duplicate_keys, invalid_records, max_event_ts,
+        avg(row_count) OVER (ORDER BY dt ROWS BETWEEN 7 PRECEDING AND 1 PRECEDING) AS avg_rows_7d
+    FROM daily
+)
+SELECT
+    dt,
+    row_count,
+    round(avg_rows_7d)                                            AS avg_rows_7d,
+    round((row_count - avg_rows_7d) * 100.0 / avg_rows_7d, 1)     AS volume_delta_pct,
+    duplicate_keys,
+    invalid_records,
+    date_diff('hour', max_event_ts, CAST(dt AS timestamp) + interval '1' day) AS missing_hours
+FROM cmp
+WHERE dt = date '2026-11-12';
+```
+
+The query decides nothing: it returns the numbers. The decision lies in a small program that reads them, compares them with the thresholds, adds the physical check on the files and produces the outcome for the orchestrator. The following script uses boto3 to measure the number and size of the partition's objects and to build the message with severity and owner.
+
+```python
+# audit_gate.py: blocking or warning decision for a partition
+import sys
+import boto3
+
+OBSERVED = {"row_count": 18120, "avg_rows_7d": 100000, "duplicate_keys": 0, "missing_hours": 0}
+s3 = boto3.client("s3", region_name="eu-central-1")
+
+def partition_files(bucket: str, prefix: str) -> tuple[int, float]:
+    # number of objects and average size in MB under the partition prefix
+    sizes = []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        sizes += [o["Size"] for o in page.get("Contents", [])]
+    return len(sizes), (sum(sizes) / len(sizes) / 1048576 if sizes else 0.0)
+
+n_files, avg_mb = partition_files("acme-lake-prod-curated", "sales/orders/dt=2026-11-12/")
+delta = (OBSERVED["row_count"] - OBSERVED["avg_rows_7d"]) / OBSERVED["avg_rows_7d"] * 100
+
+alerts = []
+if OBSERVED["duplicate_keys"] > 0:
+    alerts.append(("P1", "DataEng", f"{OBSERVED['duplicate_keys']} duplicate keys"))
+if abs(delta) > 30:
+    alerts.append(("P1", "Source-ERP", f"volume {OBSERVED['row_count']} vs 7d average {OBSERVED['avg_rows_7d']} ({delta:+.1f}%)"))
+if OBSERVED["missing_hours"] > 2:
+    alerts.append(("P1", "Source-ERP", f"truncated extraction, {OBSERVED['missing_hours']} hours missing"))
+if n_files > 20 and avg_mb < 10:
+    alerts.append(("P2", "Platform", f"{n_files} files, average {avg_mb:.1f} MB: compact"))
+
+for sev, owner, msg in alerts:
+    print(f"{sev} [Owner: {owner}] partition dt=2026-11-12: {msg}")
+sys.exit(1 if any(a[0] == "P1" for a in alerts) else 0)
+```
+
+With these two pieces the incident of the initial case closes at 03:01. The script prints `P1 [Owner: Source-ERP] partition dt=2026-11-12: volume 18120 vs 7d average 100000 (-81.9%)` and exits with code 1: the orchestrator does not promote the partition and does not launch dbt.
+
+## Blocking gate or warning: which check stops the pipeline
+
+Not all checks must stop the company. A block has a cost: late data, users waiting, someone awake at four in the morning. A warning has another cost: the wrong data reaches the decision-makers anyway. The rule is to tie the block to the damage, not to the annoyance of the check. If an error corrupts the totals that management reads, the block is justified; if it only degrades speed, a warning with an owner and a deadline is enough and lets everyone else work.
+
+| Check | Example threshold | Action | Reason |
+|---|---|---|---|
+| Duplicate keys | more than 0 | Block (P1) | Doubles the business numbers |
+| Volume deviation | beyond ±30% from the 7-day average | Block (P1) | Truncated or double extraction |
+| Truncated extraction | more than 2 hours missing at end of day | Block (P1) | Incomplete data for the day |
+| Invalid values | amount less than or equal to zero | Warning (P2), block above 0.1% | Depends on severity |
+| Small files | average under 10 MB with more than 20 files | Warning (P2) | Degrades performance, not the numbers |
+| New category code | not yet mapped | Warning (P2) | Does not corrupt the totals |
+
+The same distinction is expressed in dbt tests with the `severity` property: error for keys, warning with thresholds for minor anomalies.
+
+```yaml
+# models/curated/sales/_orders_quality.yml
+version: 2
+models:
+  - name: orders
+    columns:
+      - name: order_id
+        data_tests:
+          - unique:
+              config: {severity: error}
+          - not_null:
+              config: {severity: error}
+      - name: amount_eur
+        data_tests:
+          - dbt_utils.accepted_range:
+              min_value: 0.01
+              config:
+                severity: warn
+                warn_if: "> 10"
+                error_if: "> 1000"
+```
+
+## Three mistakes in monitoring quality on S3
+
+### Checking only that the partition is not empty
+
+The symptom is a dashboard with partial numbers while all the tests are green. It happens because `count(*) > 0` seems a reasonable check and source systems rarely send zero rows: more often a wrong filter or a timeout halfway through pagination halves the day. The fix is to compare the count with the moving average and block deviations beyond the declared threshold.
+
+### Ignoring the number and size of files
+
+The symptom is a slowdown of queries without data errors. It happens because all the logical tests on keys and amounts pass even when the 100,000 rows are written in 5,000 files of a few kilobytes. The fix is to measure the objects of the prefix, as in the script, and assign the result a warning with a compaction action.
+
+### Sending alerts without numbers, severity and owner
+
+The symptom is a message that says only `Data Quality Check Failed on table orders`, and diagnoses that take hours. It happens because emitting the generic message is the shortest route. A good alert contains the violated rule, the observed value against the expected one, the severity and the responsible team, like the line printed by the script. If the message does not allow acting without opening other tools, it is incomplete.
+
+## Check of the monitoring system
+
+1. A partition contains 74,000 rows and the average of the previous seven days is 100,000. With a threshold of minus 30%, is it blocked?
+
+<details>
+<summary>Show answer</summary>
+
+The deviation is (74,000 − 100,000) / 100,000 = −26%. It is within the −30% threshold, so the partition passes the volume check. The lower limit is 70,000 rows: with 69,000 it would have been blocked. If a 26% drop is unusual for that day of the week, it is worth comparing also with the same day of the previous week.
+
+</details>
+
+2. The job ends with code 0 and the partition has 100,000 rows, but `max(occurred_at)` is at 14:00 instead of the end of the day. Which check catches it and with what severity?
+
+<details>
+<summary>Show answer</summary>
+
+The freshness check on the business timestamp catches it: about 10 hours are missing, beyond the threshold of 2. It is a blocking P1, because the day is incomplete even if the total volume is not anomalous, perhaps because of an extraction that reread part of the previous day.
+
+</details>
+
+3. A 600 MB partition is written in 3,000 files. What is the average size and does the check block or warn?
+
+<details>
+<summary>Show answer</summary>
+
+The average is 600 / 3,000 = 0.2 MB, that is about 200 KB, far below the 10 MB with more than 20 files. It is a P2 warning: the business numbers are not wrong, but every query opens 3,000 objects. The action is to schedule compaction toward files of about 256 MB, which would bring the partition to 3 files.
+
+</details>
+
+4. Why is a job with exit code 0 not enough as proof that the data is correct?
+
+<details>
+<summary>Show answer</summary>
+
+Because the exit code measures whether the program reached the end without exceptions, not what it wrote. A wrong filter, a connector that writes twice or a truncated extraction produce valid files and `HTTP 200` responses. Only content checks, run before publication, distinguish correct data from data that was merely written.
+
+</details>

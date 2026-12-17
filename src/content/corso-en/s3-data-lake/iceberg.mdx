@@ -1,0 +1,211 @@
+---
+enSlug: "apache-iceberg-and-table-formats-for-data-lakes"
+translationReviewed: true
+title: "Apache Iceberg and table formats for data lakes"
+description: >-
+  How Apache Iceberg brings transactions, row-level deletes and time travel to Parquet files on S3: metadata tree, hidden partitioning, MERGE, choosing between copy-on-write and merge-on-read, and maintenance with file-count math.
+module: "Module 10: Data lake and lakehouse on S3"
+order: 5
+category: Technical
+headerImage: /course-headers/s3-data-lake-iceberg-ginnytech-ad-v3.webp
+headerImageAlt: "Apache Iceberg and table formats for data lakes - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 38 min
+prerequisites:
+  - s3-data-lake/data-lifecycle
+learningObjectives:
+  - Describe the path catalog, metadata.json, manifest list, manifest, data file and explain why the pointer swap makes a write atomic
+  - Create an Iceberg table with hidden partitioning and write a MERGE INTO that handles upserts and GDPR deletion
+  - Read a past snapshot with time travel and inspect files with the metadata tables
+  - Size compaction and snapshot expiration by calculating the number of files before and after
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+An ETL job overwrites the November partition of a Parquet table on S3 while the finance director refreshes their dashboard. The case is reconstructed with example numbers, but the failure is real and predictable: halfway through, the job deleted the old files and had written only a third of the new ones, and for twelve minutes the revenue on the dashboard was halved. The same week a GDPR deletion request arrives for a customer, and the team has to search by hand for the 400 Parquet files where they appear and rewrite them.
+
+## Revenue halved for twelve minutes and four hundred files to rewrite
+
+With the Hive model a table is, by definition, everything inside an S3 folder. There is no official list of the files that make it up: the query engine rebuilds it every time with a `LIST` on the prefix. This produces three structural limits.
+
+The first is the absence of multi-object transactions. While the job replaces the files, a query launched from Athena, Trino or ClickHouse sees a half-written folder and returns different numbers on every run. The second is the absence of a real `DELETE`: to remove a customer you must find the files that contain them and rewrite them whole. The third is the impossibility of changing the partitioning without rewriting everything. After a year the daily volume grows tenfold, the team wants to move from monthly to daily partitions, and in Hive this means rereading and rewriting three years of terabytes.
+
+> **Key idea:** Iceberg replaces directory scanning with a versioned, immutable list of files; every write prepares new files and new metadata and makes them visible with a single pointer change in the catalog.
+
+The cause of the three failures is not Parquet, which remains the data format. It is entrusting the file system with the job of saying which files belong to the table.
+
+## The metadata tree and the atomic swap
+
+Iceberg adds a hierarchy of metadata on top of the Parquet files, described in the official specification (https://iceberg.apache.org/spec/). The engine never runs `LIST` on directories: it asks the catalog for the address of the current `metadata.json` file and descends from there to the data files.
+
+```mermaid
+flowchart TD
+    CAT["Catalog<br/>Glue, REST, Nessie"] -->|"current pointer"| MD["metadata.json<br/>schema, partitions, snapshots"]
+    MD --> ML["Manifest list<br/>one per snapshot"]
+    ML --> MF1["Manifest file A<br/>min/max statistics"]
+    ML --> MF2["Manifest file B"]
+    MF1 --> D1["data-001.parquet"]
+    MF1 --> D2["data-002.parquet"]
+    MF2 --> D3["data-003.parquet"]
+```
+
+Every write (`INSERT`, `MERGE`, `DELETE`, compaction) creates new data files and new manifests in the background. Only at the last instant does the catalog replace, with an atomic operation, the pointer from the `metadata.json` of version `s1` to that of version `s2`. Queries started earlier read `s1` to the end; those started afterwards see all of `s2`. There is no intermediate state. If two writers attempt the commit together, the second fails with a `CommitFailedException` and retries on the updated base: this is optimistic concurrency.
+
+The manifests contain, for each data file, the minimum and maximum values of the columns. A filter on `occurred_at` lets the planner discard entire files without opening them, which is why Iceberg does not need artificial partition columns.
+
+## Creating the table with hidden partitioning
+
+In Hive tables you had to create a string column such as `dt` and remember to put it in every `WHERE`. If the analyst forgot the filter, the query scanned the entire table. In Iceberg you declare a transformation of the real column, and users filter on the timestamp as they normally would.
+
+This statement, in the Athena dialect, creates in the Glue Catalog a table partitioned by day with Zstandard compression.
+
+```sql
+-- Athena: Iceberg table with hidden partition on the day
+CREATE TABLE lakehouse.sales_orders (
+    order_id      bigint,
+    customer_id   bigint,
+    country_code  string,
+    status        string,
+    amount_eur    decimal(12, 2),
+    occurred_at   timestamp
+)
+PARTITIONED BY (day(occurred_at))
+LOCATION 's3://acme-lake-prod-curated/sales_orders/'
+TBLPROPERTIES (
+    'table_type' = 'ICEBERG',
+    'format' = 'parquet',
+    'write_compression' = 'zstd'
+);
+```
+
+Changing your mind about partitioning becomes a metadata-only operation. With `ALTER TABLE ... ADD PARTITION FIELD` (in Spark) existing files stay partitioned by month and new ones by day; the engine queries both transparently. This is why the initial choice is not as irreversible as in Hive.
+
+## MERGE, GDPR deletion and time travel
+
+With a transactional table you can write updates and deletions in a single statement. `MERGE INTO` compares the table with a staging table that contains the changes and an `op` column that says what to do.
+
+```sql
+-- Athena: upsert and GDPR deletion in a single atomic commit
+MERGE INTO lakehouse.sales_orders AS t
+USING staging.orders_changes AS s
+    ON t.order_id = s.order_id
+WHEN MATCHED AND s.op = 'DELETE_GDPR' THEN DELETE
+WHEN MATCHED THEN UPDATE SET
+    status = s.status,
+    amount_eur = s.amount_eur
+WHEN NOT MATCHED THEN INSERT
+    (order_id, customer_id, country_code, status, amount_eur, occurred_at)
+    VALUES (s.order_id, s.customer_id, s.country_code, s.status, s.amount_eur, s.occurred_at);
+
+-- Time travel: the exact state of the table yesterday, before the MERGE
+SELECT status, count(*) AS orders, sum(amount_eur) AS total_eur
+FROM lakehouse.sales_orders FOR TIMESTAMP AS OF (current_timestamp - interval '1' day)
+WHERE occurred_at >= TIMESTAMP '2026-11-01 00:00:00'
+GROUP BY status;
+```
+
+During the `MERGE` the dashboard keeps reading the previous snapshot, so it sees no temporary drop. The customer deletion is a `WHEN MATCHED ... DELETE` row, and time travel lets you reproduce a past report or check what a suspicious load changed. One consequence to remember: until the old snapshot expires, the deleted customer's bytes still exist in the historical files. Snapshot expiration is part of GDPR compliance, not a maintenance detail.
+
+## Maintenance has a cost you can calculate
+
+Every commit creates files. A micro-batch every five minutes that writes one file per partition produces, in a day, hundreds of small files, and the manifests grow with them. Let's work through it with example numbers: each commit adds a 4 MB file and reading a file costs about 30 ms of initial latency.
+
+1. Daily commits are 24 × 60 / 5 = 288, and the day's data is 288 × 4 = 1,152 MB, about 1.1 GB.
+2. Without compaction, a query on the day opens 288 files. The cumulative latency is 288 × 0.03 = 8.64 seconds, which with 16 parallel readers becomes about 0.54 seconds.
+3. After a compaction to 256 MB files, 1,152 / 256 = 4.5, that is 5 files, are needed. The cumulative latency drops to 5 × 0.03 = 0.15 seconds.
+4. The reduction in the number of files is (288 − 5) / 288 = 98.3%.
+5. Compaction however rewrites the data: until the previous snapshots expire, the day takes up 2 × 1,152 = 2,304 MB. With 7 days of time travel the surplus is 7 × 1,152 = 8,064 MB, about 7.9 GB, that is 7.9 × 0.023 = €0.18 per month.
+6. If instead the snapshots never expire, in a year 365 × 1.125 = about 411 GB of obsolete files accumulate, equal to 411 × 0.023 = €9.45 per month for data that no query should read any more.
+
+The cost in euros is low; the real cost is in the query planning time, which depends on the number of files and manifests. The three commands below, run with Spark, are the maintenance cycle: compact, expire snapshots and remove the orphan files left over from failed writes.
+
+```sql
+-- Spark SQL on Glue catalog: compaction to 256 MB files
+CALL glue.system.rewrite_data_files(
+    table => 'lakehouse.sales_orders',
+    options => map('target-file-size-bytes', '268435456', 'delete-file-threshold', '2')
+);
+
+-- Snapshot expiration: keep at least 10 versions and everything newer than 7 days
+CALL glue.system.expire_snapshots(
+    table => 'lakehouse.sales_orders',
+    older_than => TIMESTAMP '2026-11-14 00:00:00',
+    retain_last => 10
+);
+
+-- Removal of files not referenced by any snapshot
+CALL glue.system.remove_orphan_files(table => 'lakehouse.sales_orders');
+```
+
+On Athena the equivalents are `OPTIMIZE lakehouse.sales_orders REWRITE DATA USING BIN_PACK` and `VACUUM lakehouse.sales_orders`. To check the result you query the metadata tables, for example `SELECT count(*) AS files, avg(file_size_in_bytes) / 1048576 AS avg_mb FROM "sales_orders$files"`: after compaction the average size should approach 256 MB.
+
+## Copy-on-write or merge-on-read
+
+In version 2 of the format, updates and deletions can be executed in two ways. With **copy-on-write** the engine immediately rewrites the affected Parquet files, excluding the removed rows: the write is slower but the read is clean. With **merge-on-read** the original file is not touched and a small delete file is written with the positions of the deleted rows; the engine applies it on the fly on every read until a compaction absorbs it.
+
+The rule of choice depends on the frequency of changes. Tables heavily queried by dashboards and analysts, with batch changes every hour or once a night, go in copy-on-write: reading stays fast. Tables with micro-batches every one to five minutes, or with deletions scattered across many files, go in merge-on-read, because rewriting hundreds of megabytes every minute would be too slow. In that case periodic compaction is not optional.
+
+```sql
+-- Spark SQL: write mode per table (copy-on-write is the default value)
+ALTER TABLE glue.lakehouse.sales_orders SET TBLPROPERTIES (
+    'write.delete.mode' = 'merge-on-read',
+    'write.update.mode' = 'merge-on-read',
+    'write.merge.mode'  = 'merge-on-read'
+);
+```
+
+The engine most used matters: Athena, for example, handles changes with delete files and so already lives in a merge-on-read scenario, while Spark lets you choose. Before fixing the property it is worth checking what the writing engine supports.
+
+## Three mistakes in managing Iceberg tables
+
+### Never scheduling compaction and snapshot expiration
+
+The symptom is query planning that slows progressively and an S3 bill that grows faster than the data. It happens because the table works right away and maintenance produces no visible errors. The fix is to schedule compaction daily and snapshot expiration weekly, with a declared time travel window, for example 7 days.
+
+### Deleting or moving files directly on S3
+
+The symptom is a query that fails with `NoSuchKey` or `FileNotFoundException`. It happens because the manifest keeps listing the file as part of the active snapshot, and whoever ran `aws s3 rm` acted outside the catalog. The fix is to use only SQL statements and Iceberg procedures to modify the table; a missing file is restored from a bucket version, not declared lost.
+
+### Using Iceberg for high-frequency row-by-row writes
+
+The symptom is a series of `CommitFailedException` errors and a clogged catalog. It happens because 50 transactions per second, each with a commit, produce 50 optimistic concurrency conflicts per second. Iceberg is designed for batch analytical workloads or micro-batches from one to fifteen minutes: you group the changes into a single periodic `MERGE INTO`, with individual writes absorbed upstream by a stream.
+
+## Check before putting a table into production
+
+1. A job writes a 3 MB file every 2 minutes into the same partition. How many files does it produce in a day and how many are needed after a compaction to 256 MB?
+
+<details>
+<summary>Show answer</summary>
+
+In a day the commits are 24 × 60 / 2 = 720, so 720 files and 720 × 3 = 2,160 MB of data. At 256 MB per file, 2,160 / 256 = 8.4, that is 9 files, are enough: a reduction of (720 − 9) / 720 = 98.8%.
+
+</details>
+
+2. You enabled merge-on-read to speed up writes and after a week the reads are much slower. What do you check?
+
+<details>
+<summary>Show answer</summary>
+
+You check how many delete files have accumulated, for example with the `$files` metadata table. Without compaction the engine has to apply thousands of delete files on every `SELECT`. You schedule `rewrite_data_files` with a threshold on delete files, so that after each run the delete files of closed partitions return to zero.
+
+</details>
+
+3. A customer asks for their data to be deleted and you ran the `MERGE` with `DELETE`. Why can their data still be on S3 and what is needed to remove it?
+
+<details>
+<summary>Show answer</summary>
+
+The previous snapshots still point to the original files, to allow time travel. Until they expire with `expire_snapshots` or `VACUUM` and until the files are removed, the bytes exist. To meet the request within the declared deadlines, the snapshot retention window must be shorter than the deletion deadline, or the affected snapshots must be expired immediately.
+
+</details>
+
+4. A colleague manually deleted a Parquet file from the table folder with `aws s3 rm`. How do you restore the table?
+
+<details>
+<summary>Show answer</summary>
+
+If the bucket has versioning enabled, you restore the file by removing the delete marker or copying the previous version to the same path: the manifest will be valid again. If there is no versioning, you must go back to a snapshot that does not reference that file with a rollback and reload the missing data from the raw zone.
+
+</details>
