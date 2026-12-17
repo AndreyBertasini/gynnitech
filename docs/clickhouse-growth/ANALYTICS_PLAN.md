@@ -33,7 +33,7 @@ GA4 registra già `page_view` con il percorso. Non si duplicano come eventi; si 
 |---|---|
 | `clickhouse_hub_view` | uguale a `/clickhouse/` |
 | `consulting_view` | uguale a `/consulenza/clickhouse/` |
-| `service_view` | uno tra `/clickhouse/implementazione/`, `/clickhouse/ottimizzazione/`, `/clickhouse/migrazione/`, `/clickhouse/cloud/`, `/clickhouse/formazione/` (le pagine `kind: 'service'` del registro). Health check, Costi, Benchmark e FAQ restano fuori: si leggono a parte per percorso. |
+| `service_view` | uno tra `/clickhouse/implementazione/`, `/clickhouse/ottimizzazione/`, `/clickhouse/migrazione/`, `/clickhouse/cloud/` (le pagine `kind: 'service'` del registro). Health check, Costi, Benchmark e FAQ restano fuori: si leggono a parte per percorso. |
 
 Il canarino indicato nel design è il rapporto `course_to_service_click` / viste delle lezioni mappate, solo per utenti con consenso. Nessuna soglia adesso: si fissa dopo 30 giorni di baseline, come in `KPI_TRACKING.md`.
 

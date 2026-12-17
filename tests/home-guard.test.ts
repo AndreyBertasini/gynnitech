@@ -12,7 +12,6 @@ const SERVICE_PATHS = [
   '/clickhouse/ottimizzazione/',
   '/clickhouse/migrazione/',
   '/clickhouse/cloud/',
-  '/clickhouse/formazione/',
 ];
 
 const FORBIDDEN = ['verificabile', 'il migliore', 'unico', 'numero uno', 'clicca qui', 'leggi di più'];
@@ -102,7 +101,7 @@ describe('home a doppio percorso', () => {
   it('le righe dei servizi hanno al massimo 90 caratteri', () => {
     const business = read(BUSINESS);
     const lines = [...business.matchAll(/line:\s*'([^']*)'/g)].map((m) => m[1]);
-    expect(lines).toHaveLength(5);
+    expect(lines).toHaveLength(4);
     for (const line of lines) expect(line.length).toBeLessThanOrEqual(90);
   });
 
