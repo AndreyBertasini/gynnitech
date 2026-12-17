@@ -1,0 +1,267 @@
+---
+enSlug: "funnel-analysis"
+translationReviewed: true
+title: "Funnel analysis: step order, window and segments"
+description: "Build a correct funnel: choose steps, order and conversion window, compute it in SQL without percentages above 100%, read time-to-convert and segment to find the step that is most worth fixing."
+module: "Module 5: Product analytics and growth diagnostics"
+order: 4
+category: Analysis
+difficulty: intermediate
+duration: "35 min"
+learningObjectives:
+  - "Define a funnel with explicit steps, order, conversion window and denominator, and tell strict, ordered and any-order funnels apart"
+  - "Write a SQL query that counts a step only if it follows the previous one inside the window, so that no rate exceeds 100%"
+  - "Choose the conversion window from the time-to-convert distribution and exclude cohorts that are still open"
+  - "Segment a funnel, separate the mix effect from a real drop and estimate in euros the value of fixing each step"
+prerequisites:
+  - analisi-prodotto/introduzione-product-analytics
+  - analisi-prodotto/tracking-plan-event-model
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-27
+---
+
+A home goods e-commerce (constructed scenario, sample numbers) opens the weekly report and finds a checkout-to-purchase conversion rate of 104%. The product manager asks whether the figure is true; marketing has already put it on a slide. The number is impossible, but the report has no calculation error: it counted distinct users for each event, without asking whether the purchase really came after the checkout. Whoever bought from the "Reorder" button without going through the cart ended up in the numerator of a step they never crossed.
+
+> **Key idea:** a funnel is not a list of events counted one by one, but a sequence: a user counts in a step only if they did the previous step, in the right order and within a declared time window.
+
+The funnel is the tool a product analyst uses most often, because it turns the question "where do we lose people?" into a table with one number per step. For this very reason it is also the tool that produces the most wrong numbers presented with confidence. The following sections fix the definitions, build the correct query, show how to choose the window and how to segment, and close with a worked example that reaches a decision in euros.
+
+## What a funnel is: steps, order, window, denominator
+
+A funnel is defined by four choices, and each one changes the result. The first is the **steps**: an ordered list of events that represent progress toward a goal, for example `product_viewed` → `add_to_cart` → `checkout_started` → `purchase`. The second is the **order**: how rigid the sequence must be. The third is the **conversion window**: the maximum time, measured from the first step, within which the other steps must occur. The fourth is the **denominator**: who enters the funnel, that is who performed the first step in the analysis period.
+
+With these choices the formulas are simple. Call $n_k$ the number of users who reached step $k$ respecting order and window.
+
+The **step conversion** is $n_k / n_{k-1}$: the share of those who were at the previous step and went on. It answers the question "where do people stop?".
+
+The **overall conversion** is $n_k / n_1$: the share of those who entered the funnel and reached step $k$. It is the number that ties to revenue.
+
+The **step drop-off** is $1 - n_k / n_{k-1}$ as a percentage, and $n_{k-1} - n_k$ in lost users. The absolute value counts as much as the rate, because it is what translates into missing purchases.
+
+Since each $n_k$ is a subset of $n_{k-1}$, it always holds that $n_1 \ge n_2 \ge \dots \ge n_K$. No conversion can exceed 100%. If it happens, the query is not respecting the order or is counting users who never entered the funnel.
+
+On order there are three variants, which tools like Amplitude and Mixpanel expose with different names but the same logic:
+
+| Variant | Rule | When to use it | Risk |
+| :--- | :--- | :--- | :--- |
+| Strict (exact order) | Steps must be consecutive, no other event in between | Short guided flows, like a multi-screen form | Discards users who only went back or opened help |
+| Ordered (default) | Steps in order, other events in between allowed | Almost all product and e-commerce funnels | Must come with a window, otherwise a step can arrive after months |
+| Any order | Counts those who did all the steps, in any sequence | Setup checklists with no mandatory sequence | Does not say where those who stop get blocked, because there is no "before" |
+
+There is also a distinction on entry. In a **closed funnel** you enter only from the first step, and it is the form needed to measure conversions. In an **open funnel** you can enter from any step: useful to describe a page's traffic, useless to compute rates, because the denominator of each step is a different population.
+
+## Why counting users per event produces 104%
+
+Back to the e-commerce report. In the week of October 5 to 11 the team counted the distinct users who generated each event, without linking them. On the right is the same calculation done with a closed, ordered funnel with a 7-day window from the first `product_viewed` of the week.
+
+| Step | Distinct users per event | "Naive" rate | Users in the ordered funnel | Step conversion |
+| :--- | ---: | ---: | ---: | ---: |
+| product_viewed | 10,000 | — | 10,000 | — |
+| add_to_cart | 3,900 | 39.0% | 3,200 | 32.0% |
+| checkout_started | 2,600 | 66.7% | 2,240 | 70.0% |
+| purchase | 2,700 | 103.8% | 1,568 | 70.0% |
+
+The naive count puts 2,700 people in the `purchase` row, of whom 1,100 did not view a product that week: they reordered from their history, completed a cart left open the week before, or bought before looking at the product that triggered the view event. The ordered funnel excludes them, because they did not perform the steps in the required order.
+
+The difference is not only cosmetic. The correct overall conversion is $1,568 / 10,000 = 15.7\%$. The naive count would suggest $2,700 / 10,000 = 27\%$, a value that leads to underestimating by almost half the work that remains. Users who reorder without going through the catalog are a real and interesting phenomenon, but they must be measured with a funnel of their own, not mixed into this one.
+
+## Order and window written in SQL
+
+The following query implements the closed, ordered funnel on the module's common event schema: `events(user_id, event_name, event_time, properties)` and `users(user_id, signup_time, channel, country, platform)`. The idea is a cascade: for each user you take the first `product_viewed` of the period as the entry instant `t1`; then you look for the first `add_to_cart` after `t1` and inside the window; then the first `checkout_started` after that cart, and so on. A `LEFT JOIN` per step leaves `NULL` for those who stop, and `COUNT(column)` counts only those with a valid time.
+
+```sql
+-- Closed, ordered funnel, 7-day window from the first step (Postgres/DuckDB dialect)
+WITH s1 AS (
+    SELECT user_id, MIN(event_time) AS t1
+    FROM events
+    WHERE event_name = 'product_viewed'
+      AND event_time >= TIMESTAMP '2026-10-05'
+      AND event_time <  TIMESTAMP '2026-10-12'
+    GROUP BY user_id
+),
+s2 AS (
+    SELECT s1.user_id, s1.t1, MIN(e.event_time) AS t2
+    FROM s1
+    LEFT JOIN events e
+      ON e.user_id = s1.user_id
+     AND e.event_name = 'add_to_cart'
+     AND e.event_time >= s1.t1
+     AND e.event_time <= s1.t1 + INTERVAL '7 days'
+    GROUP BY s1.user_id, s1.t1
+),
+s3 AS (
+    SELECT s2.user_id, s2.t1, s2.t2, MIN(e.event_time) AS t3
+    FROM s2
+    LEFT JOIN events e
+      ON e.user_id = s2.user_id
+     AND e.event_name = 'checkout_started'
+     AND e.event_time >= s2.t2                         -- after the previous step
+     AND e.event_time <= s2.t1 + INTERVAL '7 days'     -- window measured from entry
+    GROUP BY s2.user_id, s2.t1, s2.t2
+),
+s4 AS (
+    SELECT s3.user_id, s3.t1, s3.t2, s3.t3, MIN(e.event_time) AS t4
+    FROM s3
+    LEFT JOIN events e
+      ON e.user_id = s3.user_id
+     AND e.event_name = 'purchase'
+     AND e.event_time >= s3.t3
+     AND e.event_time <= s3.t1 + INTERVAL '7 days'
+    GROUP BY s3.user_id, s3.t1, s3.t2, s3.t3
+)
+SELECT
+    u.platform,
+    COUNT(*)     AS viewed,
+    COUNT(s4.t2) AS carted,
+    COUNT(s4.t3) AS checkout,
+    COUNT(s4.t4) AS purchased,
+    ROUND(100.0 * COUNT(s4.t2) / COUNT(*), 1)                AS pct_view_cart,
+    ROUND(100.0 * COUNT(s4.t3) / NULLIF(COUNT(s4.t2), 0), 1) AS pct_cart_checkout,
+    ROUND(100.0 * COUNT(s4.t4) / NULLIF(COUNT(s4.t3), 0), 1) AS pct_checkout_purchase,
+    ROUND(100.0 * COUNT(s4.t4) / COUNT(*), 1)                AS pct_overall
+FROM s4
+JOIN users u ON u.user_id = s4.user_id
+GROUP BY ROLLUP (u.platform)          -- one row per platform plus the total
+ORDER BY u.platform NULLS LAST;
+```
+
+Three details make the difference between this query and one that gets it wrong. First: the window is always measured from `t1`, not from the previous step, otherwise every step grants another seven days and the real window becomes twenty-eight. Second: you use the first useful event after the previous step (`MIN`), so a user with three carts counts only once. Third: you anchor the entry to the first `product_viewed` of the period. It is a choice, not a truth: a user who does not convert on the first visit but converts on the second, three days later, stays in thanks to the window; if instead they come back after ten days, they appear lost. If the product has long purchase cycles, the window must be lengthened, not the anchoring changed at random.
+
+Finally there is the problem of open cohorts. If you extract the data on October 9, whoever entered on October 8 had one day out of seven to convert and artificially lowers the rate. The rule is that the extraction date must be at least the end of the period plus the window: for the week of October 5–11 with a 7-day window, not before October 19. In real-time dashboards the latest bars almost always come out lower than the previous ones for this reason, not because of a drop.
+
+## Worked example: where purchases are lost and how much fixing them is worth
+
+With the query in hand, the e-commerce team gets the per-platform numbers for the same week (constructed scenario).
+
+| Step | iOS | Android | Total |
+| :--- | ---: | ---: | ---: |
+| product_viewed | 5,000 | 5,000 | 10,000 |
+| add_to_cart | 1,700 (34.0%) | 1,500 (30.0%) | 3,200 (32.0%) |
+| checkout_started | 1,240 (72.9%) | 1,000 (66.7%) | 2,240 (70.0%) |
+| purchase | 992 (80.0%) | 576 (57.6%) | 1,568 (70.0%) |
+| Overall conversion | 19.8% | 11.5% | 15.7% |
+
+The percentages in parentheses are step conversions. The total funnel looks balanced: 70% at cart-checkout, 70% at checkout-purchase. The segmentation tells something else. On iOS 80% of those who start checkout pay, on Android only 57.6%: a gap of 22.4 points in a step where the user has already decided to buy and is only entering payment details.
+
+```mermaid
+flowchart LR
+    A["Product view<br/>10,000"] -->|"32.0%"| B["Cart<br/>3,200"]
+    B -->|"70.0%"| C["Checkout<br/>2,240"]
+    C -->|"iOS 80.0%"| D1["iOS purchase<br/>992"]
+    C -->|"Android 57.6%"| D2["Android purchase<br/>576"]
+```
+
+The next step is to put a value on the two options the team is discussing, using the average basket of 45 euros.
+
+**Option A, raise the top of the funnel.** Marketing proposes improving product pages to bring the view-to-cart conversion from 32% to 33%. One more point on 10,000 views is 100 carts. With downstream conversions unchanged, they become $100 \times 0.70 \times 0.70 = 49$ purchases, that is $49 \times 45 = 2,205$ euros a week.
+
+**Option B, close the Android gap at checkout.** If Android checkout went from 57.6% to 75%, still below iOS, Android purchases would become $1,000 \times 0.75 = 750$. That is $750 - 576 = 174$ more purchases, equal to $174 \times 45 = 7,830$ euros a week.
+
+Option B is worth more than three times option A and is also more likely to be a solvable problem: a step where one platform converts 22 points less than the other usually hides a defect, not a different propensity to buy. The recommendation is therefore to investigate the Android checkout before touching product pages, in this order: verify that the `purchase` event on Android is tracked as on iOS (if payment with a certain method does not emit it, the drop is fake); then break the step down by payment method and app version; finally look at session recordings of users who abandon. The funnel says where to look; the why comes from these deep dives and from the tools of [qualitative research](/en/course/analisi-prodotto/ux-research/).
+
+## Time-to-convert and choosing the window
+
+The 7-day window is not a magic number. It must be chosen by looking at how long users actually take to convert. The **time-to-convert** is, for each user who reaches the last step, the difference between the time of the last step and that of the first: $t_K - t_1$. It is read as a distribution, with median and high percentiles, because the mean is dominated by a few very slow users.
+
+The team recomputed the same funnel with different windows:
+
+| Window | Purchases | Overall conversion | Share of purchases at 30 days |
+| :--- | ---: | ---: | ---: |
+| 1 day | 1,250 | 12.5% | 75.8% |
+| 7 days | 1,568 | 15.7% | 95.0% |
+| 30 days | 1,650 | 16.5% | 100% |
+
+The time-to-convert of buyers at 30 days has a median of about 3 hours and a 95th percentile around 7 days: a 7-day window captures 95% of conversions ($1,568 / 1,650 = 95.0\%$) and lets you read a week of data after another seven days. A 30-day window would gain 82 purchases, that is 0.8 points, but would delay every reading by a month. A one-day window, instead, would cut a quarter of the conversions and make the funnel look much worse than it is.
+
+The practical rule: choose the window near the 90th–95th percentile of the time-to-convert, declare it in the chart title and do not change it between one report and the next. Computing the percentiles is immediate in Python starting from the `s4` table of the query:
+
+```python
+import pandas as pd
+
+# funnel: one row per user who entered, with t1 and t4 (NaT if they did not buy within 30 days)
+funnel = pd.read_parquet("funnel_30d.parquet")
+conv = funnel.dropna(subset=["t4"]).copy()
+conv["ttc_hours"] = (conv["t4"] - conv["t1"]).dt.total_seconds() / 3600
+
+percentiles = conv["ttc_hours"].quantile([0.5, 0.75, 0.9, 0.95]).round(1)
+print(percentiles)
+
+# share of 30-day conversions captured by each candidate window
+for days in [1, 3, 7, 14]:
+    share = (conv["ttc_hours"] <= days * 24).mean()
+    print(f"window {days:>2} days: {share:.1%} of conversions")
+```
+
+Time-to-convert also has a diagnostic use. If after a release the conversion stays the same but the median goes from 3 to 9 hours, something has made the path harder: an extra step, slow loading, an email verification. It often shows up in time before it shows up in the rate.
+
+## Segmenting without being fooled by mix
+
+Segmentation is the way a funnel stops describing and starts explaining. The most useful cuts are almost always the same: platform and app version, acquisition channel, country, new versus returning users, device, payment method on the payment step. Two rules avoid the most frequent errors.
+
+The first concerns **when** the segment is fixed. The segment must be read at the first step, not the last. If a user starts on mobile and buys from desktop, assigning them to the purchase segment inflates desktop and empties mobile. In the previous query the platform comes from the `users` table, so it is the signup one: for a fine analysis it is better to read it from the `properties` of the entry event.
+
+The second concerns the **mix effect**. The following week the overall conversion falls from 15.7% to 14.8% and someone talks about a product decline. But iOS and Android convert as before: the composition of traffic has changed, because a campaign brought in more Android users.
+
+| Segment | Week 1: views | Conversion | Week 2: views | Conversion |
+| :--- | ---: | ---: | ---: | ---: |
+| iOS | 5,000 | 19.8% | 4,000 | 19.8% |
+| Android | 5,000 | 11.5% | 6,000 | 11.5% |
+| Total | 10,000 | 15.7% | 10,000 | 14.8% |
+
+The week 2 total is $(4,000 \times 0.198 + 6,000 \times 0.115) / 10,000 = (792 + 690) / 10,000 = 14.8\%$. The drop of 0.9 points is entirely due to mix: no segment got worse. Before declaring a funnel drop, always compare the total with the rates inside the main segments. If the segments are stable and the total falls, the problem is in acquisition, not in the product.
+
+One last check on small segments: with 80 users at checkout, a 50% rate has a 95% confidence interval of about ±11 points ($1.96 \times \sqrt{0.5 \times 0.5 / 80} = 0.11$). A ranking of twenty countries sorted by conversion puts at the top and at the bottom mostly the countries with few users. Always show the sample size next to the rate.
+
+## Mistakes that ruin a funnel
+
+### Steps defined on ambiguous events
+
+The symptom is a step with a strangely high or low conversion that nobody can explain. It happens when an event is emitted in several contexts: `checkout_started` that fires both when opening checkout and when reloading the page, or `purchase` emitted by the client and also by the server. It is avoided by checking in the [tracking plan](/en/course/analisi-prodotto/tracking-plan-event-model/) that each step has a single definition and a single source, and by comparing the funnel's purchase count with that of the payment system: they must differ by a few percentage points, not by tens.
+
+### Window measured from the previous step
+
+The symptom is an overall conversion that grows when intermediate steps are added, which is impossible with a consistent window. It happens because each step restarts the count of days, and a four-step funnel with a 7-day window becomes in practice a 28-day funnel. It is avoided by always measuring the window from `t1`, as in the query, and writing the window in the chart title.
+
+### Optimizing the step with the lowest rate
+
+The symptom is a team that works for months on the step with the worst drop-off and moves revenue little. The lowest rate is not automatically the most valuable step: what counts is the absolute number of lost users multiplied by the probability that, once recovered, they reach the bottom and by the value of what they buy. The worked example shows it: the view-to-cart step has the lowest rate (32%), but one point there is worth 2,205 euros a week, while the Android checkout is worth 7,830 euros.
+
+## Check on funnel cases
+
+1. A three-step funnel reports 5,000 signups, 3,000 completed profiles and 3,200 first purchases. What do you infer about the query and how do you fix it?
+
+<details>
+<summary>Show answer</summary>
+
+The third step has more users than the second, so the query does not respect the order: it counts purchases of users who did not complete the profile, or who completed it after the purchase. It must be rewritten as a cascade, counting the purchase only for those who completed the profile and only if the purchase comes after the completion, within a window measured from signup. With the fix the third step will be at most 3,000.
+
+</details>
+
+2. A funnel with a 14-day window is extracted on November 10 for users who entered between November 1 and 7. The conversion comes out at 9% against the usual 15%. Is it a drop?
+
+<details>
+<summary>Show answer</summary>
+
+You cannot tell. The cohort is still open: whoever entered on November 7 had 3 days out of 14 to convert, and even whoever entered on the 1st had only 9. The rate is underestimated by construction. You have to wait at least until November 21 (November 7 plus 14 days) or compare with previous weeks using the same partial window, for example the conversion within 3 days.
+
+</details>
+
+3. The checkout-to-purchase step is at 60%. A change to the payment form brings it to 66% on 2,000 weekly checkouts with an average basket of 50 euros. How much is the change worth per week?
+
+<details>
+<summary>Show answer</summary>
+
+Purchases go from $2,000 \times 0.60 = 1,200$ to $2,000 \times 0.66 = 1,320$, that is 120 more purchases. The value is $120 \times 50 = 6,000$ euros a week. It is an estimate that assumes the improvement is real: to be sure the change must be validated with an [A/B test](/en/course/analisi-prodotto/product-ab-testing/), not with a before-after comparison.
+
+</details>
+
+4. A funnel's overall conversion goes from 20% to 18%. Desktop stays at 25% and mobile at 15%. What happened and what do you recommend?
+
+<details>
+<summary>Show answer</summary>
+
+It is a mix effect. With stable rates in the two segments, the total falls only if the weight of the segment that converts less grows: you go from about half of the traffic on mobile to 70% on mobile, because $0.3 \times 0.25 + 0.7 \times 0.15 = 0.18$. The product has not got worse. The recommendation is to check which channel brought more mobile traffic and to assess the quality of that traffic, instead of looking for a defect in the funnel.
+
+</details>
