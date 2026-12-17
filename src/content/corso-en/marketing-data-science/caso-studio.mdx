@@ -1,0 +1,311 @@
+---
+enSlug: "case-study-from-churn-model-to-decision"
+translationReviewed: true
+title: "Case study: from the churn model to the decision"
+description: >-
+  End-to-end churn prediction and retention project: time-based features without
+  leakage, out-of-time split, risk-by-value matrix, complete net ROI calculation
+  and production monitoring.
+module: "Module 8: Marketing data science and predictive models"
+order: 19
+category: Lab
+headerImage: /course-headers/marketing-data-science-caso-studio-ginnytech-ad.webp
+headerImageAlt: "Case study: from the churn model to the decision - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "40 min"
+prerequisites:
+  - marketing-data-science/cheat-sheet
+learningObjectives:
+  - Design churn features on time snapshots respecting the causal order between the observation window and the future outcome
+  - Evaluate a Gradient Boosting model on an out-of-time split with PR-AUC and Precision@TopK, linking it to the risk-value matrix
+  - Calculate the net ROI of a retention program considering real precision, holdout save rate, fixed costs and variable costs
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+A multi-brand apparel and accessories e-commerce retailer with `72,000` active customers on an annual basis records a quarterly churn rate of `19%` in the band of customers with at least two historical orders (scenario built with example numbers).
+
+Commercial management wants to activate a proactive retention plan with dedicated phone contact and targeted incentives, but sets two rigid constraints before unlocking the maximum annual budget of `€180,000`: zero use of signals after the prediction date and an arithmetic demonstration that the model-driven intervention produces a net return higher than both random contact and a simple rule based on days since last purchase alone.
+
+> **Key idea:** A churn model creates economic value only when it rigorously respects the timeline in the features, crosses churn probability with the customer's residual margin and verifies its net gain against a permanent control group.
+
+## End-to-end delivery architecture from the warehouse to the CRM
+
+A real data science project applied to marketing does not end inside a notebook with a high `ROC-AUC` value. It ends when the ranked probabilities trigger selective actions in the CRM, preserve an untreated sample to measure the causal gain and feed a monthly surveillance cycle able to flag degradation before the budget goes into loss.
+
+```mermaid
+flowchart LR
+    A["Data Warehouse: orders, sessions, tickets at cutoff t0"] --> B["Feature snapshot without leakage (window t0 - 90d)"]
+    B --> C["Out-of-time temporal split + Gradient Boosting"]
+    C --> D["Calibrated score x residual LTV -> Risk-Value Matrix"]
+    D --> E["90% CRM / Customer Success actions"]
+    D --> F["10% persistent Holdout (no intervention)"]
+    E --> G["Monthly audit: PSI, PR-AUC, save rate and net ROI"]
+    F --> G
+```
+
+The architecture cleanly separates three responsibilities: reproducible historical computation (`snapshots` frozen at precise observation dates), the economic decision engine (`Risk × Value Matrix`, where a high-risk but low-margin customer receives only a near-zero-cost automation while a high-risk, high-value customer receives human attention) and the measurement of the real effect through the permanent `10%` `holdout` group.
+
+## Feature engineering on time snapshots without leakage
+
+The most serious and frequent error in churn projects is aggregating the transactional tables using the entire history up to today and then labeling those who have already cancelled the account or stopped buying. If you include in the calculation variables built after the start of the silence or during the very window you want to predict, the model gets near-perfect scores in the lab but collapses as soon as it hits production data.
+
+To avoid any temporal contamination (`data leakage`), every row of the training dataset must be anchored to a precise `observation_date` ($t_0$). All explanatory variables ($X$) must be computed exclusively with events up to and including $t_0$, for example in the last `30`, `60` or `90` days before the cutoff date.
+
+The target variable ($y = 1$ if the customer places no order, $0$ if they remain active) must instead be observed exclusively in the disjoint future window $(t_0, t_0 + 90\text{ days}]$. This clean separation guarantees that at scoring time in production exactly the same signals used during training exist.
+
+Let's build the four families of signals on snapshots consistent with this constraint, protecting every numerical ratio from division by zero:
+
+```python
+import numpy as np
+import pandas as pd
+
+def build_snapshot_features(
+    customers: pd.DataFrame,
+    orders: pd.DataFrame,
+    sessions: pd.DataFrame,
+    tickets: pd.DataFrame,
+    cutoff_date: pd.Timestamp,
+) -> pd.DataFrame:
+    # Strictly filter all events before or at the cutoff date t0
+    ord_past = orders[orders["order_date"] <= cutoff_date].copy()
+    ses_past = sessions[sessions["session_date"] <= cutoff_date].copy()
+    tkt_past = tickets[tickets["opened_date"] <= cutoff_date].copy()
+
+    t_30 = cutoff_date - pd.Timedelta(days=30)
+    t_60 = cutoff_date - pd.Timedelta(days=60)
+    t_90 = cutoff_date - pd.Timedelta(days=90)
+    t_180 = cutoff_date - pd.Timedelta(days=180)
+
+    # 1. Historical RFM family up to t0
+    rfm = (
+        ord_past.groupby("customer_id")
+        .agg(
+            last_order=("order_date", "max"),
+            orders_90d=("order_id", lambda s: (ord_past.loc[s.index, "order_date"] >= t_90).sum()),
+            margin_180d=("gross_margin", lambda s: s[ord_past.loc[s.index, "order_date"] >= t_180].sum()),
+        )
+        .reset_index()
+    )
+    rfm["recency_days"] = (cutoff_date - rfm["last_order"]).dt.days
+
+    # 2. Usage trend family (last 30 days vs the previous 30 days)
+    ses_30 = ses_past[ses_past["session_date"] >= t_30].groupby("customer_id").size().rename("ses_0_30")
+    ses_30_60 = (
+        ses_past[(ses_past["session_date"] >= t_60) & (ses_past["session_date"] < t_30)]
+        .groupby("customer_id")
+        .size()
+        .rename("ses_30_60")
+    )
+
+    # 3. Friction signals family (recently opened tickets or returns)
+    tkt_60 = (
+        tkt_past[tkt_past["opened_date"] >= t_60]
+        .groupby("customer_id")
+        .agg(tickets_60d=("ticket_id", "count"), delivery_delays=("delay_flag", "sum"))
+        .reset_index()
+    )
+
+    # 4. Merge and ratio computation with protected denominator
+    df = customers[["customer_id", "first_order_date", "estimated_residual_ltv"]].copy()
+    df["tenure_days"] = (cutoff_date - df["first_order_date"]).dt.days.clip(lower=1)
+
+    df = df.merge(rfm, on="customer_id", how="left")
+    df = df.merge(ses_30, on="customer_id", how="left")
+    df = df.merge(ses_30_60, on="customer_id", how="left")
+    df = df.merge(tkt_60, on="customer_id", how="left")
+
+    for col in ["orders_90d", "margin_180d", "ses_0_30", "ses_30_60", "tickets_60d", "delivery_delays"]:
+        df[col] = df[col].fillna(0)
+    df["recency_days"] = df["recency_days"].fillna(df["tenure_days"])
+
+    # Ratio of acceleration or slowdown in visits without division by zero
+    df["visit_trend_ratio"] = df["ses_0_30"] / df["ses_30_60"].clip(lower=1)
+    df["cutoff_date"] = cutoff_date
+    return df
+```
+
+## Training, temporal split and action-oriented metrics
+
+Once you have generated several monthly snapshots (for example `March 31`, `April 30`, `May 31`, `June 30`), you never shuffle rows in a random `train_test_split`. A random split puts the same customer or the same promotional season in both training and test, artificially inflating the metrics. You must instead adopt an **out-of-time split**: you train on the oldest snapshots (for example March–May) and evaluate on the most recent snapshot with already matured labels (for example June).
+
+The choice of metric also follows operational reality. On a churn rate of `19%`, global accuracy alone does not distinguish the truly urgent cases from the stable majority. The metrics that govern the decision are three: `PR-AUC` (sensitive to false positives in the minority class), `ROC-AUC` (overall ordering of probabilities) and above all **Precision@TopK**, that is the percentage of real churners inside the precise subset that the sales team is able to handle each year.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import average_precision_score, roc_auc_score
+import pandas as pd
+
+FEATURES = [
+    "recency_days",
+    "orders_90d",
+    "margin_180d",
+    "tenure_days",
+    "ses_0_30",
+    "visit_trend_ratio",
+    "tickets_60d",
+    "delivery_delays",
+]
+
+def train_and_evaluate_out_of_time(
+    df_panel: pd.DataFrame,
+    train_end: pd.Timestamp,
+    test_cutoff: pd.Timestamp,
+    top_k_capacity: int = 1800,
+) -> tuple[HistGradientBoostingClassifier, dict[str, float]]:
+    train_df = df_panel[df_panel["cutoff_date"] <= train_end]
+    test_df = df_panel[df_panel["cutoff_date"] == test_cutoff].copy()
+
+    model = HistGradientBoostingClassifier(
+        max_depth=4,
+        learning_rate=0.05,
+        max_iter=200,
+        min_samples_leaf=40,
+        random_state=42,
+    )
+    model.fit(train_df[FEATURES], train_df["churn_90d"])
+
+    test_df["churn_prob"] = model.predict_proba(test_df[FEATURES])[:, 1]
+    top_k = test_df.sort_values("churn_prob", ascending=False).head(top_k_capacity)
+
+    metrics = {
+        "roc_auc": round(float(roc_auc_score(test_df["churn_90d"], test_df["churn_prob"])), 4),
+        "pr_auc": round(float(average_precision_score(test_df["churn_90d"], test_df["churn_prob"])), 4),
+        "precision_top_k": round(float(top_k["churn_90d"].mean()), 4),
+    }
+    return model, metrics
+```
+
+## Risk-by-value matrix and channel allocation
+
+Ranking all `72,000` customers by churn probability alone risks wasting the limited time of Customer Success by calling customers who spend `€25` per year while neglecting customers with `€2,400` of residual margin who show a risk of `65%`.
+
+The model output must therefore be crossed with the **expected residual value** (net `LTV` over the next 24 months) in an operating matrix with five clear zones:
+
+| Risk × Value quadrant | Probability and value threshold | Operational playbook | Indicative cost per customer |
+|---|---|---|---|
+| `Critical × VIP` (Priority 1) | Risk `>= 0.60` and top-quartile `LTV` | Customer Success call within 24 hours + tailored offer | `€40` variable (+ fixed team share) |
+| `High × Medium` (Auto-save) | Risk `>= 0.60` and medium `LTV` | Automatic email + push flow with usage content or small bonus | `€2–€5` |
+| `Medium × VIP` (Proactive care) | Risk `0.35–0.59` and top-quartile `LTV` | Account check-in or collection preview with no discounts on margin | `€8` |
+| `Low × VIP` (Loyalty reward) | Risk `< 0.35` and top-quartile `LTV` | VIP recognition and early access, no unrequested discount | `€0–€3` |
+| `Low × Low` (Standard) | Risk `< 0.60` and low `LTV` | Ordinary newsletter communication, no extra action | `€0` |
+
+## Complete economic derivation of the case: from the risk decile to net ROI
+
+Let's now verify with arithmetic precision whether the priority quadrant `Critical × VIP` meets the `€180,000` budget constraint imposed by commercial management on the initial scenario (`72,000` active customers) (example numbers).
+
+Suppose the matrix isolates **`1,800` customers per year** in the `Critical × VIP` quadrant, each with an expected residual net `LTV` of **`€2,400`** over twenty-four months. On the out-of-time test group, the model's real precision in this selection is **`71%`**.
+
+The program involves an annual fixed cost of **`€108,000`** for the dedicated team and integration tooling, plus a variable operating and promotional cost of **`€40`** for each customer contacted. A pilot experiment on a control group measured that the intervention incrementally recovers **`35%`** of the real potential churners contacted.
+
+The first step consists in separating the real potential churners from the false alarms in the list of the `1,800` flagged. Applying the precision of `71%`, the real potential churners are $1,800 \times 0.71 = 1,278$ customers, while the remaining $1,800 - 1,278 = 522$ customers are false positives who would have stayed active anyway without any phone call. A naive analysis that treated all `1,800` customers as certain churners would overestimate the savable audience by `40.8%`.
+
+In the second step we compute how many customers are actually saved thanks to the team's work. Applying the incremental save rate of `35%` measured in the pilot to the `1,278` real potential churners alone we get $1,278 \times 0.35 = 447.3$, which we prudently round down to **`447` customers saved** in a year.
+
+In the third step we compare the preserved economic value with the total costs incurred on the whole selection. The `LTV` margin preserved by the `447` retained customers amounts to $447 \times 2,400 = €1,072,800$. On the cost side, instead, the variable cost of `€40` is paid on all `1,800` customers called — including the `522` false positives — for a variable spend of $1,800 \times 40 = €72,000$. Adding the fixed cost of `€108,000`, the total annual investment is $108,000 + 72,000 = €180,000$, exactly within the maximum cap approved by management.
+
+In the fourth step we derive the net gain and the return on investment (`ROI`). Subtracting the total investment from the preserved margin we obtain an annual net benefit of $1,072,800 - 180,000 = +€892,800$, equivalent to a net `ROI` of $892,800 / 180,000 = 4.96\text{x}$, that is **`+496%`**.
+
+We conclude with a robustness check under severe drift to set the automatic stop threshold. If a change in traffic channels made precision fall from `71%` to `40%`, the real churners intercepted would drop to `720`, customers saved to `252` and margin saved to `€604,800` (`+€424,800` net). Falling instead below `11.9%` precision (`214` real churners, `75` saved, `€180,000` of margin saved), the program would hit zero break-even and then go into loss: this number becomes the operating floor written into the monthly monitoring.
+
+## Daily activation, Reverse ETL, holdout and production monitoring
+
+The final step connects the model to the daily CRM, making sure the control group is never lost. Every day the scoring job generates the analytical table `mrt_activation__customer_health`, deterministically assigns `10%` of each quadrant to the `holdout` group through a stable hash on the customer identifier and writes only the remaining `90%` into the CRM's active lists.
+
+```python
+import hashlib
+
+def assign_group_and_action(customer_id: str, churn_prob: float, residual_ltv: float, vip_threshold: float = 1500.0) -> dict[str, str]:
+    # Deterministic and permanent assignment to the 10% holdout
+    digest = hashlib.sha256(customer_id.encode("utf-8")).hexdigest()
+    bucket = int(digest[:8], 16) % 100
+    is_holdout = bucket < 10
+
+    if churn_prob >= 0.60 and residual_ltv >= vip_threshold:
+        quadrant = "CRITICAL_VIP"
+        base_action = "CS_CALL_24H"
+    elif churn_prob >= 0.60:
+        quadrant = "HIGH_MEDIUM"
+        base_action = "AUTO_EMAIL_BONUS"
+    elif churn_prob >= 0.35 and residual_ltv >= vip_threshold:
+        quadrant = "MEDIUM_VIP"
+        base_action = "ACCOUNT_CHECKIN"
+    elif residual_ltv >= vip_threshold:
+        quadrant = "LOW_VIP"
+        base_action = "LOYALTY_REWARD"
+    else:
+        quadrant = "LOW_STANDARD"
+        base_action = "NONE"
+
+    return {
+        "customer_id": customer_id,
+        "quadrant": quadrant,
+        "activated_channel": "HOLDOUT_CONTROL" if is_holdout else base_action,
+    }
+
+print(assign_group_and_action("cust_90421", churn_prob=0.74, residual_ltv=2400.0))
+```
+
+The discipline of selective intervention on the installed base had a well-known global confirmation in the Netflix case of the first quarter of 2022: after years of continuous growth, the company reported its first net loss of `200,000` subscribers in the quarter, pushing management to reorient priorities toward direct measures to hold existing users (such as cracking down on unpaid password sharing and introducing a cheaper plan supported by advertising).
+
+On the analytical level, the principle remains identical at any scale: when growth by acquisition slows or the exit rate rises, retaining the segments with high recoverable value becomes the lever with the highest marginal return in the whole marketing budget.
+
+## Critical errors in end-to-end churn projects
+
+### Random split instead of the out-of-time temporal split
+
+Using a random `train_test_split` on monthly snapshots mixes the same commercial month between training and verification. If in May there was an extraordinary promotion or a logistics disruption that altered all orders, the model memorizes the signature of that period in the test data and overestimates `PR-AUC` and `Precision@TopK` by 10–15 percentage points compared with what then happens in production in June or July.
+
+Always run the validation on a later period temporally separated from training.
+
+### Confusing churn probability with the economic value of the intervention
+
+Calling or offering discounts to customers with the highest probability in absolute terms often leads to concentrating resources on users already almost lost for months or on very-low-margin customers who do not repay the cost of the phone call.
+
+Order the intervention by crossing probability, residual `LTV` value and estimated susceptibility to the action: some high-risk customers should be allowed to leave gracefully rather than subsidized at a loss.
+
+### Switching off the holdout group after the first week of production
+
+The sales team often asks to remove the `10%` control group "so as not to lose sales on those customers". By doing so, after two months nobody knows anymore whether the drop in churn depends on the Customer Success calls or on a seasonality change, and the future dataset is contaminated by the interventions themselves, making it impossible to retrain the model reliably.
+
+Always keep a stable `holdout` and show the quarterly economic balance computed directly on the difference against that control.
+
+## Final review before delivery to the decision maker
+
+1. In the function `build_snapshot_features`, why do we filter orders, sessions and tickets by imposing `date <= cutoff_date` before any aggregation instead of filtering only at the end on the already merged table?
+
+<details>
+<summary>Show answer</summary>
+
+Because aggregating before the cutoff would include inside averages, counts and maximum dates also events that happened after `cutoff_date` (in the future target window). That `data leakage` would make the model look far more precise in testing than it really is on launch day in production, when future events do not exist yet.
+
+</details>
+
+2. In our income statement, the variable cost of `€40` was multiplied by all `1,800` flagged customers, while the saving of `€2,400` applied only to `447` customers. Why is this asymmetry correct?
+
+<details>
+<summary>Show answer</summary>
+
+Because at the time of contact the team does not know in advance which of the `1,800` customers is a real churner (`1,278`) or who will really agree to stay (`447`): it therefore bears the operating cost of `€40` on the whole selected list (`€72,000`). Conversely, the incremental economic benefit arises only from the `447` customers who would have left without intervention and instead remain active generating the `€2,400` of residual `LTV`.
+
+</details>
+
+3. What happens to the project if by mistake the retention program starts phoning customers in the `Low × Low` quadrant as well as `Critical × VIP` without raising the fixed budget?
+
+<details>
+<summary>Show answer</summary>
+
+The real precision and the average `LTV` of the treated population collapse quickly, while the variable costs of `€40` keep growing linearly for every customer contacted. In many cases, on customers with low `LTV` and low exit probability, the operating cost plus any incentive exceeds the savable margin and destroys part of the positive `ROI` generated on the `Critical × VIP` segment.
+
+</details>
+
+4. What is the minimum `Precision@1800` threshold below which the whole `€180,000` program of the case study stops generating net profit, assuming `LTV = €2,400` and a save rate of `35%` unchanged?
+
+<details>
+<summary>Show answer</summary>
+
+The saved margin must cover exactly the `€180,000` of total investment. Dividing `€180,000` by `€2,400` you need at least `75` customers saved; since `35%` of real churners are saved, you need $75 / 0.35 \approx 214.3$ real churners out of the `1,800` contacted, that is a minimum precision of $214.3 / 1,800 \approx 11.9\%$. This value is the safety floor to monitor monthly to trigger the automatic stop.
+
+</details>
