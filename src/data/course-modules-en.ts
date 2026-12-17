@@ -69,4 +69,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Evidence, explanation, counterfactuals, misspecification, measurement theory, Goodhart, ethics and the critical reading of experiments and dashboards.',
   },
+  'marketing-data-science': {
+    title: 'Marketing data science and predictive models',
+    description:
+      'Introduces business-useful models, distinguishing prediction, causation, scenario planning and model risk.',
+    seoTitle: 'Marketing data science and predictive models | GinnyTech',
+    seoDescription:
+      'Forecasting, uplift, churn propensity, bandits, Bayesian updating and model evaluation for more mature marketing decisions.',
+  },
 };
