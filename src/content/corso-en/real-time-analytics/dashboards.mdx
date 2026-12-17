@@ -1,0 +1,465 @@
+---
+enSlug: "dashboards"
+translationReviewed: true
+title: Real-time dashboards and operational monitoring
+description: >-
+  Design operational panels on ClickHouse that read a retry-proof per-minute rollup, hide the open minute, show data freshness and compare every metric with the same hour seven days earlier.
+module: "Module 12: Real-time analytics with ClickHouse"
+order: 10
+category: Technical
+headerImage: /course-headers/real-time-analytics-dashboards-ginnytech-ad.webp
+headerImageAlt: "Real-time dashboards and operational monitoring - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 45 min
+prerequisites:
+  - real-time-analytics/funzioni-e-aggregazioni
+  - real-time-analytics/materialized-views
+learningObjectives:
+  - Compute the query load of a dashboard with auto-refresh and compare the rows and bytes read from the raw table and from three per-minute rollups
+  - Write the query of a panel that excludes the open minute, shows freshness and compares with the 7-day baseline
+  - Tell an operational dashboard from an analytical one and tie every threshold to an owner and a runbook
+formato: "didattica-v2"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-29
+---
+
+During a Black Friday a control-room dashboard has sixteen panels that refresh every five seconds, querying the raw events table in ClickHouse directly. Forty operators keep the page open in their own browsers. The nodes hit 100% CPU, ingestion from Kafka slows down and the payments chart shows the last minute almost every time below the others, like a false collapse in sales. It is a constructed scenario, with sample numbers: the cause is not customer traffic, it is how the dashboard was designed.
+
+> **Key idea:** a real-time dashboard is operational only if it reads per-minute pre-aggregated tables, hides the bucket still open, shows the data delay and compares every number with the same hour seven days earlier.
+
+> **Exam objectives covered:** none, context lesson
+
+## Forty open browsers and the false collapse of the last minute
+
+The shop receives 1,200 payment attempts per minute at peak and wants to watch the decline rate per gateway, the external service that authorizes the card. The team builds sixteen panels with a 5-second refresh, each with a `SELECT` on the raw table over the last 24 hours.
+
+The load is computed in three lines. Each browser fires 16 / 5 = 3.2 queries per second. With 40 browsers that is 3.2 × 40 = 128 queries per second. If traffic stayed at peak for 24 hours, each query would have to read 24 × 60 × 1,200 = 1,728,000 rows, so the cluster would read 128 × 1,728,000 = 221,184,000 rows per second, just to keep a monitor up to date.
+
+The second failure is visual. The chart groups by minute up to `now()`. When an executive looks at the screen at second 12 of the current minute, the last point contains 12 seconds of attempts instead of 60, that is 20% of the normal value: the line falls by 80% and looks like a site outage.
+
+The third failure is one of meaning. A red counter says "42 payments declined in the last minute". Out of 1,200 attempts that is 42 / 1,200 = 3.5%, but nobody knows whether it is normal for a Friday at 11:00 or an anomaly compared with the week before.
+
+## Rollup, open minute, baseline
+
+Three mechanisms fix the three failures.
+
+The first separates the stream from the panels' queries with a rollup table, that is a table that holds aggregates per minute and gateway, filled by a [materialized view](/en/course/real-time-analytics/materialized-views/) at every insert. The panel always asks for the same groupings, so they are prepared at ingestion. With two gateways and a fully merged rollup, a day goes from 1,728,000 raw rows to 1,440 × 2 = 2,880 rows, a ratio of 600 to 1. The load of the previous paragraph drops to 128 × 2,880 = 368,640 rows per second.
+
+The second excludes the open bucket. The current minute is incomplete by definition, so the series stops at `minute < toStartOfMinute(now())`. A separate indicator shows freshness, that is how many seconds have passed since the last event received. A growing delay says one thing only: no data is arriving. Checkout may be stopped, producing no events, or the Kafka connector may not be delivering them, and the timestamp of the last event is identical in both cases. To tell them apart you need a signal independent of the payment events: the consumer lag on the topic, a heartbeat event that checkout sends even without sales, or the producer's counters. If the consumer lag grows, or the producer keeps counting while the table is stalled, you call the data platform; if heartbeat and producer are silent too, the checkout shift; with no signal at all, both.
+
+The third anchors the number to a baseline, a reference value: the same hour seven days earlier, which absorbs the day-of-week effect. Every threshold has an owner and an action, for example "if a gateway's decline rate exceeds 8% for 3 minutes, the checkout shift moves traffic to the other one".
+
+```mermaid
+flowchart LR
+    A["Payment events (Kafka)"] --> B["Raw table"]
+    B --> C["Materialized view"]
+    C --> D["Rollup per minute and gateway"]
+    D --> E["Panels (refresh 10-30 s)"]
+    B -. "ad hoc analysis only" .-> F["Exploratory queries"]
+```
+
+## The scenario locally
+
+To touch the numbers, the following block builds the scenario in chDB, the in-process ClickHouse engine for Python. It generates eight days of history with 40 attempts per minute, 20 per gateway, to keep the table small. Under normal conditions each gateway declines 1 attempt in 20, that is 5%. In the last 10 closed minutes `gateway_b` declines 7 out of 20, 35%. The instant "now" is fixed at 11:00:12 UTC on Friday 27 November 2026, so every run gives the same numbers; in production `now()` takes its place. The 11:00 minute is therefore open and has received 8 events out of 40.
+
+```sql
+CREATE DATABASE lab;
+
+CREATE TABLE lab.payment_events
+(
+    attempt_id UInt64,
+    occurred_at DateTime('UTC'),
+    ingested_at DateTime('UTC'),
+    gateway LowCardinality(String),
+    outcome LowCardinality(String)
+)
+ENGINE = MergeTree
+ORDER BY occurred_at;
+
+CREATE TABLE lab.agg_payments_1m
+(
+    minute DateTime('UTC'),
+    gateway LowCardinality(String),
+    attempts_state AggregateFunction(uniqExact, UInt64),
+    declined_state AggregateFunction(uniqExactIf, UInt64, UInt8),
+    last_ingest_state AggregateFunction(max, DateTime('UTC'))
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (minute, gateway);
+
+CREATE MATERIALIZED VIEW lab.agg_payments_1m_mv TO lab.agg_payments_1m AS
+SELECT
+    toStartOfMinute(occurred_at) AS minute,
+    gateway,
+    uniqExactState(attempt_id) AS attempts_state,
+    uniqExactIfState(attempt_id, outcome = 'declined') AS declined_state,
+    maxState(ingested_at) AS last_ingest_state
+FROM lab.payment_events
+GROUP BY minute, gateway;
+
+-- k = how many minutes before 11:00; pos = position within the minute (0-39).
+-- Even positions: gateway_a. Odd: gateway_b. j = index of the attempt within the gateway.
+INSERT INTO lab.payment_events
+SELECT
+    number AS attempt_id,
+    toDateTime('2026-11-27 11:00:00', 'UTC') - toIntervalMinute(k) + toIntervalSecond(intDiv(pos * 3, 2)) AS occurred_at,
+    occurred_at + toIntervalSecond(2) AS ingested_at,
+    if(pos % 2 = 0, 'gateway_a', 'gateway_b') AS gateway,
+    if(j < if(gateway = 'gateway_b' AND k BETWEEN 1 AND 10, 7, 1), 'declined', 'ok') AS outcome
+FROM
+(
+    SELECT number, intDiv(number, 40) AS k, number % 40 AS pos, intDiv(pos, 2) AS j
+    FROM numbers(8 * 1440 * 40)
+)
+WHERE k > 0 OR pos < 8;
+
+-- Forced merge only to count the rollup's rows once merges are complete.
+OPTIMIZE TABLE lab.agg_payments_1m FINAL;
+
+SELECT
+    (SELECT count() FROM lab.payment_events) AS raw_rows,
+    (SELECT count() FROM lab.agg_payments_1m) AS rollup_rows;
+```
+
+The raw rows are 460,768 and those of the rollup 23,040. Eight days are 8 × 1,440 = 11,520 minutes, which for 2 gateways make the 23,040 rollup rows; the raw ones are 11,520 × 40 = 460,800 minus the 32 missing from the open minute. The ratio is about 20 to 1, that is the 40 attempts per minute divided between the two rows. With 1,200 attempts per minute it would be 600 to 1.
+
+The choice of state columns deserves an explanation. An incremental view processes every block that enters the source, copies of retries included, and does not know whether an event has already arrived. With `countState` and `sumState` a resent message would count twice. The states `uniqExactState` and `uniqExactIfState` on the attempt identifier do not change if the same identifier passes again, the rule already seen in the lesson on [streaming](/en/course/real-time-analytics/stream-processing-fundamentals/). Insert deduplication is not enough: it recognizes an identical block, or one with the same token, only when its window is active, and on a non-replicated `MergeTree` by default it is not ([ingestion patterns](/en/course/real-time-analytics/ingestion-patterns/)).
+
+The proof: the 40 events of 10:55 arrive a second time, with a later arrival time.
+
+```sql
+-- Retry: the same attempts, with a new arrival time.
+INSERT INTO lab.payment_events
+SELECT attempt_id, occurred_at, ingested_at + toIntervalSecond(5), gateway, outcome
+FROM lab.payment_events
+WHERE occurred_at >= '2026-11-27 10:55:00' AND occurred_at < '2026-11-27 10:56:00'
+SETTINGS async_insert = 0;
+
+SELECT
+    (SELECT count() FROM lab.payment_events
+     WHERE occurred_at >= '2026-11-27 10:55:00' AND occurred_at < '2026-11-27 10:56:00') AS raw_rows,
+    uniqExactMerge(attempts_state) AS rollup_attempts,
+    uniqExactIfMerge(declined_state) AS rollup_declined
+FROM lab.agg_payments_1m
+WHERE minute = '2026-11-27 10:55:00';
+```
+
+The raw table now has 80 rows for that minute, the rollup keeps counting 40 attempts and 8 declines. The price is the size of the state: `uniqExactState` keeps the identifiers, so it takes space in proportion to the distinct events and not to the number of rollup rows ([uniqExact](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqExact)). If duplicates are removed upstream, before the insert, and this is guaranteed, `countState` and `sumState` are much lighter. `uniqState` is a middle way: it estimates instead of counting, with a sample of limited size ([uniq versus uniqExact](/en/course/real-time-analytics/functions-and-aggregations/#uniq-versus-uniqexact-how-wrong-the-estimate-is)).
+
+The decline rate is never stored as a percentage, because percentages do not add up: you keep numerator and denominator and divide only at read.
+
+## The same panel on the raw table and on the rollup
+
+The badly designed panel queries the raw table, includes the open minute and counts rows. The one below asks the same question of the rollup. The two queries use `max_threads = 1` to make the rows read repeatable.
+
+```sql
+-- The badly built panel: raw table, 24 hours, open minute included.
+WITH toDateTime('2026-11-27 11:00:12', 'UTC') AS as_of
+SELECT toStartOfMinute(occurred_at) AS minute, count() AS attempts
+FROM lab.payment_events
+WHERE occurred_at >= as_of - INTERVAL 24 HOUR AND occurred_at <= as_of
+GROUP BY minute
+ORDER BY minute DESC
+LIMIT 3
+SETTINGS max_threads = 1;
+
+-- The same question on the rollup, closed minutes only.
+WITH toDateTime('2026-11-27 11:00:12', 'UTC') AS as_of
+SELECT minute, uniqExactMerge(attempts_state) AS attempts
+FROM lab.agg_payments_1m
+WHERE minute >= toStartOfMinute(as_of) - INTERVAL 24 HOUR AND minute < toStartOfMinute(as_of)
+GROUP BY minute
+ORDER BY minute DESC
+LIMIT 3
+SETTINGS max_threads = 1;
+```
+
+The first query returns 8 attempts for 11:00 and 40 for 10:59 and 10:58: it is the cliff collapse, 8 / 40 = 20% of the normal value. The second shows 40, 40, 40. The rows read are 59,400 on the raw table and 6,656 on the rollup, about 9 times fewer. The theoretical count would say 20 times (57,600 raw rows against 2,880), but ClickHouse reads whole granules, of 8,192 rows at most, and on such a small rollup the rounding weighs a lot.
+
+The bytes tell another story: 237,600 on the raw one and 1,304,576 on the rollup, 5.5 times more. The raw query reads a single four-byte column per row, the rollup reads states that contain identifiers. To understand how much of the cost depends on the type of state, the following block fills two more rollups from the same table, one with `uniqState` and one with `countState`, and adds the honest comparison on the raw table: the one that deduplicates with `uniqExact`.
+
+```sql
+CREATE TABLE lab.agg_estimates_1m
+(
+    minute DateTime('UTC'),
+    gateway LowCardinality(String),
+    attempts_state AggregateFunction(uniq, UInt64)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (minute, gateway);
+
+CREATE TABLE lab.agg_counts_1m
+(
+    minute DateTime('UTC'),
+    gateway LowCardinality(String),
+    attempts_state AggregateFunction(count)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (minute, gateway);
+
+INSERT INTO lab.agg_estimates_1m
+SELECT toStartOfMinute(occurred_at) AS minute, gateway, uniqState(attempt_id)
+FROM lab.payment_events GROUP BY minute, gateway;
+
+INSERT INTO lab.agg_counts_1m
+SELECT toStartOfMinute(occurred_at) AS minute, gateway, countState()
+FROM lab.payment_events GROUP BY minute, gateway;
+
+OPTIMIZE TABLE lab.agg_estimates_1m FINAL;
+OPTIMIZE TABLE lab.agg_counts_1m FINAL;
+
+-- Raw table deduplicated at read.
+SELECT toStartOfMinute(occurred_at) AS minute, uniqExact(attempt_id) AS attempts
+FROM lab.payment_events
+WHERE occurred_at >= '2026-11-26 11:00:00' AND occurred_at < '2026-11-27 11:00:00'
+GROUP BY minute ORDER BY minute DESC LIMIT 3
+SETTINGS max_threads = 1;
+
+-- The same 24 hours from the two alternative rollups.
+SELECT minute, uniqMerge(attempts_state) AS attempts
+FROM lab.agg_estimates_1m
+WHERE minute >= '2026-11-26 11:00:00' AND minute < '2026-11-27 11:00:00'
+GROUP BY minute ORDER BY minute DESC LIMIT 3
+SETTINGS max_threads = 1;
+
+SELECT minute, countMerge(attempts_state) AS attempts
+FROM lab.agg_counts_1m
+WHERE minute >= '2026-11-26 11:00:00' AND minute < '2026-11-27 11:00:00'
+GROUP BY minute ORDER BY minute DESC LIMIT 3
+SETTINGS max_threads = 1;
+
+-- The minute with the retry, read from the two rollups.
+SELECT
+    (SELECT uniqMerge(attempts_state) FROM lab.agg_estimates_1m WHERE minute = '2026-11-27 10:55:00') AS with_uniq,
+    (SELECT countMerge(attempts_state) FROM lab.agg_counts_1m WHERE minute = '2026-11-27 10:55:00') AS with_count;
+```
+
+| Series source (24 hours) | Rows read | Bytes read | Survives retries |
+|---|---:|---:|---|
+| Raw, `count()` (open minute included) | 59,400 | 237,600 | no |
+| Raw, `uniqExact` | 59,400 | 712,800 | yes |
+| Rollup, `uniqExactState` | 6,656 | 1,304,576 | yes |
+| Rollup, `uniqState` | 6,656 | 718,848 | yes, estimate |
+| Rollup, `countState` | 6,656 | 133,120 | no |
+
+On the last closed minutes the three new queries answer 40, but on the retry minute `uniq` says 40 and `count` says 80. The rollup always reduces the rows to group, but the bytes depend on the chosen state: `countState` reads a tenth of `uniqExactState` (133,120 / 1,304,576), and precisely for this reason it cannot know whether an event has already passed. With 1,200 attempts per minute each exact state would hold about 600 identifiers instead of 20, and the gap in bytes read between the rollup with `uniqExactState` and the one with `countState` would grow. The decision is therefore where to deduplicate: upstream, if you can guarantee it, and the rollup stays made of light counts; in the rollup, if you cannot, accepting the weight. A third road is to consolidate into plain numbers the minutes already outside the retry window, with a [refreshable view](/en/course/real-time-analytics/materialized-views/) or a scheduled job. Bytes and rows read are not times: before choosing, measure query duration on a service with your volume.
+
+## Three mistakes in panel design
+
+### Pointing the auto-refresh at the raw table
+
+**Symptom:** CPU at 100% when the control room opens the page, ingestion slowing down, queries queuing up.
+
+**Why it happens:** the panels always ask for the same groupings, but each browser recomputes them from the raw data. With the numbers of the first paragraph that is about 221 million rows per second to group against 369 thousand. It seems reasonable because in testing, with a single browser, the query answers instantly.
+
+**How to fix it:** panels only on the rollup, with the lightest state your pipeline allows, and the raw table reserved for manual analysis.
+
+### Including the minute still in progress
+
+**Symptom:** the last point of the chart collapses at the start of each minute and climbs back afterwards.
+
+**Why it happens:** the filter ends at `now()` and the bucket contains only the seconds elapsed. It seems harmless because the data is "as fresh as possible".
+
+**How to fix it:** stop the series at the last closed minute and show freshness separately. If events arrive with several seconds of delay, even the minute just closed is incomplete: exclude it or flag it as provisional, with the same reasoning as the watermark seen in [streaming](/en/course/real-time-analytics/stream-processing-fundamentals/).
+
+### Absolute counters without denominator or freshness
+
+**Symptom:** teams reacting to normal numbers or ignoring an outage.
+
+**Why it happens:** 18 declines out of 20 attempts at three in the morning are 90% and an incident. 18 declines out of 2,000 payments on Black Friday are 0.9% and routine. And "0 errors" does not say whether the flow has been stopped for twenty minutes.
+
+**How to fix it:** show rate, baseline and seconds since the last event next to the number.
+
+## Panel query on a rollup with a seven-day baseline
+
+The criteria, in priority order:
+
+1. Feed dashboards with frequent refresh (5 to 30 seconds) only from per-minute rollups, and forbid direct queries on the raw table.
+2. Stop charts at the last closed bucket and show freshness in a dedicated indicator.
+3. Place next to the current metric the value of the same window seven days earlier, with percentage rate and deviation.
+4. Limit the operational dashboard to 5-7 panels and write in each one the threshold, the responsible team and the link to the runbook.
+
+The main panel's query compares the last 10 closed minutes with the same minutes seven days earlier, gateway by gateway. The time filter takes both windows together and the `-If` combinator separates them in the aggregation.
+
+```sql
+WITH
+    toStartOfMinute(toDateTime('2026-11-27 11:00:12', 'UTC')) AS end_ts,
+    end_ts - INTERVAL 10 MINUTE AS start_ts
+SELECT
+    gateway,
+    uniqExactMergeIf(attempts_state, minute >= start_ts) AS attempts_today,
+    round(uniqExactIfMergeIf(declined_state, minute >= start_ts) * 100 / nullIf(attempts_today, 0), 1) AS decline_today_pct,
+    uniqExactMergeIf(attempts_state, minute < start_ts) AS attempts_7d,
+    round(uniqExactIfMergeIf(declined_state, minute < start_ts) * 100 / nullIf(attempts_7d, 0), 1) AS decline_7d_pct,
+    round(decline_today_pct - decline_7d_pct, 1) AS gap_points
+FROM lab.agg_payments_1m
+WHERE (minute >= start_ts AND minute < end_ts)
+   OR (minute >= start_ts - INTERVAL 7 DAY AND minute < end_ts - INTERVAL 7 DAY)
+GROUP BY gateway
+ORDER BY gateway;
+```
+
+On 200 attempts per gateway, `gateway_a` stays at 5% as a week before. `gateway_b` is at 35% against the 5% of the baseline: the gap is 35 - 5 = 30 percentage points. A panel on the total alone would have shown (10 + 70) / 400 = 20%, a number that signals the problem but does not say which service to exclude. That is why the gateway is in the rollup's key. The `nullIf` avoids division by zero in a window with no traffic.
+
+The alarm rule looks at the three most recent closed minutes and requires all of them to exceed the threshold, so a single unlucky minute wakes nobody.
+
+```sql
+-- Gateways above 8% declines in each of the last 3 closed minutes.
+WITH toStartOfMinute(toDateTime('2026-11-27 11:00:12', 'UTC')) AS end_ts
+SELECT
+    gateway,
+    countIf(decline_pct > 8) AS minutes_above_threshold,
+    round(min(decline_pct), 1) AS min_pct
+FROM
+(
+    SELECT
+        gateway,
+        minute,
+        uniqExactIfMerge(declined_state) * 100 / uniqExactMerge(attempts_state) AS decline_pct
+    FROM lab.agg_payments_1m
+    WHERE minute >= end_ts - INTERVAL 3 MINUTE AND minute < end_ts
+    GROUP BY gateway, minute
+)
+GROUP BY gateway
+HAVING minutes_above_threshold = 3;
+```
+
+Only `gateway_b` comes out, with three minutes out of three and a minimum of 35%. Thresholds that adapt to the hour and the segment are the subject of the lesson on [anomaly detection](/en/course/real-time-analytics/anomaly-detection/).
+
+Freshness remains, which is computed on the absolutely most recent ingestion and not row by row. The first query below measures it twice: at the scenario's instant and three minutes later, imagining a stopped connector that brought nothing more. The second draws the series as it would be seen at 11:03:12.
+
+```sql
+-- Seconds since the last ingest, at 11:00:12 and at 11:03:12.
+SELECT
+    dateDiff('second', maxMerge(last_ingest_state), toDateTime('2026-11-27 11:00:12', 'UTC')) AS delay_at_11_00_12,
+    dateDiff('second', maxMerge(last_ingest_state), toDateTime('2026-11-27 11:03:12', 'UTC')) AS delay_at_11_03_12
+FROM lab.agg_payments_1m
+WHERE minute >= '2026-11-27 10:00:00';
+
+-- The series seen at 11:03:12, with minutes without rows filled with zero.
+SELECT minute, uniqExactMerge(attempts_state) AS attempts
+FROM lab.agg_payments_1m
+WHERE minute >= '2026-11-27 10:58:00' AND minute < '2026-11-27 11:03:00'
+GROUP BY minute
+ORDER BY minute WITH FILL
+    FROM toDateTime('2026-11-27 10:58:00', 'UTC')
+    TO toDateTime('2026-11-27 11:03:00', 'UTC')
+    STEP INTERVAL 1 MINUTE;
+```
+
+The delay goes from 0 to 180 seconds. The series shows 40, 40, 8, 0, 0: the rollup has no rows for 11:01 and 11:02, and without `WITH FILL` the chart would stop at 11:00 without signaling anything. How `FROM`, `TO` and `STEP` work is in the section on [GROUP BY on time intervals](/en/course/real-time-analytics/functions-and-aggregations/#group-by-on-time-intervals-with-with-fill). The 11:00 minute, now closed, is worth 8 out of 40: freshness says nothing has arrived since, so those numbers must not be read as a normal drop in sales, but it does not say where the chain broke. The alert must be routed with a second signal. If the consumer lag grows, or the producer's counters keep rising while the table is stalled, it is the data platform team's job. If the producer and the checkout heartbeat are silent too, it is the checkout shift's. With none of these signals the alert goes to both.
+
+The panel definition keeps metrics, thresholds and owners together. The format is an example, not that of a specific tool.
+
+```yaml
+# Operational panel definition (example format).
+dashboard: payments-operations
+refresh: 15s
+source: lab.agg_payments_1m
+panels:
+  - name: decline-rate-per-gateway
+    metric: declined / attempts
+    window: last 10 closed minutes
+    baseline: same window, 7 days earlier
+    threshold: "> 8% for 3 minutes on one gateway"
+    owner: checkout-shift
+    runbook: runbook/payments-move-gateway-traffic
+  - name: freshness
+    metric: seconds since last ingest
+    threshold: "> 30 s without incoming data"
+    route_with: [consumer_lag, checkout_heartbeat, producer_counters]
+    owner: data-platform if lag grows, checkout-shift if the producer goes silent
+    runbook: runbook/no-incoming-data
+```
+
+## Fifty viewers and the query cache
+
+The rollup reduces the work of each query, but the number of queries stays the same. When fifty people look at the same panel, the requests can be identical, and ClickHouse's [query cache](https://clickhouse.com/docs/concepts/features/performance/caches/query-cache) answers with the result already computed. It is turned on with `use_query_cache`, and each entry expires after `query_cache_ttl` seconds, 60 by default: for a 15-second refresh a lower value is needed. The cache is explicitly non-transactional, that is until expiry it can return an old number.
+
+There is a trap. Results of queries with non-deterministic functions, among them `now()`, are not cached, and the setting `query_cache_nondeterministic_function_handling` is `throw` by default: the query fails with an error ([query cache settings](https://clickhouse.com/docs/reference/settings/session-settings/query-cache)). chDB, in the version used here, instead runs `SELECT now()` with the cache on without errors, so this behavior must be verified on a server. The remedy is to have the application compute the window limits, rounded to the minute, and insert them as constants: browsers using the same user send the same text for the whole minute.
+
+```sql
+-- Limits computed by the application: same text for everyone, so the same cache entry.
+SELECT gateway, uniqExactMerge(attempts_state) AS attempts
+FROM lab.agg_payments_1m
+WHERE minute >= '2026-11-27 10:50:00' AND minute < '2026-11-27 11:00:00'
+GROUP BY gateway
+ORDER BY gateway
+SETTINGS use_query_cache = true, query_cache_ttl = 10;
+```
+
+Each gateway has 200 attempts in the window. Cache entries are not shared between different users by default, for security reasons: if each viewer logs in with their own database user, the benefit shrinks a lot.
+
+## Operational or analytical
+
+A single hybrid dashboard serves neither those handling the emergency nor those analyzing trends. The criterion: **build an operational dashboard on ClickHouse (refresh from 10 to 30 seconds, few panels on per-minute rollups, thresholds and runbooks) for those who must intervene within five minutes, and an analytical dashboard on modeled tables (hourly or daily updates, filters by category, cohort and campaign) for product, marketing and management.**
+
+| Characteristic | Operational | Analytical |
+|---|---|---|
+| Who uses it | On-call shift | Product, marketing, management |
+| Refresh | 10-30 seconds | Hourly or daily |
+| Source | Per-minute rollup | Modeled tables |
+| Filters | Almost none | Many (region, campaign, cohort) |
+| Question | Do I need to act now? | What changed and why? |
+
+The common confusion is adding twenty filters to a seconds-level dashboard, or a 10-second refresh to a monthly report. The first case produces a cockpit nobody can use during an incident, the second continuously recomputes metrics that change once a day. A useful indicator for judging the result is the 99th percentile of the panels' query execution time under concurrent load, compared with a target chosen by the team, for example 200 milliseconds.
+
+## Check before publishing a panel
+
+1. A dashboard with 25 open browsers and 12 panels refreshing every 10 seconds reads 24 hours of a raw table that receives 600 rows per minute. How many rows per second does the cluster scan, and how many with a per-minute rollup for two gateways?
+
+<details>
+<summary>Show answer</summary>
+
+Queries per second are 25 × 12 / 10 = 30. The raw 24 hours are 600 × 1,440 = 864,000 rows, so 30 × 864,000 = 25,920,000 rows per second. The rollup has 1,440 × 2 = 2,880 rows per day, so 86,400 rows per second, 300 times fewer. The calculation ignores rounding to granules and rows not yet merged.
+
+</details>
+
+2. At 10:05:12 the chart grouped by minute up to `now()` shows the last point at 24 orders, while the previous minutes have about 120. Is it an incident?
+
+<details>
+<summary>Show answer</summary>
+
+No. The open minute has 12 seconds out of 60, so you expect about 120 × 12 / 60 = 24. The filter must stop at `minute < toStartOfMinute(now())`.
+
+</details>
+
+3. On this page's rollup, which query returns for each gateway attempts and decline rate at 15-minute intervals between 10:30 and 11:00?
+
+<details>
+<summary>Show answer</summary>
+
+You group on the interval and merge the states with the `-Merge` functions, which stay correct even across several minutes. Four rows come out of 300 attempts each. In the 10:45 interval `gateway_b` is at 25%, because 10 minutes with 7 declines and 5 minutes with 1 make 75 declines out of 300; the other three rows are at 5%.
+
+```sql
+SELECT
+    toStartOfInterval(minute, INTERVAL 15 MINUTE) AS quarter_hour,
+    gateway,
+    uniqExactMerge(attempts_state) AS attempts,
+    round(uniqExactIfMerge(declined_state) * 100 / attempts, 1) AS decline_pct
+FROM lab.agg_payments_1m
+WHERE minute >= '2026-11-27 10:30:00' AND minute < '2026-11-27 11:00:00'
+GROUP BY quarter_hour, gateway
+ORDER BY quarter_hour, gateway;
+```
+
+</details>
+
+4. Why does this page's rollup use `uniqExactState` and not `countState`, and when would you choose the latter?
+
+<details>
+<summary>Show answer</summary>
+
+The view also processes the copies of retries: a `countState` would count them again, while the set of identifiers does not change. `countState` is better when deduplication happens before the insert and is guaranteed, because its state is much smaller.
+
+</details>
+
+5. A panel uses `use_query_cache = true` and filters with `now()`. What happens on the server with default settings, and how do you fix it?
+
+<details>
+<summary>Show answer</summary>
+
+With the default `throw` the query fails, because `now()` is not deterministic. The application computes the window limits rounded to the minute, inserts them as constants and keeps `query_cache_ttl` below the refresh interval.
+
+</details>
