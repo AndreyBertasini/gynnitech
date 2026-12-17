@@ -1,0 +1,234 @@
+---
+enSlug: "reverse-etl-audience-sync"
+translationReviewed: true
+title: "Reverse ETL and audience synchronization"
+description: "Build a sync from the warehouse to advertising platforms with a consent filter, match rate per destination, idempotent deltas on a stable key and volume and freshness checks."
+module: "Module 6: Marketing analytics and martech"
+order: 14
+category: Technical
+headerImage: /course-headers/analisi-marketing-reverse-etl-sincronizzazione-audience-ginnytech-ad.webp
+headerImageAlt: "Reverse ETL and audience synchronization - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 40 min
+learningObjectives:
+  - "Compute the audience that is really reachable starting from the warehouse segment, applying in sequence consent, contact hygiene and match rate per destination"
+  - "Write in SQL an idempotent delta between two snapshots (entries, exits, changes) on a key derived from immutable attributes"
+  - "Define volume, freshness and rejected-row thresholds that block a sync before it empties an active audience"
+prerequisites:
+  - analisi-marketing/server-side-tracking-gtm-server-capi
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+## The right segment that does not arrive where it is needed
+
+Here is a constructed scenario with sample numbers. A home goods e-commerce has a purchase propensity model that in the warehouse identifies 48,000 customers with a high probability of repurchase within 30 days. Every Monday an analyst exports the segment to CSV and uploads it by hand to Meta and Google Ads. On Tuesday the campaign starts, but between Monday and Thursday part of the customers have already bought, two have revoked consent and the uploaded list contains addresses that bounce. Nobody knows anymore which filters were applied, because the query lived in the analyst's notebook and the notebook has changed in the meantime.
+
+The problem is not the model. The segment in the warehouse is correct, but activation degrades it at three points: the list ages, the filters are not repeatable and nobody measures how many profiles the platform actually manages to match. Reverse ETL is the pattern that closes this stretch: the segment becomes a versioned query, a sync carries it to the destinations at regular intervals and every row sent leaves a trace with value, time and outcome.
+
+> **Key idea:** a sync is not a faster export, it is a versioned contract that decides which rows leave the warehouse, with which key, with what proof of consent and with which volume checks before touching an active audience.
+
+Reproducibility is the real gain. With manual export two analysts produce two different lists from the same request. With the sync the definition is a single one, lives in the repository and always produces the same set with the same starting data.
+
+```mermaid
+flowchart LR
+    A["Warehouse: segment and scores"] --> B["Consent filter per channel"]
+    B --> C["Contact hygiene (bounces, closed accounts)"]
+    C --> D["Stable key and identifier hashing"]
+    D --> E["Delta against last sent snapshot"]
+    E --> F{"Volume and freshness checks"}
+    F -- "Passed" --> G["Send to Meta, Google, ESP, push"]
+    F -- "Failed" --> H["Block and alarm"]
+    G --> I["Outcomes in the warehouse (sync log)"]
+```
+
+The diagram shows the order that matters. Consent and hygiene sit upstream of sending, in the warehouse, not inside the individual platforms: each platform applies its own rules and does not know your legal bases. The volume check sits right before the exit, because it is the last point at which an error costs zero.
+
+## The contract of a sync
+
+A well-defined sync is described with six elements: the source (the warehouse table or view), the key that identifies a row stably, the mapping between columns and destination fields, the cadence, the consent filters and the write mode, that is whether the destination accepts deltas or only full replacements. Writing them in a versioned configuration file serves two purposes: whoever takes over understands what runs, and a change to the filters goes through a review instead of a click in an interface.
+
+```yaml
+# Sync contract: "high repurchase propensity" audience toward Meta
+sync: repurchase_audience_meta
+source: marts.repurchase_audience_v3     # versioned view in the warehouse
+key: customer_uid                        # immutable attribute, never a row number
+mode: delta                              # entries, exits, changes
+schedule: "*/30 * * * *"                 # every 30 minutes
+filters:
+  consent_marketing_ads: true            # proof with timestamp and source
+  email_status: valid                    # hygiene decided upstream
+mapping:
+  email_sha256: EMAIL
+  phone_sha256: PHONE
+guards:
+  max_delta_pct_vs_baseline: 50          # beyond that, the sync stops
+  min_rows_vs_previous_snapshot_pct: 70  # below that, no replacement
+  max_freshness_hours: 6
+```
+
+The `guards` field is what distinguishes a sync from an upload done with a script. The three thresholds declare in advance when the sync must stop by itself. A sync that does not know how to stop, the day a join duplicates rows, sends a list of 2 million profiles instead of 34,000 and the error ends up directly in the campaigns.
+
+One contract per destination, not just one per segment. Meta, Google and the email tool accept different identifiers and have different consent rules, so the same segment produces three distinct syncs with their own filters and mapping. The segment stays one, but the contracts are three and each can be blocked without stopping the others.
+
+## How many profiles you really reach: the activation funnel calculation
+
+The number the media team cares about is not the size of the segment but how many profiles the platform matches to a real user. You get to that number with three filters applied in sequence, and it is worth doing the complete calculation with the scenario's data.
+
+The starting segment counts 48,000 customers. The first filter is consent: only 36,000 have a valid legal basis for advertising, that is 75% of the segment (36,000 / 48,000 = 0.75). The second is hygiene. Of the 36,000 profiles with consent, 6% have a contact that bounces, a junk mailbox or a closed account: 36,000 × 0.06 = 2,160 profiles to exclude, so 36,000 − 2,160 = 33,840 sendable profiles remain. The third is the match rate, which changes by destination. On Meta, with hashed email and phone, the platform matches 62% of the profiles sent: 33,840 × 0.62 = 20,980.8, that is about 20,981 reachable users. On Google Ads, with email alone, the match is 48%: 33,840 × 0.48 = 16,243.2, that is about 16,243 users.
+
+Of the segment's 48,000 customers, therefore, you reach 20,981 on Meta (43.7%) and 16,243 on Google (33.8%). The difference between Meta and Google depends on the identifiers available, not on the quality of the model. If you want to raise it, you act on the mapped fields, not on the segment.
+
+The calculation also serves to compare different segments, because a smaller segment with better identifiers can beat a large one poor in contact details. Take segment A with 50,000 profiles and a match of 30%: it reaches 15,000 users. Segment B has 30,000 with a match of 70%: it reaches 21,000 users. Segment B is 40% smaller but delivers 40% more reached users. Judging segments on size before measuring the match leads to always choosing the first.
+
+| Step | Profiles | Rule | Result |
+| --- | ---: | --- | ---: |
+| Segment in the warehouse | 48,000 | starting point | 48,000 |
+| With valid ads consent | 48,000 | × 75% | 36,000 |
+| After contact hygiene | 36,000 | − 6% (2,160) | 33,840 |
+| Reached on Meta | 33,840 | × 62% | 20,981 |
+| Reached on Google | 33,840 | × 48% | 16,243 |
+
+Consent is not a parameter to optimize. The 75% of the segment that gave consent is the legal ceiling, and the sync must also propagate revocations: when a user withdraws consent, at the next sync their profile leaves the active audience. For this reason the exit (the row that disappears from the segment) is an event to send explicitly to the destination, not a side effect that resolves itself.
+
+## Idempotent deltas in SQL
+
+An hourly sync must be idempotent: rerun twice with no changes in the data, it does not duplicate profiles, does not empty lists, does not generate phantom events. The simplest way to get it is to compare the current snapshot with the last successfully sent snapshot and ship only the difference. Each row of the delta has an action: entry, exit or change.
+
+```sql
+-- Delta between current snapshot and last sent snapshot (standard SQL)
+WITH current_snapshot AS (
+  SELECT customer_uid, email_sha256, phone_sha256, propensity_band
+  FROM marts.repurchase_audience_v3
+  WHERE consent_marketing_ads = TRUE
+    AND email_status = 'valid'
+),
+previous_snapshot AS (
+  SELECT customer_uid, email_sha256, phone_sha256, propensity_band
+  FROM sync_log.repurchase_audience_meta_last_sent
+)
+SELECT
+  COALESCE(c.customer_uid, p.customer_uid) AS customer_uid,
+  CASE
+    WHEN p.customer_uid IS NULL THEN 'entry'
+    WHEN c.customer_uid IS NULL THEN 'exit'
+    ELSE 'change'
+  END AS action,
+  c.email_sha256, c.phone_sha256, c.propensity_band
+FROM current_snapshot c
+FULL OUTER JOIN previous_snapshot p ON c.customer_uid = p.customer_uid
+WHERE p.customer_uid IS NULL                       -- new entries
+   OR c.customer_uid IS NULL                       -- exits (revocations included)
+   OR c.propensity_band IS DISTINCT FROM p.propensity_band
+   OR c.email_sha256 IS DISTINCT FROM p.email_sha256;
+```
+
+Rerun with no changes, the query returns zero rows: that is the practical definition of idempotence. The `last_sent` table is updated only after the destination has confirmed receipt, never before, otherwise a send that fails halfway leaves the log convinced that everything arrived.
+
+An example with sample numbers on the volumes. Yesterday the audience sent counted 33,840 profiles. Today the current snapshot counts 34,500. The delta contains 1,200 entries and 540 exits: 33,840 + 1,200 − 540 = 34,500, so the balance checks out. The rows to ship are 1,200 + 540 = 1,740, 5.1% of the audience (1,740 / 34,500 ≈ 0.05), against the 34,500 of a full upload: the call to the platform is 20 times smaller. If the delta baseline is about 1,500 rows a day, the +50% threshold fires at 2,250: today we stay below and the sync proceeds.
+
+Some platforms accept only the full replacement of the audience. In that case the rule is a snapshot before sending and a check on the count: if the new set is below 70% of the previous one, nothing is replaced and the alarm fires. A 30% collapse in an hour is almost never a real change in customer behavior, more often it is a broken join or a source table loaded halfway.
+
+## Stable key and identifier hashing
+
+The key is the point where syncs break without making noise. If the key is regenerated at every recalculation, for example a row number assigned by the query's ordering, the destination sees every user as new, loses history and resets campaign learning. The right key derives from immutable attributes: the CRM customer identifier, or a hash computed on that identifier with a fixed salt. It must never depend on the position of the row, the calculation time or fields that change, like the email address if the user can edit it.
+
+Identifiers sent to advertising platforms are normalized and hashed before leaving the company perimeter. Normalization is the step many skip: two identical addresses written with different capitalization produce different hashes and the match collapses without reporting errors.
+
+```python
+import hashlib
+import re
+
+def normalize_email(email: str) -> str:
+    # Lowercase and no spaces: Jane.Doe@Example.com  ->  jane.doe@example.com
+    return email.strip().lower()
+
+def normalize_phone(number: str, prefix: str = "39") -> str:
+    # Digits only, with international prefix: "+39 333 123 4567" -> "393331234567"
+    digits = re.sub(r"\D", "", number)
+    return digits if digits.startswith(prefix) else prefix + digits
+
+def sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+def audience_row(customer_uid: str, email: str, phone: str) -> dict:
+    # The key stays customer_uid: the hash is only for the platform
+    return {
+        "customer_uid": customer_uid,
+        "EMAIL": sha256_hex(normalize_email(email)),
+        "PHONE": sha256_hex(normalize_phone(phone)),
+    }
+```
+
+The number of synchronized fields must be kept low. Each field must have a declared consumer: an audience, a bidding rule, a personalization. Dozens of fields without a precise use increase the privacy risk surface and the number of points where the sync can break, without moving a euro of revenue. If nobody can say which decision depends on a field, that field does not go out.
+
+## Monitoring: volume, freshness and rejected rows
+
+Every sync has three monitored numbers. The first is the volume of rows by action and by destination, compared with the baseline of the previous days. A delta that explodes beyond 50% of the baseline stops the sync until someone establishes whether it is real growth (a campaign brought 20,000 sign-ups) or a duplicated join. The second is freshness, that is the hours elapsed since the last successful recalculation of the segment: an on-time sync that sends data three days old transmits expired decisions with the appearance of current ones. The third is the rate of rows rejected by the destination, always with the reason: invalid format, missing identifier, rate limit.
+
+Reconciliation closes the loop. The outcomes (send, delivery, open, click, conversion, unsubscribe) return to the warehouse and are joined to the sync log. The comparison between sent and delivered locates the fault: if sent stays stable at 34,500 and delivered collapses, the problem is in the destination or its limits, not in the segment. If instead sent itself changes suddenly, the problem is upstream.
+
+Cadence is chosen on the decay of intent, not on technical convenience. For a cart recovery, where intent decays in hours, a sync every 15-30 minutes makes sense. For a 30-day repurchase propensity segment, a daily sync is enough and costs much less. Forcing everything to real time multiplies API calls, costs and break points without moving revenue.
+
+## Three mistakes that break a sync
+
+### The key changes at every recalculation
+
+The symptom is an audience that always seems new: the platform reports 100% entries on every round and campaigns restart from the learning phase. It happens because the key was built with a `ROW_NUMBER()` or with an identifier generated at query time, a choice that seems reasonable because it is unique within a single load. The fix is to derive the key from an immutable attribute of the customer and verify with a test query that two consecutive runs produce the same identifiers.
+
+### The consent revocation does not reach the destination
+
+The symptom is a customer who withdrew consent and keeps receiving advertising two weeks later. It happens because the sync sends only entries and changes, while exits are discarded as noise or the consent filter is applied only to the new segment. The fix is to treat the exit as a first-class action with the same priority as the entry, and to add a reconciliation check that compares every day the users with revoked consent and those still present in the active audience: the expected result is zero.
+
+### Full replacement without a guard
+
+The symptom is an audience that goes from 34,000 profiles to 400 within an hour, with campaigns that stop delivering. It happens because the destination supports only replacement and the source table, because of an incomplete load, contained a fraction of the data. The sync did exactly what it was asked. The fix is the minimum threshold against the previous snapshot declared in the contract, with automatic blocking and an alarm that indicates source and counts.
+
+## Check on your syncs
+
+1. A segment has 60,000 profiles, 70% with valid consent, 5% of those with consent have unsendable contacts and the match on Meta is 55%. How many users do you reach?
+
+<details>
+<summary>Show answer</summary>
+
+Consent: 60,000 × 0.70 = 42,000 profiles. Hygiene: 42,000 × 0.05 = 2,100 excluded, so 42,000 − 2,100 = 39,900 sendable. Match: 39,900 × 0.55 = 21,945 reachable users, equal to 36.6% of the starting segment.
+
+</details>
+
+2. Yesterday the audience sent had 20,000 profiles. Today the delta contains 800 entries and 300 exits. How many profiles does the audience count and how many rows are shipped?
+
+<details>
+<summary>Show answer</summary>
+
+The audience counts 20,000 + 800 − 300 = 20,500 profiles. The rows shipped are 800 + 300 = 1,100, that is 5.4% of the audience (1,100 / 20,500). A full upload would have shipped 20,500.
+
+</details>
+
+3. Why is a `ROW_NUMBER()` not an acceptable key for a delta sync?
+
+<details>
+<summary>Show answer</summary>
+
+Because the number depends on the query's ordering and changes at every recalculation: the same customer receives different keys on different days. The destination treats them as a new profile, loses history and the delta swells with false entries and false exits. The key must derive from an immutable attribute, like the CRM customer identifier.
+
+</details>
+
+4. Sent is stable at 34,500 rows but delivered fell by 40% in a day. Where do you look for the problem?
+
+<details>
+<summary>Show answer</summary>
+
+In the destination, not in the segment. If sent had changed, the fault would be upstream, in the query or in the source tables. With sent unchanged you check the rejection reasons returned by the platform, the call rate limits, the expiry of access tokens and recent changes to the identifier mapping.
+
+</details>
+
+5. A destination accepts only full replacement. What do you declare in the contract to protect yourself from a source loaded halfway?
+
+<details>
+<summary>Show answer</summary>
+
+A minimum threshold on the count against the last snapshot sent, for example 70%, with automatic blocking below the threshold and a snapshot saved before every replacement. If the previous audience had 34,000 profiles, a new version below 23,800 is not sent and generates an alarm.
+
+</details>

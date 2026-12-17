@@ -53,4 +53,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech course on product analytics: North Star, tracking plan, funnels, activation, retention, engagement, monetization, A/B tests, causal inference and diagnosis.',
   },
+  'analisi-marketing': {
+    title: 'Marketing analytics and martech',
+    description:
+      'Take marketing from reporting to a serious quantitative discipline with incrementality, unit economics and decision reviews.',
+    seoTitle: 'Marketing analytics and martech | GinnyTech',
+    seoDescription:
+      'GinnyTech module on marketing measurement architecture, attribution, incrementality, MMM, unit economics and executive reviews for modern marketing teams.',
+  },
 };
