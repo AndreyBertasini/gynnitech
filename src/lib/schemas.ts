@@ -51,6 +51,16 @@ export const corsoSchema = z.object({
         senzaCodice: z.boolean().optional(),
 });
 
+/**
+ * Lezione tradotta in inglese (src/content/corso-en/<modulo>/<slug-italiano>.mdx).
+ * Pubblicata su /en/course/<modulo>/<enSlug>/ solo con `translationReviewed: true`
+ * e se la lezione italiana con lo stesso percorso esiste ed è indicizzabile.
+ */
+export const corsoEnSchema = corsoSchema.extend({
+    enSlug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    translationReviewed: z.boolean().default(false),
+});
+
 export const productsSchema = z.object({
     id: z.string(),
     name: z.string(),

@@ -1,0 +1,191 @@
+---
+enSlug: "when-you-really-need-hnsw-vector-search-clickhouse"
+translationReviewed: true
+title: "When do you really need HNSW for vector search in ClickHouse?"
+description: "A test with 40,000 synthetic vectors in ClickHouse shows that an HNSW index with a language filter can return on average 1.83 results out of 10, and how to measure recall and incomplete lists before putting it into production."
+module: "Module 20: AI-assisted data work"
+order: 15
+category: AI Data Work
+difficulty: advanced
+duration: 30 min
+prerequisites:
+  - ai-data-workflows/chdb-laboratorio-clickhouse-in-python
+learningObjectives:
+  - Tell exact search apart from approximate search with HNSW and measure recall@10 and p95
+  - Recognise why a filter applied after the index can return short or empty lists
+  - Choose between an exact scan, HNSW with a candidate multiplier and a prefilter based on the filters users really apply
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-12-16
+formato: "didattica-v2"
+---
+
+On the fifth search, Ada doesn't find a single document in Italian.
+
+There are eight thousand of them.
+
+That's the point where I would stop looking at how fast the search is and start asking myself what I had sped up. A few minutes earlier, without the language filter, the same index had found 999 exact results out of 1,000.
+
+I wanted to understand how much it costs, in terms of quality, to avoid comparing a question with every single passage of the documentation. I prepared a local experiment with ClickHouse. What came out was a story about where you put a filter.
+
+**A fast index that applies the filter after the search doesn't speed up the same question: it answers a different one, with fewer results than expected.**
+
+Constructed scenario: the 40,000 vectors, the language labels and the measurements in this lesson are synthetic and belong to a lab test, not to a real Bottega 17 archive.
+
+## What finding the nearest passage means
+
+Imagine every paragraph of the Bottega 17 manual is represented by a point. A person's question also becomes a point. We look for the ten points closest to the question, hoping the corresponding paragraphs are useful to Ada.
+
+Exact search measures the distance from all the admitted candidates. If we are looking for Italian documents, it can exclude the other languages first. It's an excellent reference because it tells us which ten identifiers we should find with that distance.
+
+HNSW, *Hierarchical Navigable Small World*, instead organises the points in a multi-layer graph. In the sparser layers it takes long jumps towards the promising area. Then it explores more local links. It can get very close to the right result while visiting only part of the points. Some neighbours, however, can slip through.
+
+Here we need to separate two questions. Did the engine find the same neighbours as the full scan? And do those neighbours really contain the answer? For the second I need someone to read the documents. In this test I measure the first.
+
+## How I built the test
+
+I generated 40,000 synthetic 64-dimensional vectors, distributed around 200 centres. They represent passages grouped by topic. One row in five has `it = 1`. It's an artificial label, independent of what the vectors mean. In a real collection, language and topic could be correlated.
+
+To try a vector search on ClickHouse I used chDB 4.5.1, ClickHouse engine 26.11.1.1, with two threads per query and the result cache disabled. The test sets a seed for the data and uses search vectors different from the stored ones.
+
+```sql
+CREATE TABLE passages (
+    id UInt32,
+    it UInt8,
+    v Array(Float32),
+    INDEX neighbours v TYPE vector_similarity(
+        'hnsw', 'L2Distance', 64, 'f32', 16, 100
+    )
+) ENGINE = MergeTree ORDER BY id;
+```
+
+The script generates the same request for five configurations and shuffles their order. It discards five warm-up rounds. That leaves a hundred questions per configuration, five hundred measurements. With `EXPLAIN indexes=1` it checks that the `neighbours` index appears in the approximate plans and is absent from the exact references.
+
+I measure from the moment Python sends the SQL to chDB until the result is read. The **p95** is the 95th time, after sorting a hundred times from shortest to longest. No network, no embedding generation, no model call. **Recall@10** is the number of identifiers in common with the exact ten, divided by ten. If only one result arrives, the maximum achievable is 10%.
+
+## The numbers that would have made me choose too early
+
+| Search                         |      p95 | Mean recall@10 | Lists of 10 |
+| ------------------------------ | -------: | -------------: | ----------: |
+| Exact, all rows                | 11.15 ms |           100% |     100/100 |
+| HNSW, all rows                 |  4.11 ms |          99.9% |     100/100 |
+| Exact, Italian only            | 11.59 ms |           100% |     100/100 |
+| HNSW, Italian only             |  4.36 ms |          18.3% |       0/100 |
+| HNSW, Italian, candidates ×8   |  4.67 ms |          99.3% |      97/100 |
+
+If I had stopped at the first two rows, I would have closed the laptop satisfied. The p95 drops by about seven milliseconds and only one neighbour in a thousand is missing.
+
+The fourth row is the one the Italian colleague sees. On average they receive **1.83 results**. Thirteen times out of a hundred they receive an empty list. Yet the service answers quickly, without producing an SQL error.
+
+## Where the other eight documents went
+
+In this test's plan the index looks for the neighbours first and the language filter steps in afterwards. If out of ten candidates each has roughly a one-in-five chance of being in Italian, I expect to keep about two. The observed mean of 1.83 suddenly makes a lot of sense.
+
+ClickHouse [documents several filtering strategies](https://clickhouse.com/docs/reference/engines/table-engines/mergetree-family/annindexes). In this case I left the automatic choice on and increased the number of candidates requested from the index. Here are the settings of the final attempt.
+
+```sql
+SETTINGS
+    query_plan_try_use_vector_search = 1,
+    hnsw_candidate_list_size_for_search = 64,
+    vector_search_filter_strategy = 'auto',
+    vector_search_index_fetch_multiplier = 8,
+    vector_search_with_rescoring = 0
+```
+
+With a single part and `LIMIT 10` I ask the index for up to 80 candidates to sift through. The mean rises to 9.96 rows. On search number 92 I still get eight. On number 20 I get ten, but only nine are among the exact ten.
+
+That's why I keep two quality columns in the table. Counting rows catches lists that are too short. To discover that a full list contains the wrong neighbour you also need to compare identifiers.
+
+I rebuilt the index in a clean Python environment and repeated the test. With the filter, recall was 18.2%; with the multiplier, 99.5%. On the second run too, three lists out of a hundred remained incomplete.
+
+## What I would put into production
+
+For a small archive, where eleven milliseconds fit comfortably in the available response time, I would keep the exact scan. I would save the work of building the index, the memory it takes and a whole family of errors to monitor.
+
+If the load grows, I would try HNSW with the filters users really apply. For a customer with very few documents I would also try `vector_search_filter_strategy = 'prefilter'`, which can lead to an exact search over the admitted subset. The choice has to be repeated on the real server, with more concurrent requests and after the table has accumulated more parts.
+
+For Ada I would plan a second, exact attempt when too few results arrive, keeping the same access and language constraints. I would also keep spot-checking full lists.
+
+When someone tells me "the search finds nothing", the first question I would like to be able to ask is very concrete. **Which filters were you searching with?**
+
+## The calculation that predicts 1.83 before running the query
+
+The most uncomfortable result in the table can be predicted with two lines of arithmetic, and that makes it credible. The archive has 40,000 rows and one in five has `it = 1`, so there are 40,000 / 5 = 8,000 Italian documents and the fraction is 0.2.
+
+If the index returns 10 candidates and the language filter cleans them up afterwards, each candidate survives with probability 0.2. The expected value is 10 × 0.2 = 2 results. The measurement, 1.83, is 0.17 results lower, that is 8.5%, a difference compatible with a hundred questions and with vectors that are not perfectly independent of the label.
+
+The same formula explains the empty lists. If each candidate is Italian with probability 0.2, the probability that none of the 10 is Italian is 0.8 to the power of 10, about 0.107. So I expect about 11 empty lists out of a hundred and I observed 13, still in the same order of magnitude.
+
+With multiplier 8 the index provides 80 candidates and the expected value rises to 80 × 0.2 = 16 Italian results, more than the 10 requested. The list stays incomplete only when there are fewer than 10 Italian candidates. With a binomial distribution of 80 trials and probability 0.2, that event has a probability of about 2.9%. The observed incomplete lists are 3 out of 100, so the model and the measurement agree.
+
+This calculation is my defence against a common mistake: tuning a parameter until the table looks good. If I can predict the result, I also know which parameter governs it. Here it's the fraction of documents that passes the filter: the more selective the filter, the more candidates you need. With a customer who owns 0.5% of the documents, that is 200 rows out of 40,000, multiplier 8 would give 80 × 0.005 = 0.4 expected results, and no reasonable multiplier value would be enough. In that case the way forward is the prefilter or the exact scan on the subset.
+
+## How to measure recall and short lists without trusting the timings
+
+The p95 comes from running the query. Recall requires a reference, and the reference is the exact search on the same questions. The comparison takes a few lines of Python.
+
+```python
+def recall_at_10(exact, approximate):
+    return len(set(exact) & set(approximate)) / 10
+
+def summary(pairs):
+    r = [recall_at_10(e, a) for e, a in pairs]
+    short = sum(1 for e, a in pairs if len(a) < 10)
+    return sum(r) / len(r), short
+```
+
+The function returns two numbers together, the mean recall and the count of lists with fewer than ten elements. Keeping them together prevents commenting on one without the other. A list of nine results, all correct, has recall 0.9 and counts as short. A list of ten results with one wrong has recall 0.9 and doesn't count as short. The two defects need different remedies: the first is fixed with more candidates, the second with a more accurate search of the graph.
+
+Before reading any recall it's worth checking the plan. With `EXPLAIN indexes=1` you can see whether the `neighbours` index really appears. An exact reference that uses the index by mistake produces a 100% recall that proves nothing, because it compares the approximation with itself.
+
+One last precaution concerns timings. The 40,000 vectors of 64 dimensions in `Float32` take 40,000 × 64 × 4 = 10,240,000 bytes, about 9.8 MiB, and fit comfortably in memory. At this size the exact scan costs 11 ms, and when the real load is a few requests per second those 11 ms are not a problem worth an index.
+
+## A decision rule you can write in the ticket
+
+The choice between exact scan, HNSW with a multiplier and prefilter comes down to two quantities: the selectivity of the filter and the time available.
+
+If the time available is much larger than the cost of the exact scan, stay with the exact scan. In the lab, 11 ms versus 4 ms doesn't change anyone's experience, while short lists do.
+
+If the filter lets at least a fifth of the documents through, multiplier 8 works, because 80 candidates produce on average 16 useful results. If it lets far fewer through, the required multiplier grows in inverse proportion: to get 16 expected results with a fraction of 0.5% you would need 3,200 candidates, and at that point searching the index is no longer a shortcut.
+
+When the fraction is small but known, as happens with a customer who has their own archive, the prefilter brings the problem back to an exact scan over few rows. The number to write in the ticket is the minimum fraction of documents a filter can select, because the configuration follows from that number.
+
+## Review questions
+
+1. Why is a mean of 1.83 results out of 10 consistent with one Italian document in five and a filter applied after the index?
+
+<details>
+<summary>Answer</summary>
+
+Because each candidate survives the filter with probability 8,000 / 40,000 = 0.2. Out of 10 candidates the expected value is 10 × 0.2 = 2, close to the observed mean of 1.83. With the same probability, the list stays empty with probability 0.8 to the power of 10, about 11%.
+
+</details>
+
+2. Which two quality measures do you keep next to the p95, and which error does each catch?
+
+<details>
+<summary>Answer</summary>
+
+Recall@10 and the count of lists with fewer than ten elements. The first catches wrong neighbours even when the list is full; the second catches filters that empty the answer even when the few results are correct. Neither replaces the other.
+
+</details>
+
+3. Under which conditions would you keep the exact scan instead of HNSW?
+
+<details>
+<summary>Answer</summary>
+
+When the archive is small and the time of the exact scan, here about 11 ms over 40,000 rows, fits the response budget, or when the filters are so selective that thousands of candidates would be needed. In both cases the index adds costs and risks without a noticeable gain.
+
+</details>
+
+4. With a customer who owns 200 documents out of 40,000 and multiplier 8, how many useful results do you expect from 80 candidates and what do you conclude?
+
+<details>
+<summary>Answer</summary>
+
+The fraction is 200 / 40,000 = 0.005, so the expected results are 80 × 0.005 = 0.4. Fewer than one of the ten requested: the multiplier can't fix it, you need the prefilter or the exact scan on the customer's subset.
+
+</details>
+
+On GinnyTech you can also [check query plans and timings](/en/blog/optimise-clickhouse-queries/).

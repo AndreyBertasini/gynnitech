@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildI18nRedirects, orderStaticFirst } from '../scripts/lib/i18n-redirects';
+import { buildCourseRedirects, buildI18nRedirects, orderStaticFirst } from '../scripts/lib/i18n-redirects';
 import { italianSignals } from '../scripts/lib/italian-detector';
 
 const it_ = new Set(['sql-per-marketing', 'affinity-index']);
@@ -21,13 +21,40 @@ describe('buildI18nRedirects', () => {
     expect(find(rules, '/en/blog/')).toBeUndefined();
   });
 
-  it('reindirizza corso e pagine statiche EN verso l’italiano', () => {
+  it('reindirizza le pagine statiche EN verso l’italiano', () => {
     const rules = buildI18nRedirects([], ['about', 'glossario', 'blog', 'course'], it_);
-    expect(find(rules, '/en/course/*')).toBe('/course/:splat');
+    expect(find(rules, '/en/course/*')).toBeUndefined(); // il corso ha regole proprie
     expect(find(rules, '/en/about/')).toBeUndefined(); // ora esiste la pagina inglese vera
     expect(find(rules, '/en/glossario/')).toBe('/glossario/');
     expect(find(rules, '/en/')).toBeUndefined(); // ora esiste la home inglese vera
     expect(find(rules, '/en/blog/')).toBe('/blog/');
+  });
+});
+
+describe('buildCourseRedirects', () => {
+  const tree = {
+    itLessons: new Map([
+      ['ai-data-workflows', [{ slug: 'analisi-esplorativa-assistita', indexable: true }, { slug: 'non-tradotta', indexable: true }]],
+      ['advanced-sql', [{ slug: 'funnel', indexable: true }]],
+    ]),
+    enLessons: [{ moduleId: 'ai-data-workflows', itSlug: 'analisi-esplorativa-assistita', enSlug: 'assisted-exploratory-analysis' }],
+  };
+  const rules = buildCourseRedirects(tree);
+
+  it('non mette splat sui moduli con lezioni inglesi e non copre le pagine EN', () => {
+    expect(find(rules, '/en/course/ai-data-workflows/*')).toBeUndefined();
+    expect(find(rules, '/en/course/ai-data-workflows/')).toBeUndefined();
+    expect(rules.some((r) => r.from.startsWith('/en/course/ai-data-workflows/assisted-exploratory-analysis'))).toBe(false);
+  });
+
+  it('manda lo slug italiano sotto /en/ alla lezione inglese e le non tradotte all’italiano', () => {
+    expect(find(rules, '/en/course/ai-data-workflows/analisi-esplorativa-assistita/')).toBe('/en/course/ai-data-workflows/assisted-exploratory-analysis/');
+    expect(find(rules, '/en/course/ai-data-workflows/non-tradotta/')).toBe('/course/ai-data-workflows/non-tradotta/');
+  });
+
+  it('gli altri moduli vanno in blocco all’italiano', () => {
+    expect(find(rules, '/en/course/advanced-sql/*')).toBe('/course/advanced-sql/:splat');
+    expect(find(rules, '/en/course/')).toBe('/en/learning-path/');
   });
 });
 

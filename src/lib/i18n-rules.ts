@@ -51,3 +51,13 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: GLOSSARY_IT_INDEX, en: GLOSSARY_EN_INDEX, source: 'src/pages/en/glossary/index.astro' },
   ...GLOSSARY_EN_PAIRS.map((p) => ({ it: glossaryItPath(p.itSlug), en: glossaryEnPath(p.slug), source: 'src/data/glossary-en/terms.en.json' })),
 ];
+
+// --- Corso in inglese (collection `corsoEn`, src/content/corso-en/<modulo>/<slug-italiano>.mdx) ---
+
+export type EnLessonData = { enSlug: string; translationReviewed?: boolean };
+
+export const enCourseModulePath = (moduleId: string) => `/en/course/${moduleId}/`;
+
+export const enLessonPath = (moduleId: string, enSlug: string) => `/en/course/${moduleId}/${enSlug}/`;
+
+export const itLessonPath = (lessonId: string) => `/course/${stripExtension(lessonId)}/`;

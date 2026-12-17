@@ -1,7 +1,7 @@
 import { defineCollection } from 'astro:content';
 import { glob, file } from 'astro/loaders';
 import { docsSchema } from '@astrojs/starlight/schema';
-import { blogSchema, corsoSchema, productsSchema } from './lib/schemas';
+import { blogSchema, corsoEnSchema, corsoSchema, productsSchema } from './lib/schemas';
 
 type ProductInput = {
     id: string;
@@ -34,6 +34,10 @@ export const collections = {
     corso: defineCollection({
         loader: glob({ pattern: "**/*.{md,mdx}", base: "./src/content/corso", retainBody: true }),
         schema: corsoSchema,
+    }),
+    corsoEn: defineCollection({
+        loader: glob({ pattern: "**/*.{md,mdx}", base: "./src/content/corso-en", retainBody: true }),
+        schema: corsoEnSchema,
     }),
     // Validate raw JSON before adding runtime metadata.
     products: defineCollection({

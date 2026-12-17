@@ -1,0 +1,193 @@
+---
+enSlug: "data-cleaning-data-quality-and-feature-engineering"
+translationReviewed: true
+title: "Data cleaning, data quality and feature engineering"
+description: "Decide which transformations on missing values, duplicates, outliers and features to hand to AI and which to keep under domain ownership, with leakage-free pipelines and quality tests that block or warn."
+module: "Module 20: AI-assisted data work"
+order: 5
+category: Data Engineering
+headerImage: /course-headers/ai-data-workflows-data-cleaning-data-quality-e-feature-engineering-magnetosphere.webp
+headerImageAlt: "Data cleaning, data quality and feature engineering - GinnyTech header image with an editorial cosmic visual"
+difficulty: advanced
+duration: 35 min
+prerequisites:
+  - ai-data-workflows/sql-notebook-e-data-storytelling-con-ai
+learningObjectives:
+  - Tell a structural missing value apart from an ingestion defect and choose deletion, imputation or a missingness indicator based on the mechanism
+  - Build a pipeline in which imputation, encoding and scaling are estimated on the training set only, avoiding feature leakage
+  - Define a quality test matrix with blocking and warning checks, and compute a PSI to detect feature drift
+binario: "sistemi-llm"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+Constructed scenario: a churn model reaches an AUC of 0.93 in validation and in production can't tell a loyal customer from a lost one. Nobody picked the wrong algorithm. One feature, `days_since_last_contact`, was computed at extraction date instead of scoring date, and so it contained the cancellation contact itself. The model had learned to read the answer in the question.
+
+Anyone who works with data soon learns that the visible part, choosing the model and tuning hyperparameters, weighs little compared with the patient part: understanding what the tables contain, deciding which transformations are legitimate and building checks that hold when the data changes. Generative AI and AutoML speed up each of these steps, but only if the boundary between what is automated and what needs a domain owner stays explicit.
+
+## When dirty data costs more than the model
+
+> **Key idea:** every statistic is computed on the training set only and every column must pass the availability-time test; AI proposes the transformations, the domain signs off on target, thresholds and shutdowns.
+
+In practice, on tabular projects the difference between a mediocre model and a useful one almost always comes from the work on data. An `amount` column with a share of zeros that are really unrecorded missing values, a join that duplicates the rows of users with several subscriptions, a recency computed at extraction date: each defect moves the metrics more than any tuning. An error found after deployment costs retraining, stakeholders' trust and, in the worst cases, wrong decisions such as discounts to the wrong customers or stock ordered on contaminated forecasts.
+
+Three activities are often confused. Data cleaning fixes observable defects: missing values, duplicates, inconsistent formats, outliers from measurement errors. Data quality is the system of guarantees that stops defects from coming back, that is automatic tests, contracts on tables and monitoring over time. Feature engineering turns raw columns into signals useful to the model. Cleaning without quality is effort repeated every month; features without cleaning are decorations on unstable foundations.
+
+| Activity | Guiding question | Typical output |
+|---|---|---|
+| Data cleaning | What's wrong with this data? | Corrected, documented dataset |
+| Data quality | How do I stop it breaking again? | Tests, thresholds, alerts |
+| Feature engineering | Which signal helps the model? | Derived, versioned columns |
+
+## Profile before you clean
+
+The temptation is to open the notebook and fill the nulls. Resisting it is the first skill. Before touching a value you need a systematic profile: for each column, actual type against declared type, missing rate, cardinality, distribution and obvious anomalies. A count query or a profiler gives you, in a few minutes, a map that guides the rest.
+
+```python
+# Quick profile: types, missing values and cardinality before correcting any value
+profile = df.describe(include="all").T
+profile["missing_pct"] = df.isna().mean().mul(100).round(1)
+profile["unique"] = df.nunique()
+# Above 40% missing, a discussion with the domain comes first
+suspect = profile[profile["missing_pct"] > 40]
+```
+
+The profile must be read with the domain. A `ticket_closed_date` column empty in 70% of rows isn't a problem if open tickets have no closing date: the missing value is structural and carries information. The same percentage on `tax_id` is an ingestion failure. Only someone who knows the process generating the data can tell the two cases apart. AI helps by suggesting candidate interpretations and questions to ask the data owner, never as the final judge.
+
+The profile gives rise to an underrated artefact, the living data dictionary: a table that records for each field its meaning, source, grain, expected quality rule and owner. When a pipeline changes format and breaks a feature, the dictionary tells you whom to call and what to check. AI can generate its first draft from the profile and the schemas, and a human corrects it.
+
+## Missing values: the mechanism before the filling
+
+Not all nulls are the same, and the way you fill them decides whether the model learns something true or an artefact. If data is missing completely at random, for example a logger crash that loses rows without looking at their content, deleting incomplete rows introduces little bias beyond the loss of power. If missingness depends on observed variables, such as an `income` that is empty more often among young people but random at equal age, you need an imputation that uses the covariates. If it depends on the unobserved value itself, for example people who earn more leave it out, no standard imputation is correct, and the honest choice is often a missingness indicator as a feature.
+
+The practical test compares the target between rows with and without the missing value. A numerical example: out of 12,000 customers, 1,800 have no `income`, that is 15%. Among these 1,800 churn is 24%, equal to 1,800 × 0.24 = 432 lost customers. Among the other 10,200 churn is 12%, equal to 10,200 × 0.12 = 1,224 customers. Overall churn is (432 + 1,224) / 12,000 = 1,656 / 12,000 = 13.8%. The rate of customers without income is double that of the others: the missing value carries signal, so imputing the median without leaving a trace would erase information worth a 12-percentage-point difference.
+
+```python
+# Median for numeric columns, explicit category for categorical ones
+# The _missing column keeps the signal of the omission mechanism
+for col in numeric:
+    df[col + "_missing"] = df[col].isna().astype(int)
+    df[col] = df[col].fillna(df[col].median())
+for col in categorical:
+    df[col] = df[col].fillna("Unknown")
+```
+
+This snippet shows the shape of the columns, but it contains the most common defect: the median is computed on the whole dataframe. In a real project the estimate goes inside a pipeline (`sklearn.pipeline.Pipeline` or `ColumnTransformer`), so that `fit` sees only the training set and `transform` is applied identically to test and production. When you ask an assistant for preprocessing code, instruct it explicitly: you want a pipeline, not a sequence of assignments on the global dataframe.
+
+## Duplicates, outliers and inconsistencies: rules first, then models
+
+Two rows identical on every column are almost always an ingestion error and are deduplicated without regret. Two rows with the same `user_id` and different timestamps can be legitimate events, such as a user ordering twice, or the symptom of a fan-out join. The check goes through the declared grain: if the table declares one row per user per day and you find three rows for the same user-day, the join is broken, not the data. The check is written first in SQL.
+
+```sql
+-- Grain check: each user-day pair must appear only once
+-- The rows returned are violations to investigate, not to delete blindly
+SELECT user_id, event_date, COUNT(*) AS row_count
+FROM events
+GROUP BY user_id, event_date
+HAVING COUNT(*) > 1;
+```
+
+Outliers call for the same caution. The mechanical rule "beyond three standard deviations is suspicious" treats a typo, an age of 250, the same way as a real but rare event, such as a huge corporate purchase in a dataset of retail receipts. The first should be corrected or removed; the second is often the most valuable signal, especially for fraud and churn. An outlier is an error only if it violates a verifiable domain constraint: a negative age, a future date on a past event, a percentage above 100. Otherwise you use robust transformations such as log and winsorisation, or insensitive models such as trees, instead of deletion.
+
+Inconsistencies between columns are the trickiest category because no univariate check sees them: `end_date` before `start_date`, `order_status = "shipped"` with a null `shipping_date`, a postcode that doesn't belong to the declared province. Here cross-validation assertions are worth more than any anomaly detection. AI is useful for generating a draft of them given the schema and a few rows, but the decision on what blocks the pipeline and what produces a warning stays human, because it depends on the cost of false positives for the downstream process.
+
+## Feature engineering: translating the domain into columns
+
+If cleaning removes the false, feature engineering adds the true. The raw material is knowledge of the process, not mathematical creativity. In a telecom churn problem, knowing that the call centre records a complaint code lets you build `complaints_90d`, a feature that regularly beats dozens of blindly generated polynomial combinations. For each candidate the question is the same: which real behaviour does this column capture, and why can't the model derive it from the existing columns?
+
+The recurring families are few. Time aggregations over a rolling window turn an event log into per-user signals: spend in the last 30 days, night-time logins, recency. Differences and ratios capture dynamics, such as the change in spend versus the previous quarter. Calendar features matter where there is seasonality. Interactions, for example acquisition channel by price band, show linear models effects that trees approximate only with more data.
+
+```python
+# Time features from an event log, aggregated over a 90-day rolling window
+# The window is anchored to the observation date, never to later events
+recent = events[(events["date"] >= observation_date - pd.Timedelta(days=90))
+                & (events["date"] < observation_date)]   # excludes the day itself
+agg = recent.groupby("user_id").agg(
+    n_events_90d=("event_id", "count"),   # recent usage intensity
+    spend_90d=("amount", "sum"),          # value generated recently
+    recency_days=("date", lambda s: (observation_date - s.max()).days),
+)
+```
+
+The constraint running through every construction is the observation point in time: every feature must be computable with only the information available when the model will be used. `days_between_order_and_return` is legitimate for analysing returns after the fact, and it's leakage if the model decides before the return. The mental test "could I compute this value on the scoring day?" catches most contaminations.
+
+Encodings follow the same logic. One-hot is transparent up to a few dozen categories; beyond that, for postcodes, SKUs or user agents, dimensionality explodes and target encoding or embeddings are better. The price of target encoding is internal leakage: if the per-category mean is computed on the same rows you train on, the model memorises. It's fixed with out-of-fold computation and with smoothing that pulls rare categories towards the global mean. Scaling is mandatory for k-NN, SVMs, neural networks and regularised regressions, and unnecessary for trees; there too, mean and standard deviation are estimated on the training set only, inside the pipeline.
+
+## Data quality in production: tests that block and metrics that warn
+
+A dataset cleaned once gets dirty at the first schema change, the first app deployment that logs in a different format, the first migration of the management system. Data quality is the engineering answer: checks run on every run, organised into the dimensions of completeness, uniqueness, validity, consistency and timeliness, each with a threshold and an action.
+
+```python
+# Quality tests on every run: explicit thresholds and a boolean outcome
+# A failure on the primary key blocks; one on missing values only warns
+def quality_tests(df, yesterday):
+    assert df["user_id"].is_unique, "Duplicate primary key: pipeline blocked"
+    assert df["user_id"].isna().mean() < 0.01, "Too many missing ids"
+    assert (df["amount"] >= 0).all(), "Negative amounts not allowed"
+    assert df["event_date"].max() >= yesterday, "Data not up to date: check ingestion"
+```
+
+Great Expectations, Soda or dbt tests bring these checks into the pipeline with reports and history. The operational distinction is between blocking checks, such as a duplicate key, an incompatible schema or a collapsed volume, which stop everything because carrying on costs more than the stoppage, and warning checks, such as slight drift or a new column, which open a ticket without stopping the flow. Defining the matrix before the incident, with owners and response times, separates the team that finds problems in the logs from the one that discovers them from users' dashboards.
+
+Feature monitoring catches silent degradation: the model keeps answering but the incoming data has changed. You compare the current distribution with the training one, with Kolmogorov-Smirnov for numeric features and chi-square or PSI for categorical ones. A numerical PSI example on three bands of a feature: in training the shares are 50%, 30%, 20%; today they are 40%, 30%, 30%. PSI is the sum of (actual − expected) × ln(actual / expected): for the first band (0.40 − 0.50) × ln(0.8) = −0.10 × (−0.2231) = 0.0223; for the second 0; for the third (0.30 − 0.20) × ln(1.5) = 0.10 × 0.4055 = 0.0405. The total is 0.0223 + 0 + 0.0405 = 0.063, well below the 0.25 threshold beyond which the feature signals a regime change. Above the threshold the answer is never just "retrain": first you work out whether it's a new regime, an ingestion error or known seasonality.
+
+## Typical mistakes in cleaning pipelines
+
+### Imputation computed on the whole dataset
+
+The symptom is a test metric better than the one you then get on genuinely new data. It happens because a mean, median or mode estimated before the split carries test information into training, and the code looks reasonable because `fillna` is a single line. You avoid it by making the rule structural: every statistic lives in a pipeline that runs `fit` on the training set only, and the notebook contains no assignments on the global dataframe.
+
+### Deleting outliers "for cleanliness"
+
+The symptom is a model that never recognises fraud or big customers. It happens because the three-standard-deviation rule looks objective, but it eliminates precisely the rare signal. It's fixed by applying a domain criterion, removing only what violates a verifiable constraint, and using robust transformations for the rest.
+
+### Deduplicating without looking at the grain
+
+The symptom is a user count lower than reality after `drop_duplicates`, or revenue inflated after a join. It happens because a legitimate event is treated as an error, or because the fan-out join isn't recognised. It's fixed with the grain-check query before any deletion, and with a uniqueness test on the declared key.
+
+## What to delegate to AI and what to keep human
+
+Generative AI speeds up the work at three points. It generates profiling, cleaning and feature code from the schema description, with a human checking grain, leakage and statistics computed on training. It suggests candidate features by reading the data dictionary and domain literature, widening the hypotheses beyond a single analyst's experience. It writes documentation, such as data dictionaries and data cards, which teams keep putting off and which you need when things break. AutoML explores combinations of preprocessing and models and provides an honest baseline against which to measure the manual work.
+
+Four things stay under human ownership. The definition of the target and the observation point, because an error here invalidates everything downstream and no benchmark catches it. The thresholds of the checks and the block-or-warn matrix, because they reflect business costs. Validating features from a domain point of view: does that column make sense in the real world, or is it an artefact of the join? And the decision to stop a model in production, which requires accountability, not probability.
+
+An extreme case of unvalidated input data is the Mars Climate Orbiter. In 1999 the probe, which cost about 125 million dollars, disintegrated in the Martian atmosphere because a contractor supplied thrust data in pound-force seconds and the NASA laboratory interpreted it as newton-seconds. The error wasn't in the flight model but in the data, and a consistency test of a few lines would have caught it. In everyday work, what saves projects isn't an exotic technique but a mundane check, such as verifying that every feature could be computed at the observation date, run because the workflow requires it as a mandatory step.
+
+## Checks on your data
+
+1. How do you tell a structural missing value from an ingestion defect before imputing it?
+
+<details>
+<summary>Show answer</summary>
+
+You compare the missing rate with the process that generates the data and ask the owner. An empty `closed_date` for tickets that are still open is structural and carries information; the same rate on a mandatory identifier is a failure. In both cases you also check the target: if the churn rate differs between rows with and without the field, the missing value is a signal to keep with an indicator.
+
+</details>
+
+2. Why does a statistic computed on the whole dataset invalidate validation, and where should it be confined?
+
+<details>
+<summary>Show answer</summary>
+
+Because the test set contributes to the estimate of the mean or median, so training contains information about data it should never have seen, inflating the metrics. It must be confined inside a pipeline that runs `fit` on the training set only and applies `transform` to test and production.
+
+</details>
+
+3. Out of 12,000 customers, 1,800 without income churn at 24% and the other 10,200 at 12%. How many lost customers are there in total, and what is the overall rate?
+
+<details>
+<summary>Show answer</summary>
+
+1,800 × 0.24 = 432 and 10,200 × 0.12 = 1,224, so 1,656 lost customers out of 12,000, that is 13.8%. The group without income churns at twice the rate of the others, so the missing value should be kept as a feature.
+
+</details>
+
+4. Which checks block the pipeline and which only open a ticket?
+
+<details>
+<summary>Show answer</summary>
+
+A duplicate primary key, an incompatible schema and a collapsed volume block it, because downstream data would be unusable. Slight distribution drift, a new column and a PSI between 0.10 and 0.25 only warn: the flow continues and an owner investigates within a defined time.
+
+</details>

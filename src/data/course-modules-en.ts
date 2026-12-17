@@ -1,0 +1,16 @@
+/**
+ * Titoli e descrizioni inglesi dei moduli che hanno lezioni tradotte (src/content/corso-en/).
+ * Un modulo senza voce qui non ha pagina /en/course/<modulo>/.
+ */
+export type EnCourseModule = { title: string; description: string; seoTitle: string; seoDescription: string };
+
+export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
+  'ai-data-workflows': {
+    title: 'AI-assisted data work',
+    description:
+      'Use generative AI and AutoML to speed up analysis, pipelines, features and decision memos without losing control, quality or ownership.',
+    seoTitle: 'AI-assisted data work | GinnyTech course',
+    seoDescription:
+      'GinnyTech module on AI for data work: analytical prompting, assisted EDA, SQL, data quality, data engineering, AutoML, leakage, drift, and ClickHouse with AI.',
+  },
+};
