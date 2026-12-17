@@ -101,4 +101,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Vectors, matrices, probability, CLT, Bayes, estimation, hypothesis tests and intuitive regression for rigorous analysts.',
   },
+  'significativita-statistica': {
+    title: 'Statistical significance and A/B testing',
+    description:
+      'Takes experimentation to a serious level with causal design, power planning, variance reduction and governance.',
+    seoTitle: 'Statistical significance and A/B testing | GinnyTech',
+    seoDescription:
+      'Experimental design, randomization, A/A, power, CUPED, peeking, Bayesian A/B, switchback tests and governance.',
+  },
 };
