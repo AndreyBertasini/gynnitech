@@ -135,15 +135,6 @@ export const CH_EN_PAGES: ChPage[] = [
     'service',
   ),
   enPage(
-    '/en/clickhouse/training/',
-    'src/pages/en/clickhouse/training.astro',
-    'Training',
-    'ClickHouse training for teams | GinnyTech',
-    'ClickHouse training for teams of analysts and data engineers: the free GinnyTech course with runnable SQL (in Italian) and tailored company workshops.',
-    'ClickHouse training for data teams',
-    'service',
-  ),
-  enPage(
     '/en/clickhouse/health-check/',
     'src/pages/en/clickhouse/health-check.astro',
     'Health check',
@@ -190,7 +181,6 @@ export const CH_EN_PAIRS: Array<{ it: string; en: string }> = [
   { it: '/clickhouse/migrazione/', en: '/en/clickhouse/migration/' },
   { it: '/clickhouse/ottimizzazione/', en: '/en/clickhouse/tuning/' },
   { it: '/clickhouse/cloud/', en: '/en/clickhouse/cloud/' },
-  { it: '/clickhouse/formazione/', en: '/en/clickhouse/training/' },
   { it: '/clickhouse/health-check/', en: '/en/clickhouse/health-check/' },
   { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/' },
   { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/' },
@@ -282,7 +272,6 @@ export const chRelatedEn: Array<{ path: string; label: string }> = [
   { path: '/en/clickhouse/migration/', label: 'Migration' },
   { path: '/en/clickhouse/tuning/', label: 'Tuning' },
   { path: '/en/clickhouse/cloud/', label: 'ClickHouse Cloud' },
-  { path: '/en/clickhouse/training/', label: 'Training' },
   { path: '/en/clickhouse/health-check/', label: 'Health check' },
   { path: '/en/clickhouse/cost-calculator/', label: 'Cost calculator' },
   { path: '/en/clickhouse/benchmark/', label: 'Benchmarks' },
@@ -302,7 +291,6 @@ export const chForm = {
       ['implementazione', 'Implementare ClickHouse (nuovo progetto)'],
       ['migrazione', 'Migrare da PostgreSQL o da un altro data warehouse'],
       ['ottimizzazione', 'Ottimizzare un cluster già in produzione'],
-      ['formazione', 'Formazione per il mio team'],
       ['poc', "Proof of Concept su un caso d'uso"],
     ],
     hostings: [
@@ -346,7 +334,6 @@ export const chForm = {
       ['implementazione', 'Implement ClickHouse (new project)'],
       ['migrazione', 'Migrate from PostgreSQL or another data warehouse'],
       ['ottimizzazione', 'Tune a cluster already in production'],
-      ['formazione', 'Training for my team'],
       ['poc', 'Proof of Concept on a use case'],
     ],
     hostings: [

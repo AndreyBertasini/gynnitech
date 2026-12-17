@@ -15,7 +15,13 @@ const legacyRedirectEntries = [
 // Nessuna pagina /en/ del corso: i vecchi URL inglesi puntano direttamente all'italiano (un solo hop).
 const englishRedirectEntries = legacyRedirectEntries.map(([source, target]) => [`/en${source}`, target]);
 
-const redirectEntries = [...legacyRedirectEntries, ...englishRedirectEntries];
+// Pagine di formazione ClickHouse rimosse: reindirizzano agli hub, ciascuno nella propria lingua.
+const removedClickhouseEntries = [
+  ['/clickhouse/formazione', '/clickhouse/'],
+  ['/en/clickhouse/training', '/en/clickhouse/'],
+];
+
+const redirectEntries = [...legacyRedirectEntries, ...englishRedirectEntries, ...removedClickhouseEntries];
 
 const isInternalPath = (value) => typeof value === 'string' && value.startsWith('/');
 

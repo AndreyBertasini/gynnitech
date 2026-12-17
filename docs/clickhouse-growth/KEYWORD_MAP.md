@@ -10,7 +10,6 @@
 | Migrazione | migrazione ClickHouse, PostgreSQL analytics performance | Commerciale/informativo | `/clickhouse/migrazione/` | articoli «Migrare da PostgreSQL», «ClickHouse vs PostgreSQL» |
 | Ottimizzazione | ottimizzazione ClickHouse, ClickHouse performance tuning | Commerciale/informativo | `/clickhouse/ottimizzazione/` | articoli «Ottimizzare le query», «Errori comuni», «ORDER BY…» |
 | Cloud | ClickHouse Cloud Italia | Comparativo | `/clickhouse/cloud/` | `/clickhouse/costi/` |
-| Formazione | formazione ClickHouse Italia | Commerciale | `/clickhouse/formazione/` | corso gratuito |
 | Real-time | ClickHouse real-time analytics | Informativo | articolo «Materialized Views…» | modulo corso real-time-analytics |
 | Alternative | alternative a BigQuery, alternative a Snowflake | Comparativo | **backlog**: articoli dedicati (richiedono confronto onesto e fonti ufficiali sui prezzi, non verificabili qui) | — |
 | Costi | quanto costa ClickHouse | Informativo/commerciale | `/clickhouse/costi/` | calcolatore |

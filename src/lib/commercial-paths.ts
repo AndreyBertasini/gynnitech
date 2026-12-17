@@ -41,7 +41,6 @@ const SERVICE = {
   ottimizzazione: link('/clickhouse/ottimizzazione/'),
   migrazione: link('/clickhouse/migrazione/'),
   cloud: link('/clickhouse/cloud/'),
-  formazione: link('/clickhouse/formazione/'),
 };
 
 export const COMMERCIAL_PATHS: CommercialPath[] = [
@@ -98,9 +97,9 @@ export const COMMERCIAL_PATHS: CommercialPath[] = [
   },
   {
     lesson: 'real-time-analytics/cheat-sheet',
-    problem: 'Un team che deve imparare ClickHouse',
-    text: 'Questa scheda raccoglie la sintassi minima del modulo. Per un team che deve usare ClickHouse in produzione, la pagina Formazione descrive il corso gratuito e i workshop aziendali su misura.',
-    service: SERVICE.formazione,
+    problem: 'Dalla sintassi a un progetto reale',
+    text: 'Questa scheda raccoglie la sintassi minima del modulo. Per portare ClickHouse in produzione nel tuo team, la pagina Implementazione descrive pilota e produzione.',
+    service: SERVICE.implementazione,
   },
   {
     lesson: 'real-time-analytics/caso-studio',

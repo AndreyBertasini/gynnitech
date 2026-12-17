@@ -148,17 +148,6 @@ export const CH_PAGES: ChPage[] = [
     kind: 'service',
   },
   {
-    path: '/clickhouse/formazione/',
-    source: 'src/pages/clickhouse/formazione.astro',
-    label: 'Formazione',
-    title: 'Formazione ClickHouse per team | GinnyTech',
-    description:
-      'Formazione ClickHouse in italiano per team di analisti e data engineer: corso gratuito GinnyTech con SQL eseguibile e workshop aziendali su misura.',
-    h1: 'Formazione ClickHouse per team di dati',
-    dateModified: '2026-12-15',
-    kind: 'service',
-  },
-  {
     path: '/clickhouse/health-check/',
     source: 'src/pages/clickhouse/health-check.astro',
     label: 'Health check',
