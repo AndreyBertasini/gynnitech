@@ -45,4 +45,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech module on real-time analytics with ClickHouse: streams, MergeTree, ingestion, aggregations, dictionaries, materialized views, CDC, dashboards and alerting.',
   },
+  'analisi-prodotto': {
+    title: 'Product analytics and growth diagnostics',
+    description:
+      'The product analyst craft in 23 lessons: North Star, tracking, funnels, activation, retention, engagement, monetization, user research, experiments, causal inference, diagnosis and the interview.',
+    seoTitle: 'Product analytics and growth diagnostics | GinnyTech',
+    seoDescription:
+      'GinnyTech course on product analytics: North Star, tracking plan, funnels, activation, retention, engagement, monetization, A/B tests, causal inference and diagnosis.',
+  },
 };
