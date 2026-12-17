@@ -96,11 +96,11 @@ export const CH_PAGES: ChPage[] = [
     path: CH_HUB_PATH,
     source: 'src/pages/clickhouse/index.astro',
     label: 'ClickHouse',
-    title: 'ClickHouse: servizi, guide e strumenti | GinnyTech',
+    title: 'ClickHouse in produzione | Guide e strumenti GinnyTech',
     description:
-      'Polo ClickHouse di GinnyTech: servizi di consulenza, guide tecniche con SQL eseguibile, health check gratuito, calcolatore dei costi e benchmark riproducibili.',
-    h1: 'ClickHouse: servizi, guide e strumenti gratuiti',
-    dateModified: '2026-12-15',
+      'Controlla il tuo cluster ClickHouse, stima i costi e confronta le query su 10 milioni di righe. Guide SQL e consulenza per migrare da PostgreSQL.',
+    h1: 'ClickHouse in produzione.',
+    dateModified: '2026-12-17',
     kind: 'hub',
   },
   {
