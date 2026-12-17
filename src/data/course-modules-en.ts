@@ -61,4 +61,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech module on marketing measurement architecture, attribution, incrementality, MMM, unit economics and executive reviews for modern marketing teams.',
   },
+  'filosofia-analisi-dati': {
+    title: 'Philosophical foundations of data analysis',
+    description:
+      'From epistemology to causal and critical depth in data work, linking evidence, models, risk and responsibility.',
+    seoTitle: 'Philosophical foundations of data analysis | GinnyTech',
+    seoDescription:
+      'Evidence, explanation, counterfactuals, misspecification, measurement theory, Goodhart, ethics and the critical reading of experiments and dashboards.',
+  },
 };
