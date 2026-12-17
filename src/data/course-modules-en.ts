@@ -93,4 +93,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Object storage, Parquet, schema evolution, modern table formats, governance and cost optimization for professional lakehouses.',
   },
+  'matematica-analisi-dati': {
+    title: 'Mathematics for data analysis',
+    description:
+      'Adds the mathematical rigor that makes models, inference, forecasting and applied regression easier to read.',
+    seoTitle: 'Mathematics for data analysis | GinnyTech',
+    seoDescription:
+      'Vectors, matrices, probability, CLT, Bayes, estimation, hypothesis tests and intuitive regression for rigorous analysts.',
+  },
 };
