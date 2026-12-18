@@ -1,0 +1,262 @@
+---
+enSlug: schema-registry-and-event-governance
+translationReviewed: true
+title: "Schema Registry and event governance"
+description: >-
+  Register Avro schemas with Schema Registry, choose the right compatibility mode, block destructive changes in CI and route invalid messages to a dead letter queue instead of discarding them.
+module: "Module 11: Kafka and event streaming"
+order: 5
+category: Technical
+headerImage: /course-headers/kafka-streaming-kafka-schema-registry-ginnytech-ad.webp
+headerImageAlt: >-
+  Schema Registry - official lesson image on GinnyTech
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - kafka-streaming/kafka-connect
+learningObjectives:
+  - Write an evolvable Avro schema by adding fields with explicit defaults and choose between BACKWARD, FORWARD and FULL with the transitive variant
+  - Automate the compatibility check in the CI pipeline by calling the Schema Registry REST API
+  - Route non-deserializable messages to a dead letter queue and estimate the losses avoided compared with silent discarding
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## A field becomes an object and the pipeline stops for the weekend
+
+Consider a constructed scenario with sample numbers. An e-commerce company has eight microservices that publish to Kafka and four systems that consume the events: the data warehouse, the data lake on S3, the anti-fraud engine and the CRM. On Friday afternoon the checkout team releases a change to the `OrderCreated` message. The `total_amount` field goes from a number (`129.90`) to an object (`{"value": 129.90, "currency": "EUR"}`), because the company is opening foreign markets.
+
+The broker accepts the message without complaint, because for Kafka every message is a sequence of bytes and the content is never interpreted. A few seconds later the connector to the data warehouse and the anti-fraud engine fail with a deserialization error. The team fixes the consumers over the weekend, but a second problem remains: the topic now contains two forms of the same field in the same partition, and a replay from the beginning of the week meets first numbers and then objects.
+
+A change of this kind cannot be repaired after the fact, because a Kafka log is immutable and the old messages cannot be rewritten. The only defense lies before publication, in a registry that knows the schemas, compares them and rejects the changes that would break the readers. Martin Kleppmann describes this format evolution problem in the chapter on data encoding of [Designing Data-Intensive Applications](https://dataintensive.net/), and schema registries are its practical application to event streams.
+
+## The wire format: five bytes instead of the schema
+
+A Schema Registry, like Confluent's or Apicurio, is a service that associates a numeric identifier with each schema. The producer registers the schema once and receives a 4-byte integer ID. Every message it publishes starts with a fixed zero byte, the magic byte, followed by the 4 bytes of the ID and the encoded content. That is 5 bytes of header.
+
+> **Key idea:** the message carries with it only a 5-byte reference to the schema, so the contract is verifiable by anyone who reads without paying the cost of transporting the schema in every record.
+
+The consumer reads the first 5 bytes, asks the registry once for the text of the schema, keeps it in memory and deserializes the following records without further network calls. The saving is substantial. Take an Avro record of 45 bytes and a schema of 900 bytes. With the schema embedded in every message the record weighs 945 bytes, 18.9 times the record with a reference, which weighs 45 + 5 = 50 bytes. On 10 million records a day the calculation is 945 bytes × 10,000,000 records = 9.45 GB with the embedded schema, against 50 bytes × 10,000,000 records = 0.5 GB with the reference: the total falls by 94.7%.
+
+```mermaid
+flowchart LR
+    P["Producer"] -->|"1. registers schema v2"| R["Schema Registry"]
+    R -->|"2. ID = 17"| P
+    P -->|"3. byte 0x00 + ID 17 + data"| K["Kafka topic"]
+    K --> C["Consumer"]
+    C -->|"4. GET schema ID 17 (once, then cache)"| R
+    R -->|"schema text"| C
+```
+
+The registry also performs a second function, more important than compactness: before assigning an ID to a new version, it compares it with the previous ones according to the configured compatibility rule. If the check fails, the registration is rejected and the producer cannot publish the new format.
+
+## The contract in Avro: a version 1 and a version 2
+
+The schema is a JSON document that declares name, fields and types. For monetary amounts a decimal type with declared precision and scale is advisable, because a `double` accumulates rounding errors in sums. Here is version 1 of `OrderCreated`.
+
+```json
+{
+  "type": "record",
+  "name": "OrderCreated",
+  "namespace": "com.example.orders",
+  "doc": "Version 1: order created by the checkout",
+  "fields": [
+    {"name": "order_id", "type": "long"},
+    {"name": "total_amount",
+     "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}}
+  ]
+}
+```
+
+The change required by the foreign market is made additively. You leave `total_amount` as it is and add a new field, `currency`, with a default value. The default is what allows a consumer updated to version 2 to read an old version 1 message in which the field does not exist: the library fills the gap with `EUR`.
+
+```json
+{
+  "type": "record",
+  "name": "OrderCreated",
+  "namespace": "com.example.orders",
+  "doc": "Version 2: adds the currency with default EUR",
+  "fields": [
+    {"name": "order_id", "type": "long"},
+    {"name": "total_amount",
+     "type": {"type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2}},
+    {"name": "currency", "type": "string", "default": "EUR"}
+  ]
+}
+```
+
+For an optional field in the strict sense, that is, one that can really be missing, you use a union with `null` in first place and `"default": null`. Order matters in Avro, because the default value must match the first type of the union.
+
+## BACKWARD, FORWARD and FULL: who reads what
+
+The compatibility rule answers a precise question about who reads whose data. With `BACKWARD` a consumer using the new schema also reads messages written with the previous schema. With `FORWARD` a consumer using the old schema also reads messages written with the new schema. With `FULL` both hold. The `_TRANSITIVE` variants extend the comparison to all registered versions instead of the last one only.
+
+| Mode | Who can lag behind | Adding a field | Removing a field |
+| --- | --- | --- | --- |
+| `BACKWARD` | Nobody: consumers are updated first | Allowed only with a default | Allowed |
+| `FORWARD` | Consumers can update after the producers | Allowed | Allowed only if the field had a default |
+| `FULL` | Both, relative to the previous version | Allowed only with a default | Allowed only if the field had a default |
+| `BACKWARD_TRANSITIVE` | As BACKWARD, over all historical versions | Allowed only with a default | Allowed |
+
+The choice depends on who controls the release order. If you can update the downstream consumers first and then the producers, `BACKWARD_TRANSITIVE` is sufficient and guarantees that a full replay of the whole topic works. If dozens of consumers belong to independent teams and producers can ship before everyone has updated, you need `FULL_TRANSITIVE`.
+
+The non-transitive variant has a limit that emerges only after weeks. A `v3` is compared with `v2` alone, so two steps each valid can produce a `v3` that no longer reads the `v1` messages still present in a compacted topic or one with long retention. In topics that are re-read from the beginning, the transitive form is the only one that offers the desired guarantee.
+
+## Registering and verifying from the command line
+
+The registry exposes a REST API. The following block sets the transitive mode on the topic's subject, then checks whether version 2 is compatible with the registered versions before registering it. The subject follows the default strategy `<topic>-value`.
+
+```bash
+# Set the subject's compatibility: every new version is compared with all the previous ones
+curl -s -X PUT -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+  --data '{"compatibility": "BACKWARD_TRANSITIVE"}' \
+  http://schema-registry:8081/config/orders.created.v1-value
+
+# Check compatibility without registering: jq wraps the schema in the "schema" field
+jq -Rs '{schema: .}' order_created_v2.avsc \
+  | curl -s -X POST -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+      --data @- \
+      http://schema-registry:8081/compatibility/subjects/orders.created.v1-value/versions/latest
+# Expected response: {"is_compatible":true}
+
+# Register version 2 only after the check, returns the assigned ID
+jq -Rs '{schema: .}' order_created_v2.avsc \
+  | curl -s -X POST -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+      --data @- http://schema-registry:8081/subjects/orders.created.v1-value/versions
+```
+
+If you try the same check with the schema that turns `total_amount` into a record, the response is `{"is_compatible":false}`, because a reader with the new type cannot interpret the decimal bytes of version 1. The error surfaces on the developer's computer, before any release.
+
+## The CI check blocks the change before the merge
+
+The verification API becomes a governance tool when it runs automatically on every pull request. The following job, written for GitHub Actions, extracts the modified schemas and compares them with the test registry. If even a single schema is incompatible, the job ends with an error and the pull request cannot be merged.
+
+```yaml
+# Avro schema compatibility check on every pull request
+name: schema-compatibility
+on:
+  pull_request:
+    paths: ["schemas/**/*.avsc"]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check compatibility against the registry
+        env:
+          REGISTRY: http://schema-registry.staging:8081
+        run: |
+          for f in schemas/*.avsc; do
+            subject="$(basename "$f" .avsc)-value"
+            ok=$(jq -Rs '{schema: .}' "$f" \
+              | curl -s -X POST -H "Content-Type: application/vnd.schemaregistry.v1+json" \
+                  --data @- "$REGISTRY/compatibility/subjects/$subject/versions/latest" \
+              | jq -r '.is_compatible')
+            # A subject not yet registered returns an error: we treat it as new
+            if [ "$ok" = "false" ]; then echo "INCOMPATIBLE: $f"; exit 1; fi
+          done
+```
+
+The cost of the check is a few seconds per pull request. The cost avoided is the weekend of investigation of the initial case, with four systems down and a topic with two forms of the same field.
+
+## Invalid messages: a dead letter queue instead of discarding
+
+Even with a registry and a well-configured CI, a non-conforming message can arrive: a legacy producer, a serialization error, a message sent by hand. The wrong reaction is to ignore it. Many connectors offer an option to skip malformed messages up to a threshold, for example 10,000, and doing so looks like a quick way to unblock the queue.
+
+A calculation with sample numbers shows the damage. Suppose that after a faulty release 40% of the 500 messages per second are no longer deserializable. The invalid messages are 500 × 0.40 = 200 per second, so 200 × 3,600 = 720,000 in one hour. With silent discarding the pipeline looks green and you lose 720,000 events an hour without knowing which ones. With a dead letter queue you keep them all, with the original payload and the reason for the error, and you can correct and re-inject them later.
+
+```python
+# Consumer with Avro deserialization and a dead letter queue for invalid messages
+from confluent_kafka import Consumer, Producer
+from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroDeserializer
+from confluent_kafka.serialization import SerializationContext, MessageField
+
+registry = SchemaRegistryClient({"url": "http://schema-registry:8081"})
+deserialize = AvroDeserializer(registry)
+dlq = Producer({"bootstrap.servers": "kafka-1:9092"})
+consumer = Consumer({"bootstrap.servers": "kafka-1:9092",
+                     "group.id": "cg-warehouse-orders",
+                     "enable.auto.commit": False})
+consumer.subscribe(["orders.created.v1"])
+
+def process(order: dict) -> None:
+    ...  # write to the data warehouse, idempotent
+
+while True:
+    msg = consumer.poll(1.0)
+    if msg is None or msg.error():
+        continue
+    try:
+        order = deserialize(msg.value(), SerializationContext(msg.topic(), MessageField.VALUE))
+        process(order)
+    except Exception as exc:
+        # The original message stays intact, with the reason in the header
+        dlq.produce("orders.created.v1.dlq", value=msg.value(), key=msg.key(),
+                    headers=[("error", str(exc).encode()),
+                             ("source", f"{msg.topic()}[{msg.partition()}]@{msg.offset()}".encode())])
+        dlq.poll(0)
+    consumer.commit(message=msg, asynchronous=False)
+```
+
+The metric to keep under control is the length of the dead letter queue, which in a healthy pipeline stays at zero. A non-zero value is not an incident in itself, it is proof that the capture mechanism works, but it must generate an alert and a review within a set time.
+
+## When the change is truly destructive
+
+There are changes that no additive rule can express, such as changing the primary key of an event or restructuring the whole domain. In that case the correct path is a new topic with the version in the name, for example `orders.created.v2`, and a dual-publication phase. The producer writes for a period to both topics, consumers migrate one at a time and the old topic is closed only when no group reads it anymore.
+
+The deprecation of a field also follows a gradual path. First you stop using it in the consumers, then you declare it with a default in the schema, and only at the end do you remove it, and this step is allowed only if the field had a default value. The interval between steps must cover the topic's retention, otherwise old messages with the field remain in the log and a new reader meets them anyway.
+
+## Three errors in schema management
+
+### Adding a required field without a default
+
+The symptom is an updated consumer that fails on yesterday's messages with a missing-field error. It happens because the new producer always writes the field and declaring a default value seems superfluous. It is fixed by adding `"default": "EUR"` or a `["null", "string"]` union with `"default": null`, so the registry accepts the version in `BACKWARD` mode.
+
+### Changing the type or name of an existing field
+
+The symptom is a topic that no schema can read from start to finish anymore. It happens because renaming `total_amount` to `gross_amount` or turning it into a record seems a local change, while in the immutable log the old messages keep the old form. It is fixed by leaving the field and adding a new one, keeping both populated during the deprecation.
+
+### Skipping malformed messages with a high threshold
+
+The symptom is an always-green pipeline with a row count lower than the events produced. It happens because skipping messages immediately unblocks the queue and the cost is not visible. It is fixed by routing errors to a dead letter queue with payload and reason, and by comparing the number of events produced with those written downstream.
+
+## Check before approving a schema change
+
+1. A new field `currency` is added without a default in `BACKWARD` mode. Why is the registration rejected?
+
+<details>
+<summary>Show answer</summary>
+
+With `BACKWARD` a consumer on the new version must be able to read messages written with the previous one. In those messages `currency` does not exist and, without a default value, the reader does not know what to assign. By adding `"default": "EUR"` the library fills the missing field and the registry accepts the version.
+
+</details>
+
+2. An Avro record weighs 45 bytes and the schema 900 bytes. How much do 10 million messages occupy with the embedded schema and with the Schema Registry wire format?
+
+<details>
+<summary>Show answer</summary>
+
+With the embedded schema each message weighs 945 bytes, so 945 × 10,000,000 = 9.45 GB. With the wire format it weighs 45 + 5 = 50 bytes, so 50 × 10,000,000 = 0.5 GB, about one nineteenth.
+
+</details>
+
+3. Why is `BACKWARD_TRANSITIVE` preferable to `BACKWARD` for a topic with 30-day retention?
+
+<details>
+<summary>Show answer</summary>
+
+`BACKWARD` compares the new version only with the last registered one. After a few steps a `v3` might no longer read the `v1` messages still present in the topic. The transitive form compares with all the versions, so a replay of the whole history always works.
+
+</details>
+
+4. After a release, 40% of 500 messages per second are not deserializable. How many events do you lose in an hour if you skip the malformed ones and how many do you keep with a dead letter queue?
+
+<details>
+<summary>Show answer</summary>
+
+The invalid messages are 500 × 0.40 = 200 per second, so 200 × 3,600 = 720,000 in one hour. By skipping them you lose them all without knowing; with the dead letter queue you keep them with payload and reason for the error and can re-inject them after the fix.
+
+</details>

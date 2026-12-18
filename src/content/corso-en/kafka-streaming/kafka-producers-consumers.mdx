@@ -1,0 +1,227 @@
+---
+enSlug: producers-consumers-and-serialization
+translationReviewed: true
+title: "Producers, consumers and serialization"
+description: >-
+  Configure an idempotent producer with compressed batching, choose a partitioning key that balances the partitions, commit offsets only after the write and decide between compressed JSON and typed binary formats.
+module: "Module 11: Kafka and event streaming"
+order: 3
+category: Technical
+headerImage: /course-headers/kafka-streaming-kafka-producers-consumers-ginnytech-ad.webp
+headerImageAlt: >-
+  Kafka Producers and Consumers - official lesson image on GinnyTech
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - kafka-streaming/kafka-fondamenti
+learningObjectives:
+  - Configure the producer's acks, idempotence, linger and compression according to the delivery guarantee promised
+  - Compute the skew between partitions for a key and predict the lag it produces when a partition is saturated
+  - Write a Python consumer that commits offsets only after the confirmed insert and respects max.poll.interval.ms
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## Five hundred lost orders and eleven idle workers
+
+Consider a constructed scenario with sample numbers. A pipeline reads the topic `orders.created.v1`, with 12 partitions, and inserts the orders into an analytical table. The consumer uses `enable.auto.commit=true` with `auto.commit.interval.ms=5000`, the producer uses `country_code` as the message key and Italy generates 88% of the orders.
+
+The first failure happens in three moments. At second 0 the consumer receives 500 messages with one `poll()`. At second 5 the insert into the database is still blocked by a network slowdown, but the client's internal timer fires and records the offset in Kafka as completed. At second 7 the process crashes on a timeout. On restart it resumes from the next offset, and the 500 orders never reached the database and are not re-read.
+
+The second failure concerns distribution. The key `IT` is turned into a partition by the `murmur2` hash and always ends up in the same place: 88% of the whole company's traffic goes to one partition, while the other eleven stay almost empty and their workers wait. The third is the format: uncompressed JSON, with the same field names repeated in every message.
+
+The three causes are independent and have a common origin: leaving the client libraries' default values in a pipeline that treats them as a choice already made. Each default is a compromise designed for a generic case, and here it must be replaced with a compromise chosen on real traffic.
+
+## Idempotence: how the broker discards duplicates
+
+A producer retries sending when it does not receive the confirmation within the expected time. Without other precautions a retry has two outcomes: if the first send had not arrived, the message is written once; if instead it had arrived and only the ACK was lost, the message is written twice. From its own point of view the producer cannot tell the two cases apart.
+
+> **Key idea:** with `enable.idempotence=true` the broker recognizes an already written batch thanks to the sequence number, and silently discards it, so a retry can never produce a duplicate in the same partition.
+
+The mechanism works like this. At startup the broker assigns the producer an identifier, the Producer ID. The client numbers each batch with an increasing sequence for each partition. If a batch arrives with an already seen sequence, the broker answers with success without rewriting it. If a sequence gap arrives, it answers with an error and the client stops, because a gap indicates a lost message.
+
+```mermaid
+sequenceDiagram
+    participant P as Producer (PID 7)
+    participant B as Broker
+    P->>B: Batch seq=41, 20 messages
+    B-->>P: ACK lost on the network
+    P->>B: Retry: batch seq=41
+    B->>B: Sequence 41 already written: discard
+    B-->>P: ACK (no duplicate in the log)
+    P->>B: Batch seq=42
+```
+
+Idempotence guarantees the absence of duplicates per producer session and per partition. It does not protect against an application restart that resends the same data with a new Producer ID, and it does not cover writes across several topics: for those you need transactions, covered later in the module.
+
+## A producer configured for real work
+
+There are five settings to combine. `acks=all` makes it wait for confirmation from all replicas synchronously, `enable.idempotence=true` activates deduplication, `linger.ms` makes the producer wait before sending to fill the batch, `batch.size` sets the maximum batch size and `compression.type=zstd` compresses each batch.
+
+```python
+# Idempotent producer with compressed batching for the orders topic
+import json
+from confluent_kafka import Producer
+
+producer = Producer({
+    "bootstrap.servers": "kafka-1:9092,kafka-2:9092,kafka-3:9092",
+    "acks": "all",                 # confirmation from all in-sync replicas
+    "enable.idempotence": True,    # per-partition sequences, no duplicates from retries
+    "linger.ms": 20,               # waits up to 20 ms to fill the batch
+    "batch.size": 65536,           # 64 KB per batch
+    "compression.type": "zstd",    # compresses the whole batch, not the single message
+})
+
+def on_delivery(err, msg):
+    # Reports every message not delivered after all retries
+    if err is not None:
+        print(f"delivery failed on {msg.topic()}[{msg.partition()}]: {err}")
+
+def publish_order(order: dict) -> None:
+    # High-cardinality key: order_id spreads the load over all partitions
+    producer.produce("orders.created.v1",
+                     key=str(order["order_id"]),
+                     value=json.dumps(order).encode("utf-8"),
+                     on_delivery=on_delivery)
+    producer.poll(0)
+
+# Before closing the process, empty the internal buffer
+producer.flush(10)
+```
+
+A 400-byte JSON message at 12,000 messages per second produces 4,800,000 bytes per second, about 4.6 MB/s. With `linger.ms=20` over 12 partitions, each partition receives 1,000 messages per second and the producer accumulates about 20 per batch, that is, 8,000 uncompressed bytes. With a compression ratio of 4 to 1, typical for JSON with repeated field names, the batch weighs 2,000 bytes and traffic drops to about 1.2 MB/s, a 75% reduction. With `linger.ms=0` each batch would contain a single 400-byte message and compression would remain almost useless, because it works on the set of rows and not on the single one.
+
+## The partitioning key and the skew
+
+The default partitioner computes `murmur2(key) mod number_of_partitions`. The key serves two purposes: keeping all the messages of the same entity on the same partition, to preserve their order, and distributing the load. With a low-cardinality key the second purpose fails. If the key takes three values, at most three partitions out of twelve receive data and the other nine stay at zero forever.
+
+A useful measure is the skew, the ratio between the number of messages of the most loaded partition and the average. In a 12-partition topic the average is 1 / 12 = 8.3% of the traffic. With the key `country_code`, the partition hosting `IT` receives about 88% of the traffic, so the skew is 88 / 8.3 ≈ 10.6. With `order_id`, which has millions of distinct values, each partition receives about 8.3% and the skew stays close to 1.0, with a practical threshold of 1.05.
+
+The consequences are computed on worker capacity. Suppose each worker handles at most 1,500 messages per second and total traffic is 12,000 messages per second. With `order_id`, each partition receives 12,000 / 12 = 1,000 messages per second, below the 1,500 available. With `country_code`, the Italy partition receives 12,000 × 0.88 = 10,560 messages per second against the 1,500 the worker handles, so the lag grows by 10,560 − 1,500 = 9,060 messages per second. In one hour that is 9,060 × 3,600 ≈ 32.6 million messages of backlog, and adding workers does not help, because a partition is read by a single consumer of the group.
+
+To check the skew on a real topic it is enough to compare the end offset of each partition. The following command prints a `topic:partition:offset` line you can compare against the average.
+
+```bash
+# End offset per partition: the more uniform the values, the better the key
+kafka-get-offsets.sh --bootstrap-server kafka-1:9092 --topic orders.created.v1 --time -1 \
+  | awk -F: '{ n[$2]=$3; s+=$3; if ($3>m) m=$3 }
+             END { avg=s/length(n); printf "skew max/avg = %.2f\n", m/avg }'
+# With a healthy key the result must stay below 1.05
+```
+
+## Commit after the write in the consumer
+
+With `enable.auto.commit=true` the client marks as read the offsets returned by the last `poll()` at fixed intervals, without knowing what the application did with them. If the database write fails after the commit, those messages are never proposed again. With manual commit the order becomes read, write, wait for confirmation and only then commit. If the process dies before the commit, it restarts from the last confirmed offset and re-reads the batch: it is at-least-once semantics, which can duplicate but does not lose.
+
+```python
+# Consumer with manual commit after the confirmed insert
+from confluent_kafka import Consumer
+import clickhouse_connect, json
+
+consumer = Consumer({
+    "bootstrap.servers": "kafka-1:9092",
+    "group.id": "cg-clickhouse-orders-prod",
+    "enable.auto.commit": False,          # the application decides the commit
+    "auto.offset.reset": "earliest",
+    "max.poll.interval.ms": 300000,       # 5 minutes between two polls
+})
+consumer.subscribe(["orders.created.v1"])
+db = clickhouse_connect.get_client(host="clickhouse-1")
+
+while True:
+    batch = consumer.consume(num_messages=5000, timeout=1.0)
+    rows = []
+    for m in batch:
+        if m.error():
+            continue
+        o = json.loads(m.value())
+        # Partition and offset stay in the row: needed for audit and deduplication
+        rows.append([o["order_id"], o["customer_id"], o["amount_eur"],
+                     m.partition(), m.offset()])
+    if rows:
+        db.insert("orders_ingested", rows,
+                  column_names=["order_id", "customer_id", "amount_eur",
+                                "kafka_partition", "kafka_offset"])
+        consumer.commit(asynchronous=False)   # only after the database confirmation
+```
+
+Since a restart can re-read a batch, the destination table must tolerate repeated rows. The pair `(kafka_partition, kafka_offset)` uniquely identifies a message, and a table with a replacement rule on that pair, or an upstream uniqueness check, makes the re-read harmless.
+
+The time between two polling calls must be governed with a calculation. The broker considers dead a consumer that does not call `poll()` within `max.poll.interval.ms`, by default 300 seconds, and reassigns its partitions. With 10,000 messages per batch and a call to an external API of 36 ms per message, the batch takes 10,000 × 0.036 s = 360 seconds, which exceed the 300 seconds allowed. The group starts a rebalance, another consumer begins reprocessing the same messages and the first, when it tries to commit, receives an error. A prudent rule is that the processing time of a batch stay under a third of the limit, that is, under 100 seconds: with 36 ms per message, `max.poll.records` should not exceed about 2,700.
+
+## Serialization: compressed JSON or typed binary formats
+
+Kafka treats messages as sequences of bytes, and the format is up to you. JSON is readable and requires no tools, but it repeats field names in every record and does not prevent sending a string where a number is expected. Avro and Protobuf encode data in binary according to a schema, save space because they do not repeat the names and allow validating the content at the source through a Schema Registry. An example of the same order in JSON, with long names, shows where space is lost.
+
+```json
+{
+  "transaction_timestamp_utc": "2026-11-17T09:30:00Z",
+  "customer_identifier": 4281,
+  "order_total_amount_eur": 129.90
+}
+```
+
+For this record the names of the three fields take about 60 bytes out of 120 in total, that is, half. Batch compression with `zstd` recovers most of this waste, because repeated names compress well, and the comparison with binary becomes less sharp than it seems at first sight.
+
+| Criterion | JSON with zstd | Avro or Protobuf with Schema Registry |
+| --- | --- | --- |
+| Payload readability | Immediate, even with a simple command-line consumer | Requires the deserializer and the schema |
+| Type validation | Only downstream, if implemented | At the source, the producer cannot register an incompatible schema |
+| Size for the same data | Good with large batches, poor with `linger.ms=0` | Compact even before compression |
+| Suited to | Pipelines internal to one team, webhook integrations | Several independent teams and over 5,000 events per second |
+
+The practical criterion is the organization before the volume. When several teams publish on the same topic, a verifiable contract avoids discovering a wrong type in production. When a single team owns producer and consumer, compressed JSON with validation at ingestion is simpler to manage and inspect.
+
+## Three errors that lose data or block partitions
+
+### Auto-commit active with a write to an external database
+
+The symptom is a hole in the orders after a crash, with no visible errors. It happens because the commit timer does not know the outcome of the insert and marks as read messages the database has not yet accepted. It is fixed with `enable.auto.commit=false` and a synchronous commit after the confirmation, accepting some re-reads.
+
+### A categorical key as the partitioning key
+
+The symptom is a partition with growing lag while the others are empty. It happens because the message key is confused with a database partitioning clause, thinking it serves to group by country or channel. It is fixed by using a high-cardinality key such as `order_id` and checking the skew with the end offsets per partition.
+
+### Long processing between two polls
+
+The symptom is a storm of rebalances with commit errors and messages processed twice. It happens because a large batch with one external call per message exceeds `max.poll.interval.ms` and the broker expels the consumer. It is fixed by reducing `max.poll.records`, moving slow calls out of the loop or raising the limit only after measuring the real time per batch.
+
+## Check of a producer and a consumer before release
+
+1. A producer sends a batch, the ACK is lost and the client retries. With `enable.idempotence=true` how many times is the message written to the log?
+
+<details>
+<summary>Show answer</summary>
+
+Only once. The broker recognizes the already seen sequence number for that Producer ID and that partition, answers with success without rewriting the batch and the log contains no duplicates.
+
+</details>
+
+2. A topic has 12 partitions and 12,000 messages per second. The key concentrates 88% of the traffic on one partition and the worker handles 1,500 per second. By how much does the lag grow every second?
+
+<details>
+<summary>Show answer</summary>
+
+The partition receives 12,000 × 0.88 = 10,560 messages per second and the worker handles 1,500, so the lag grows by 10,560 − 1,500 = 9,060 messages per second. Adding consumers to the group changes nothing, because a partition is assigned to a single consumer.
+
+</details>
+
+3. A consumer processes 10,000 messages per batch at 36 ms each and `max.poll.interval.ms` is 300,000. What happens, and which `max.poll.records` is prudent?
+
+<details>
+<summary>Show answer</summary>
+
+The batch takes 10,000 × 0.036 = 360 seconds, beyond the 300 allowed: the broker considers the consumer dead and starts a rebalance. To stay under a third of the limit, that is, 100 seconds, at most about 100 / 0.036 ≈ 2,700 records per batch are needed.
+
+</details>
+
+4. Why does `linger.ms=0` reduce the advantage of zstd compression?
+
+<details>
+<summary>Show answer</summary>
+
+Compression works on the whole batch. With `linger.ms=0` the producer sends immediately and each batch often contains a single message, for example 400 bytes, so there is no repeated data to compress. With `linger.ms=20` the batch collects dozens of similar messages and the compression ratio grows.
+
+</details>

@@ -1,0 +1,218 @@
+---
+enSlug: introduction-to-streaming-with-kafka
+translationReviewed: true
+title: "Introduction to streaming with Kafka"
+description: >-
+  Why a partitioned commit log is not a queue: offsets, keys, consumer groups and retention, with the calculation of partitions and disk for an order stream and the replay of a weekend bug.
+module: "Module 11: Kafka and event streaming"
+order: 1
+category: Technical
+headerImage: /course-headers/kafka-streaming-introduzione-streaming-ginnytech-ad.webp
+headerImageAlt: >-
+  Kafka Introduction - official lesson image on GinnyTech, created by AD
+difficulty: avanzato
+duration: 40 min
+prerequisites: []
+learningObjectives:
+  - Distinguish an immutable commit log from a destructive queue in terms of replay, fan-out and ordering by key
+  - Compute the number of partitions and disk space of a topic from peak events per second, message size and retention
+  - Create a topic with kafka-topics.sh, publish with a key from Python and roll back the offsets of a single consumer group
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A B2B company distributes order events over a RabbitMQ queue, where the broker deletes the message the moment the first worker answers with `ACK`. A new developer connects the invoicing service to the same queue the data warehouse connector reads from. From that day on each system receives only half of the orders and no log reports anything strange. Three days later a bug in the parser emerges, which ignored the `vat_amount` field from Friday to Sunday, and the team discovers that the weekend messages no longer exist anywhere. It is a constructed scenario with sample numbers, but the mechanisms are real: the cause is not a hardware failure, it is the use of a destructive queue where an event log that keeps history was needed.
+
+## Three days of orders deleted after the ACK
+
+The platform in the scenario generates 80,000 order events a day, and those events must reach three systems: the anti-fraud engine, invoicing and the data warehouse in ClickHouse. In the initial design there is a single AMQP queue, and the broker delivers messages to the connected consumers in turn, in *round-robin*. With two consumers on the same queue, even messages go to invoicing and odd ones to the warehouse. Both see 50% of the traffic, each convinced it sees all of it.
+
+The second incident is more expensive. The bug on the `vat_amount` field produces three days of wrong data, equal to 3 days × 80,000 events = 240,000 orders to recompute. But the worker confirmed every read with `ACK`, and after the confirmation the broker frees memory and disk. The material to reprocess is gone.
+
+> **Key idea:** a queue keeps a message until someone consumes it, a log keeps it until retention expires, regardless of how many times and by whom it has been read.
+
+The structural difference is this, and it follows from the original design of Kafka described by [Kreps, Narkhede and Rao in 2011](https://notes.stephenholiday.com/Kafka.pdf): treating the event stream as an append-only file on disk, where each reader keeps its own bookmark.
+
+| Aspect | Work queue (RabbitMQ, SQS) | Commit log (Kafka) |
+|---|---|---|
+| After reading | The message is removed | The message stays until retention |
+| Several independent readers | They split the messages | Each group receives them all |
+| Re-reading the past | Not possible | You move the offset back |
+| Ordering | Per queue, lost with several workers | Per partition, hence per key |
+| Typical use | Background jobs (email, PDF) | Domain event streams |
+
+## The append-only log: why reading does not consume
+
+A Kafka *topic* is a log file divided into segments. New events are always added at the tail and receive a progressive number that never changes, the **offset** (0, 1, 2, ...). Reading a message means reading the file starting from a given offset: the operation modifies nothing, which is why ten different readers do not get in each other's way. The broker deletes data only by expiry, according to `retention.ms` or `retention.bytes`, and not as an effect of reads.
+
+This also changes the consumer's responsibility. In the queue model the broker knows what has been delivered. In the log model the broker knows only the position of each group, stored in the internal topic `__consumer_offsets`, and the consumer decides when to advance it (the *commit*). If the consumer dies halfway through its work, on restart it resumes from the last confirmed offset, and a message may be reprocessed. For this reason Kafka consumers must be written to be idempotent, a theme that returns in the lessons on producers, consumers and connectors.
+
+```mermaid
+flowchart LR
+    P["Orders producer"] -->|append| L["Topic orders.events.v1 (6 partitions)"]
+    L --> G1["Group cg-fraud (offset 41,200)"]
+    L --> G2["Group cg-billing (offset 41,150)"]
+    L --> G3["Group cg-clickhouse (offset 12,000, after the reset)"]
+```
+
+The diagram shows three groups with three different offsets on the same log. The warehouse group has been moved back for the replay, and the other two did not notice.
+
+## Partitions, keys and event ordering
+
+A single file on a single disk does not scale, so the topic is divided into $P$ **partitions** distributed across the brokers. Each partition is an independent log with its own offset numbering. Kafka guarantees arrival order only within the same partition, and no guarantee across different partitions.
+
+The producer chooses the partition by computing the hash of the message key, in practice `murmur2(key) mod P`. All events with the same key end up in the same partition and are read in the order in which they were written. If the key is `order_id`, the sequence `OrderCreated`, `OrderPaid`, `OrderShipped` of a single order stays consistent, while events of different orders can mix without harm.
+
+With a null key the producer distributes messages across the partitions in rotation. Throughput is balanced, but ordering among related events is lost, because different partitions are read at different speeds. The choice of key is therefore a modeling decision: the right key is the identifier of the entity whose causal sequence matters, with cardinality high enough to spread the load uniformly. A key such as `country` with 70% of orders in Italy produces a *hot partition* that alone receives 70% of the traffic.
+
+There is a constraint worth knowing right away. The number of partitions can be increased after creation, but `murmur2(key) mod P` changes as $P$ changes. After the increase, the same key can land on a different partition, and for a while the events of the same order find themselves distributed over two logs. So you choose $P$ with a growth margin from the start.
+
+## Consumer groups: fan-out across systems, parallelism within the group
+
+Every application that reads a topic declares a `group.id`, and Kafka keeps one offset for each group-partition pair. Different groups read independently and each receives 100% of the messages: this is *fan-out*. Within the same group, instead, each partition is assigned to a single consumer at a time, and the work is divided without duplicating reads.
+
+From this follows the ceiling on parallelism. With 6 partitions a group can use at most 6 active consumers. If you start 10, four remain idle waiting to take over from the first six in case of a crash. To increase read parallelism you need more partitions, not more instances.
+
+In the initial scenario the mistake was the mirror image. Invoicing and the warehouse were two different applications but, being connected to the same queue, they received the same messages in turn. In Kafka the same mistake is made by assigning the same `group.id` to two services: the broker treats them as two instances of the same application and splits the partitions between them.
+
+## Sizing a topic: partitions and disk for the order stream
+
+Sizing is a calculation, and it is best done before creating the topic. Take the scenario's sample numbers: peak of 1,200 events per second, average message of 600 bytes, the invoicing consumer processes 400 events per second per instance (it writes to a transactional database), retention of 7 days and replication factor 3.
+
+Minimum partitions for the slowest consumer:
+
+1. Peak 1,200 events/s ÷ 400 events/s per instance = 3 instances, hence at least 3 partitions.
+2. The platform expects to double traffic within a year: 2,400 events/s ÷ 400 = 6 instances.
+3. The write constraint per partition does not weigh: 2,400 events/s × 600 bytes = 1.44 MB/s, well below the roughly 10 MB/s a partition can sustain. Result: 6 partitions.
+
+Disk space, at an average steady rate of 80,000 events per day:
+
+1. Daily volume: 80,000 events × 600 bytes = 48,000,000 bytes = 48 MB.
+2. Retention of 7 days: 48 MB × 7 = 336 MB per replica.
+3. With replication factor 3: 336 MB × 3 = 1,008 MB, about 1 GB.
+4. With a 30% operating margin: 1,008 MB × 1.3 = 1,310 MB.
+
+These are tiny numbers, and that is useful information: for this volume the cost of a long retention is negligible, and cutting it to an hour to save disk would be a false saving. The weekend replay, finally, costs little in time too: re-reading 240,000 events at 50,000 events per second takes 240,000 ÷ 50,000 = 4.8 seconds.
+
+## Three errors in the first Kafka flow
+
+The following three errors are the most frequent in a first project, and all stem from still reasoning in terms of queues.
+
+```bash
+# ERROR 1: a single partition and one-hour retention, no replay possible
+kafka-topics.sh --bootstrap-server kafka-1:9092 --create \
+  --topic orders.events.v1 --partitions 1 --replication-factor 1 \
+  --config retention.ms=3600000
+
+# ERROR 2: two different applications with the same group.id
+kafka-console-consumer.sh --bootstrap-server kafka-1:9092 \
+  --topic orders.events.v1 --group shared-app
+```
+
+### The same group.id for two services with different purposes
+
+The symptom is that invoicing and the data warehouse each receive a fraction of the orders, with no errors in the logs. It seems reasonable because the `group.id` looks like a simple label. In reality it identifies a logical application: with 6 partitions and one instance per service, 3 partitions go to one service and 3 to the other. The fix is a descriptive and unique `group.id` for each system (`cg-billing-prod`, `cg-clickhouse-sink-prod`), registered in the company catalog.
+
+### Null key on related events
+
+The symptom is an order in an inconsistent state, for example canceled before being created. It happens because with `key = null` the events of the same order end up on different partitions, read at different speeds: `OrderCancelled` on partition 4 can be processed two seconds before `OrderCreated` on partition 1. The fix is to always publish with `order_id` as the key.
+
+### Retention of a few hours to save disk
+
+The symptom shows up on Monday morning, when the Friday-evening bug has been discovered but the weekend data have already been deleted by the log cleaner. The temptation to cut retention comes from the cost of disk, which for a 48 MB-a-day stream is negligible. You avoid it by setting retention on the longest realistic error detection time, with a minimum of 7 days to cover weekends and holidays.
+
+## Creating the topic, publishing with a key and re-running the replay
+
+The correct topic for the scenario has 6 partitions, replication 3 and retention of 7 days, that is, 604,800,000 ms. With `min.insync.replicas=2` and `acks=all` on the producer side, the next lesson explains why the triad protects against data loss.
+
+```bash
+# 1. Topic creation: 6 partitions, RF=3, retention 7 days (604800000 ms)
+kafka-topics.sh --bootstrap-server kafka-1:9092 --create \
+  --topic orders.events.v1 --partitions 6 --replication-factor 3 \
+  --config min.insync.replicas=2 --config retention.ms=604800000
+
+# 2. State of the warehouse group: current offset, end of log and LAG per partition
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 \
+  --describe --group cg-clickhouse-sink-prod
+
+# 3. Replay: after the fix on the VAT calculation, move only this group back to Friday 00:00 UTC
+# (the group must be stopped, otherwise the command refuses the operation)
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 \
+  --group cg-clickhouse-sink-prod --topic orders.events.v1 \
+  --reset-offsets --to-datetime 2026-11-06T00:00:00.000 --execute
+```
+
+The Python producer that uses `order_id` as the key guarantees the ordering of the events of each order:
+
+```python
+# Minimal producer with key: events of the same order_id -> same partition
+import json
+from confluent_kafka import Producer
+
+producer = Producer({
+    "bootstrap.servers": "kafka-1:9092",
+    "acks": "all",                 # confirmation from all in-sync replicas
+    "enable.idempotence": True,    # retries do not create duplicates
+})
+
+def publish(event: dict) -> None:
+    producer.produce(
+        topic="orders.events.v1",
+        key=event["order_id"],
+        value=json.dumps(event),
+    )
+
+publish({"order_id": "ORD-901", "type": "OrderCreated", "vat_amount": 22.0})
+publish({"order_id": "ORD-901", "type": "OrderPaid", "vat_amount": 22.0})
+producer.flush()  # waits for the confirmations before exiting
+```
+
+After the reset, `cg-billing-prod` and `cg-fraud-engine-prod` keep working on the most recent offset. Only the warehouse group rewinds the tape and repopulates the table with the 240,000 orders of the weekend.
+
+## Distributed log or work queue: how to decide
+
+Kafka is not the answer to every messaging problem. The criterion is clear-cut: Kafka makes sense when the same stream must be read independently by several systems, when you need ordering by key at high throughput, or when you need to re-read the past to repair bugs or feed new models. A traditional queue (RabbitMQ, AWS SQS) is more suitable when you just need to distribute jobs to a pool of workers, such as sending an email or generating a PDF, with priorities and deletion once the work is done.
+
+The opposite error is paid for in complexity. Setting up a Kafka cluster for 500 password-confirmation emails a day adds brokers, partitions and coordination to a problem a queue solves with a managed service. Feeding the data lake with SQS instead forces you to duplicate queues with SNS and still offers no seven-day replay.
+
+This lesson does not go into the controller's consensus protocol (KRaft versus ZooKeeper) or transactions across partitions. Both topics are taken up in the lesson on architecture.
+
+## Check before introducing a topic into the architecture
+
+1. Does the flow really require several independent readers, high throughput or replay, or is a point-to-point task queue enough?
+
+<details>
+<summary>Show answer</summary>
+
+If there is only one reader, messages are deleted once the work is done and replay is not needed, a managed queue is simpler. Kafka is justified by at least one of fan-out, ordering by key at high volume and re-reading the past.
+
+</details>
+
+2. A topic has 6 partitions and a group starts 10 consumers. How many work and how many stay idle?
+
+<details>
+<summary>Show answer</summary>
+
+6 work, one partition per consumer, and 4 stay idle as a reserve. To use all 10 instances you need at least 10 partitions, remembering that increasing $P$ changes the assignment of keys.
+
+</details>
+
+3. The flow has a peak of 900 events/s, 500-byte messages, a consumer at 300 events/s per instance, 5-day retention and RF=3. How many minimum partitions are needed and how much disk is needed at a steady rate of 60,000 events a day?
+
+<details>
+<summary>Show answer</summary>
+
+Minimum partitions: 900 ÷ 300 = 3. Disk: 60,000 × 500 bytes = 30 MB a day, × 5 days = 150 MB per replica, × 3 = 450 MB, about 585 MB with the 30% margin.
+
+</details>
+
+4. Which metric do you watch from day one on every group, and how is it computed?
+
+<details>
+<summary>Show answer</summary>
+
+The consumer lag per partition, that is, `LOG-END-OFFSET - CURRENT-OFFSET`: it measures how many messages have been written but not yet processed by the group. It is read with `kafka-consumer-groups.sh --describe`.
+
+</details>

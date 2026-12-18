@@ -109,4 +109,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Experimental design, randomization, A/A, power, CUPED, peeking, Bayesian A/B, switchback tests and governance.',
   },
+  'kafka-streaming': {
+    title: 'Kafka and event streaming',
+    description:
+      'Teaches the logic of data as a flow, with schema contracts, stream processing and realistic failure handling.',
+    seoTitle: 'Kafka and event streaming | GinnyTech',
+    seoDescription:
+      'Streaming mental model, topics, partitions, Schema Registry, CDC, stream processing and failure handling in Kafka.',
+  },
 };

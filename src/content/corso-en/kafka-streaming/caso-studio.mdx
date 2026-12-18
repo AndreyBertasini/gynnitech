@@ -1,0 +1,276 @@
+---
+enSlug: project-end-to-end-kafka-pipeline
+translationReviewed: true
+title: "Project: end-to-end Kafka pipeline"
+description: >-
+  Guided project on a logistics pipeline: topics co-partitioned on shipment_id, join on business time, idempotent ClickHouse sink with Dead Letter Queue and calculation of disk, duplicates and SLA per carrier.
+module: "Module 11: Kafka and event streaming"
+order: 9
+category: Lab
+headerImage: /course-headers/kafka-streaming-caso-studio-ginnytech-ad.webp
+headerImageAlt: "Project: end-to-end Kafka pipeline - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 55 min
+prerequisites:
+  - kafka-streaming/cheat-sheet
+learningObjectives:
+  - Build an end-to-end pipeline with co-partitioned topics, a producer keyed on shipment_id and a ClickHouse sink with Dead Letter Queue
+  - Choose key, partitions and join window to preserve the order of events of a shipment that lasts days
+  - Compute disk, duplicates and retry cost, and document owner, retention and runbook to defend the release in review
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+An Italian B2B logistics operator wants to join two streams in real time: the shipments created by the warehouse, on `shipments.created.v1`, and the delivery confirmations transmitted by the couriers' handhelds, on `deliveries.confirmed.v1`. The goal is to compute delivery times per carrier and warn customers of delays. In the first prototype the two topics have a different number of partitions, the handhelds resend the same parcel several times when they leave an area with no signal, and a message with a weight written as text blocks the ClickHouse consumer for the whole of Italy. It is a reconstructed case with sample numbers, and the cause is not the mobile network: it is a pipeline designed without a shared key, without business time in the join and without a place to isolate dirty data.
+
+## Misaligned partitions, handhelds without signal and blocked consumers
+
+The company in the case handles 180,000 shipments a day entrusted to 15 regional carriers and wants to monitor on ClickHouse compliance with the 24-hour delivery SLA for express customers. The first attempt fails on three fronts at once.
+
+The first concerns the keys. `shipments.created.v1` was created with 6 partitions and key `warehouse_id`, while `deliveries.confirmed.v1` has 12 partitions and key `driver_id`. When the topology tries to join creation and delivery on the same shipment, the two events sit on different partitions, and therefore on different tasks: most deliveries do not find their departure shipment.
+
+The second concerns time. Handhelds in mountain areas accumulate up to 40 minutes of delay before transmitting the recipient's signature, and often send the same JSON packet two or three times. A narrow join window, based on arrival time, discards the mountain deliveries, while the retries duplicate the carriers' commissions. The third concerns the data: an update from a peripheral warehouse writes the string `'N/A'` in the numeric field `weight_kg`, and the consumer to ClickHouse stops on the malformed message.
+
+> **Key idea:** an end-to-end pipeline passes the acceptance test only if partitioning key, business time and error handling are designed together from the producer on, because each of the three problems affects the other two.
+
+## Architecture in four blocks with explicit contracts
+
+The pipeline is divided into four blocks, each with a verifiable contract.
+
+The first is the topic contract. `shipments.created.v1`, `deliveries.confirmed.v1` and `shipments.completed.v1` all have 12 partitions, `replication.factor=3`, `min.insync.replicas=2` and 14-day retention, that is, 1,209,600,000 ms. Producers use the same key in both flows, `shipment_id`.
+
+The second block is the stateful join, run in Kafka Streams. The topology keeps open shipments in a state table on RocksDB, indexed by `shipment_id`, with `num.standby.replicas=1` and the `exactly_once_v2` guarantee because reading and writing both happen inside Kafka. When `DeliveryConfirmed` arrives, even 24 or 48 hours after departure, the topology retrieves `dispatched_at` and `service_level`, computes `delivery_hours` and publishes the enriched event to `shipments.completed.v1`.
+
+The third and fourth blocks are the protected ingestion into ClickHouse and the monitoring. ClickHouse reads `shipments.completed.v1` in blocks of 65,536 rows with `kafka_handle_error_mode = 'stream'`, diverts malformed records into a `shipments_dlq` table and writes valid ones into a `ReplacingMergeTree` table. A check on the lag and on the error queue closes the design.
+
+```mermaid
+flowchart LR
+    W["Warehouse (producer)"] -->|"key=shipment_id"| T1["shipments.created.v1 (12 partitions)"]
+    D["Courier handhelds (producer)"] -->|"key=shipment_id"| T2["deliveries.confirmed.v1 (12 partitions)"]
+    T1 --> KS["Kafka Streams: join with RocksDB state"]
+    T2 --> KS
+    KS --> T3["shipments.completed.v1"]
+    T3 --> CH["ClickHouse (Kafka engine)"]
+    CH --> OK["fct_shipments_completed"]
+    CH -.->|"_error not empty"| DLQ["shipments_dlq"]
+```
+
+## Co-partitioning: the key decides where events live
+
+A join between two topics works only if the events with the same key sit on the same partition of two topics with the same number of partitions, because Kafka Streams assigns to each task partition number $n$ of both. This condition is called co-partitioning and has two parts: same business key and same number of partitions, with the same partitioner.
+
+If the two conditions do not hold, Kafka Streams must rewrite one of the two streams to an internal repartition topic, with the correct key, before the join. It works, but it doubles the network traffic and disk space of that stream. If the developer forgets the repartitioning, the join does not find matching keys and produces records with a null `dispatched_at`.
+
+The key `shipment_id` is chosen for another reason too: its cardinality is very high (180,000 values a day), so it distributes traffic uniformly over the 12 partitions. The key `warehouse_id`, with few large warehouses, would have produced hot partitions. A delivery confirmation and its creation, for `SHP-99412`, now end up in the same partition, for example 7, and are read by the same task.
+
+## Business time and state: why the join window is not enough
+
+The prototype's second error concerns the time comparison. A stream-stream join window (`JoinWindows`) pairs two events if they arrive within a few minutes of each other, and it is the right design for clickstream, where impression and click are seconds apart. A shipment instead lasts 24 or 48 hours between creation and delivery, and a 15-minute window discards practically every match.
+
+For long physical processes a stream-table join is used: open shipments sit in a persistent `KTable`, and every delivery confirmation queries it by key, whatever the distance in time. The state is small: with 180,000 shipments a day and two days of open shipments, the table contains 360,000 records. At 200 bytes each that is 360,000 × 200 bytes = 72 MB, amply manageable by RocksDB on local disk.
+
+For the handhelds' delays it then matters which timestamp is used. The arrival time at the broker is wrong for this purpose, because a signature transmitted after 40 minutes looks like a delivery that took place 40 minutes later. `delivered_at` is used, generated by the handheld at the source, and `delivery_hours = delivered_at − dispatched_at` is thus computed with business times.
+
+## Sizing, duplicates and SLA with the numbers of the case
+
+Three calculations are needed for the project review: the disk space of the topics, the cost of duplicates and the value of a carrier's SLA.
+
+For the disk, each event weighs about 500 bytes and passes through three topics. The daily volume is 3 topics × 180,000 events × 500 bytes = 270 MB. With 14-day retention it becomes 270 MB × 14 = 3,780 MB, about 3.8 GB per replica, and with replication factor 3 you get 3.78 GB × 3 = 11.3 GB on the cluster. These are small numbers, and they say that long retention costs little: disk tightness is never a good reason to cut it.
+
+For duplicates, suppose 6% of deliveries are sent three times by the handheld. The repeated deliveries are 180,000 × 0.06 = 10,800, each with two extra copies, so 10,800 × 2 = 21,600 duplicate rows. With an average commission of 4.20 euros per delivery the overpayment is 21,600 × 4.20 euros = 90,720 euros a day, if the table does not deduplicate. With the key `shipment_id` and an engine that keeps a single row per key the cost falls to 0 euros.
+
+For the SLA, a carrier with 12,000 deliveries and 11,160 within 24 hours has an on-time rate of 11,160 ÷ 12,000 = 93.0%. The calculation changes only if duplicates enter the count: with 12,000 + 800 doubled rows the denominator rises to 12,800 and the apparent rate becomes 11,160 ÷ 12,800 = 87.2%, a drop of 5.8 percentage points due entirely to retries.
+
+## Three errors that compromise the acceptance test
+
+### Topics with different keys or partitions
+
+The symptom is a high number of records with null `dispatched_at` after the join. It happens because partitioning by `warehouse_id` and by `driver_id` seems natural to whoever produces each flow, but the join requires the same key. It is fixed with `shipment_id` on both topics and the same number of partitions, checking with `--describe` before writing the topology.
+
+### A join window of a few minutes for processes lasting days
+
+The symptom is an almost null match between creation and delivery. The 15-minute window comes from didactic clickstream examples, and for logistics it discards 99.9% of the matches. The fix is a persistent state table, with state retention suited to the maximum duration of a shipment.
+
+### Release without owner, retention and runbook for the DLQ
+
+The symptom appears on a Saturday morning, when a message ends up in `shipments_dlq` and nobody knows whose responsibility it is. A project presented in review with code only, without a responsible team, days of retention and a recovery procedure, leaves the discarded records invisible in the reports. It is solved by filling in the ownership sheet: topic name, schema subject, owner team, alert channel, retention and the query to inspect and reprocess the error table.
+
+## Implementation: topics, producer and protected ingestion into ClickHouse
+
+The topics are created with the same command and the same values, in a loop, to avoid differences between one and another.
+
+```bash
+# Three co-partitioned topics: same partitions, same business key, same retention
+for t in shipments.created.v1 deliveries.confirmed.v1 shipments.completed.v1; do
+  kafka-topics.sh --bootstrap-server kafka-1:9092 --create --topic "$t" \
+    --partitions 12 --replication-factor 3 \
+    --config min.insync.replicas=2 --config retention.ms=1209600000
+done
+
+# Check: the three descriptions must show PartitionCount: 12
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic deliveries.confirmed.v1
+```
+
+The handheld producer uses `shipment_id` as the key and idempotence enabled, so a network retry does not duplicate the message on the Kafka side. Duplicates sent by the handheld itself, at the application level, remain and are eliminated further downstream.
+
+```python
+# Handheld producer: same key as the created-shipments flow
+import json
+from confluent_kafka import Producer
+
+producer = Producer({
+    "bootstrap.servers": "kafka-1:9092",
+    "acks": "all",
+    "enable.idempotence": True,
+    "compression.type": "zstd",
+})
+
+event = {"shipment_id": "SHP-99412", "carrier_id": "CR-07",
+         "delivered_at": "2026-11-10T09:41:12.000Z"}
+producer.produce("deliveries.confirmed.v1", key=event["shipment_id"],
+                 value=json.dumps(event))
+producer.flush()
+```
+
+In ClickHouse the Kafka queue reads `shipments.completed.v1`, and two Materialized Views sort the records: valid ones to the main table, those with a non-empty `_error` to the DLQ.
+
+```sql
+-- ClickHouse: Kafka queue with streaming error handling
+CREATE TABLE logistics.kafka_shipments_completed_q
+(
+    shipment_id String,
+    carrier_id LowCardinality(String),
+    service_level LowCardinality(String),
+    dispatched_at DateTime64(3, 'UTC'),
+    delivered_at DateTime64(3, 'UTC'),
+    weight_kg Float32,
+    payout_eur Decimal(10, 2)
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka-1:9092,kafka-2:9092,kafka-3:9092',
+    kafka_topic_list = 'shipments.completed.v1',
+    kafka_group_name = 'cg-ch-logistics-completed-v1',
+    kafka_format = 'JSONEachRow',
+    kafka_max_block_size = 65536,
+    kafka_handle_error_mode = 'stream';
+
+-- Final table: one row per shipment_id after merges, with the Kafka coordinates
+CREATE TABLE logistics.fct_shipments_completed
+(
+    carrier_id LowCardinality(String),
+    delivered_date Date,
+    shipment_id String,
+    dispatched_at DateTime64(3, 'UTC'),
+    delivered_at DateTime64(3, 'UTC'),
+    payout_eur Decimal(10, 2),
+    kafka_partition UInt32,
+    kafka_offset UInt64,
+    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(delivered_date)
+ORDER BY (carrier_id, delivered_date, shipment_id);
+
+CREATE MATERIALIZED VIEW logistics.mv_shipments_valid
+TO logistics.fct_shipments_completed AS
+SELECT carrier_id, toDate(delivered_at) AS delivered_date, shipment_id,
+       dispatched_at, delivered_at, payout_eur,
+       _partition AS kafka_partition, _offset AS kafka_offset
+FROM logistics.kafka_shipments_completed_q
+WHERE length(_error) = 0;
+
+-- Dead Letter Queue: every malformed record stays inspectable
+CREATE TABLE logistics.shipments_dlq
+(
+    failed_at DateTime DEFAULT now(),
+    kafka_partition UInt32,
+    kafka_offset UInt64,
+    error_reason String,
+    raw_json String
+)
+ENGINE = MergeTree
+ORDER BY (failed_at, kafka_partition, kafka_offset);
+
+CREATE MATERIALIZED VIEW logistics.mv_shipments_dlq
+TO logistics.shipments_dlq AS
+SELECT now() AS failed_at, _partition AS kafka_partition, _offset AS kafka_offset,
+       _error AS error_reason, _raw_message AS raw_json
+FROM logistics.kafka_shipments_completed_q
+WHERE length(_error) > 0;
+
+-- SLA check per carrier, deduplicated by shipment_id with argMax
+WITH unique_shipments AS (
+    SELECT carrier_id, shipment_id,
+           argMax(dispatched_at, ingested_at) AS dispatched_at,
+           argMax(delivered_at, ingested_at) AS delivered_at,
+           argMax(payout_eur, ingested_at) AS payout_eur
+    FROM logistics.fct_shipments_completed
+    WHERE delivered_date >= today() - 7
+    GROUP BY carrier_id, shipment_id
+)
+SELECT carrier_id,
+       count() AS unique_deliveries,
+       round(countIf(dateDiff('minute', dispatched_at, delivered_at) <= 1440) * 100.0 / count(), 2) AS on_time_24h_pct,
+       sum(payout_eur) AS commissions_due_eur
+FROM unique_shipments
+GROUP BY carrier_id
+ORDER BY on_time_24h_pct ASC;
+```
+
+With this design the record with `'N/A'` in the weight ends up in `shipments_dlq` without stopping the rest, the parcels sent three times collapse into a single row per `shipment_id` and every delivery is paid once only.
+
+## Join upstream in Kafka Streams or downstream in ClickHouse
+
+The architecture leaves a choice: running the join inside Kafka Streams, publishing the joined topic, or ingesting the two topics separately into ClickHouse and joining them there. The criterion is who reads the joined event. If `ShipmentCompleted` is needed in real time by other services on the Kafka bus, for example the notification service that sends an apology voucher when `delivery_hours > 24` or the management system that releases payment to the carrier, the join goes upstream. If the joined event serves only dashboards and reporting, it is enough to write both events into the same table by `shipment_id` and compute `min(dispatched_at)` and `max(delivered_at)` in ClickHouse.
+
+Two mirror-image errors recur. Building a Streams topology when nobody besides ClickHouse reads the output adds an application component with no benefit. Doing the join only in ClickHouse when ten microservices need the enriched event forces them to query the warehouse, which becomes an improper message broker.
+
+## Final acceptance check
+
+1. Do all topics participating in the join have the same key `shipment_id` and the same number of partitions?
+
+<details>
+<summary>Show answer</summary>
+
+Yes: all three topics have 12 partitions and the producers use `shipment_id` as the key. It is verified with `kafka-topics.sh --describe` on each before starting the topology.
+
+</details>
+
+2. A handheld sends the same 4.20-euro delivery 3 times. How much is paid in a table without deduplication and in one with `ReplacingMergeTree` on `shipment_id`?
+
+<details>
+<summary>Show answer</summary>
+
+Without deduplication 3 × 4.20 euros = 12.60 euros, 8.40 euros too much. With the table that keeps one row per key and the query with `argMax` the total is 4.20 euros.
+
+</details>
+
+3. The topic receives 180,000 events a day of 500 bytes, with 14-day retention and RF=3. How much disk is needed per topic?
+
+<details>
+<summary>Show answer</summary>
+
+180,000 × 500 bytes = 90 MB a day, × 14 = 1,260 MB, × 3 = 3,780 MB, that is, about 3.8 GB per topic on the cluster.
+
+</details>
+
+4. How do you verify that the DLQ really works?
+
+<details>
+<summary>Show answer</summary>
+
+You publish to the test topic a message with `weight_kg` equal to `"N/A"` and check that it appears in `logistics.shipments_dlq` while the following valid messages keep entering `fct_shipments_completed` without delay.
+
+</details>
+
+5. What must the runbook contain for an emergency replay to be possible?
+
+<details>
+<summary>Show answer</summary>
+
+Owner team, 14-day retention, alarm thresholds on the lag and the exact `kafka-consumer-groups.sh --reset-offsets` command for the group involved, together with the query to reprocess the DLQ rows.
+
+</details>

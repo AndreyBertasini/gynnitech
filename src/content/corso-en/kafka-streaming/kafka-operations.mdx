@@ -1,0 +1,261 @@
+---
+enSlug: kafka-streams-processing-events-with-java
+translationReviewed: true
+title: "Kafka Streams: processing events with Java"
+description: >-
+  Build a Kafka Streams topology with a co-partitioned KStream-KTable join, windows with a grace period and RocksDB state rebuildable from changelogs, and establish when it is better to aggregate elsewhere.
+module: "Module 11: Kafka and event streaming"
+order: 6
+category: Technical
+headerImage: /course-headers/kafka-streaming-kafka-operations-ginnytech-ad-v3.webp
+headerImageAlt: >-
+  Kafka Streams: processing events with Java - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - kafka-streaming/kafka-schema-registry
+learningObjectives:
+  - Design a Kafka Streams topology with a co-partitioned KStream-KTable join and local state rebuildable from changelogs
+  - Compute the state restore time and the number of updates emitted by a window with and without suppress
+  - Decide when to enable exactly_once_v2 and when an aggregation outside the stream costs less than a topology
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## Four thousand SELECTs per second against the customer database
+
+Consider a constructed scenario with sample numbers. An online store publishes every order to the topic `orders.raw.v1`, with 12 partitions, with an average of 4,000 orders per second at peaks. A microservice must do two things: add the customer segment (`VIP`, `STANDARD`, `NEW`) to every order and compute how much that customer has spent in the last 30 minutes, to stop account thefts. The team writes a consumer that at every message runs a `SELECT` on PostgreSQL and keeps the totals in a `ConcurrentHashMap`.
+
+The first failure is arithmetic. A database call costs 3 ms of network alone, so a thread working synchronously handles 1 / 0.003 s ≈ 333 messages per second. To reach 4,000 messages per second you need 4,000 / 333 ≈ 12 threads holding as many permanent connections open to the CRM, the same database that serves the website. The pool runs out and the store's pages slow down.
+
+The second failure is volatile memory. The totals live in the JVM heap, and when Kubernetes moves the pod to another node the map disappears: someone who had already spent 2,500 euros five minutes earlier starts again from zero. The third is subtler and concerns the keys. Orders are partitioned by `order_id`, customers by `customer_id`, and without a re-keying the profile needed by the order is not on the partition that is processing it.
+
+All three problems derive from treating enrichment as a network call rather than as a join between two data streams. Kafka Streams, described by Sax and colleagues in the reference paper ([Sax et al., 2018](https://doi.org/10.1145/3183713.3190664)), is a client library that brings state inside the process and protects it with internal Kafka topics.
+
+## KStream and KTable: the same data read as an event or as state
+
+A `KStream` is a sequence of facts that do not overwrite one another: each record of `orders.raw.v1` is a new order and two orders with the same key both remain. A `KTable` is the opposite reading of the same type of topic: for each key only the latest value counts, and a new record with the same key replaces the previous one. The topic `customers.profile.v1` is compacted, so its `KTable` always contains the current profile of each customer.
+
+> **Key idea:** a join between an event stream and a state table calls no external service, because the table is a local copy, updated from the topic, that lives on the disk of the same process that handles the event.
+
+The engine that makes this copy possible is RocksDB, an embedded key-value database that Kafka Streams uses as a state store. Every write to the store is replicated to an internal, compacted changelog topic, called `<application.id>-<store>-changelog`. The store is therefore a fast cache and the changelog is its durable source of truth.
+
+```mermaid
+flowchart LR
+    A["orders.raw.v1 (KStream, key order_id)"] --> B["selectKey: customer_id"]
+    B --> C["internal repartition topic"]
+    C --> D{"KStream-KTable join"}
+    E["customers.profile.v1 (KTable, key customer_id)"] --> F["Local RocksDB state store"]
+    F --> D
+    F --> G["Compacted changelog topic"]
+    D --> H["Aggregation over a 30-minute window"]
+    H --> I["orders.enriched.spend30m.v1"]
+```
+
+The diagram shows that the join happens downstream of the re-keying. Before row `D` the order stream must have the same key and the same number of partitions as the table, otherwise the order record and the customer profile end up on different tasks.
+
+## Co-partitioning: why the join looks on the right node
+
+Kafka Streams assigns partitions to tasks so that task `n` reads partition `n` of all the topics involved in the join. A customer's profile is written by the producer's default partitioner, which computes `murmur2(key) mod number_of_partitions`. If the customers table has 12 partitions and uses `customer_id` as the key, customer `C-42` always ends up in the same partition, for example 5. If orders have key `order_id`, the order of `C-42` ends up on any partition.
+
+Let us do the calculation with 12 partitions. With different keys, the probability that the order lands on the partition containing its customer's profile is 1 / 12 ≈ 8.3%, so the join fails in 100% − 8.3% = 91.7% of cases and the `segment` field stays null. With 8 partitions on the orders topic and 12 on the customers one the problem is even worse, because Kafka Streams refuses to build the topology and raises a `TopologyException` at startup.
+
+The solution has two parts. The first is to run `selectKey` on the orders stream to use `customer_id`: the library creates by itself an internal repartition topic, with the same number of partitions as the source topic, and rewrites the records with the new key. The second is to verify that the customers topic really has 12 partitions. Before writing code it is worth checking the two topics from the command line.
+
+```bash
+# Co-partitioning check: the number of partitions must match
+for t in orders.raw.v1 customers.profile.v1; do
+  kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic "$t" \
+    | head -1 | grep -o 'PartitionCount: [0-9]*'
+done
+# Expected: PartitionCount: 12 for both topics.
+# Also check that the customers topic is compacted:
+kafka-configs.sh --bootstrap-server kafka-1:9092 --describe \
+  --entity-type topics --entity-name customers.profile.v1 | grep cleanup.policy
+```
+
+When the master data is small, for example a few hundred megabytes, there is an alternative to co-partitioning: the `GlobalKTable`, which replicates the whole table on every instance. The join with a `GlobalKTable` accepts any key, computed with a `KeyValueMapper`, but each instance pays the disk space and bandwidth of the entire table.
+
+## The complete topology in Java
+
+The following code builds the whole pipeline. The orders `KStream` is re-keyed on `customer_id`, joined with the profiles `KTable`, grouped by customer and aggregated over a 30-minute window with a 2-minute grace period to accept late arrivals.
+
+```java
+// Kafka Streams topology: enrichment with customer segment and spend over 30 minutes
+StreamsBuilder builder = new StreamsBuilder();
+
+KTable<String, Customer> customers = builder.table(
+    "customers.profile.v1",
+    Consumed.with(Serdes.String(), customerSerde),
+    Materialized.as("customer-store"));
+
+KStream<String, Order> orders = builder.stream(
+    "orders.raw.v1", Consumed.with(Serdes.String(), orderSerde));
+
+orders
+    // Re-keying: creates the repartition topic with key customer_id
+    .selectKey((orderId, order) -> order.getCustomerId())
+    // Local join on RocksDB: no network call
+    .join(customers, (order, customer) -> order.withSegment(customer.getSegment()),
+          Joined.with(Serdes.String(), orderSerde, customerSerde))
+    .groupByKey(Grouped.with(Serdes.String(), enrichedOrderSerde))
+    .windowedBy(TimeWindows.ofSizeAndGrace(Duration.ofMinutes(30), Duration.ofMinutes(2)))
+    .aggregate(SpendAccumulator::new,
+               (customerId, order, acc) -> acc.add(order.getAmountEur()),
+               Materialized.<String, SpendAccumulator, WindowStore<Bytes, byte[]>>as("spend-30m-store")
+                   .withValueSerde(spendSerde))
+    // A single result per window, emitted when the window closes
+    .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded()))
+    .toStream((windowedKey, acc) -> windowedKey.key())
+    .to("orders.spend30m.v1", Produced.with(Serdes.String(), spendSerde));
+```
+
+The `groupByKey` method after the join does not cause a second repartition, because the key is already `customer_id`. If instead you had called `groupBy` with a function that changes the key, the library would have created another internal topic and doubled the traffic on Kafka.
+
+## Local state, changelog and standby replica
+
+When a pod dies, the new instance finds its `state.dir` folder empty and must rebuild the stores by reading the changelogs from the beginning. The restore time depends on the size of the state and on the read speed. Take sample numbers for a service with 60 GB of total state and a changelog read of 100 MB/s per instance. Convert 60 GB to 61,440 MB, then divide: 61,440 MB / 100 MB/s = 614 seconds, a little over 10 minutes during which the service processes nothing.
+
+With `num.standby.replicas=1` a second process keeps a warm copy of the same store, reading the changelog continuously. If the primary fails, the task moves to the standby, which already has almost all the state: only the latest records not yet applied remain to be read, for example 5 seconds of traffic, that is, a few seconds of restore instead of 614. The price is a doubling of disk space and changelog read bandwidth, because each store exists in two copies.
+
+The second remedy, complementary, is not to lose the state folder at every restart. In Kubernetes this means a `StatefulSet` with a persistent volume for each pod, so that after a release the new version finds the RocksDB files already in place and reads only the difference from the changelog.
+
+```yaml
+# StatefulSet: the persistent volume keeps state.dir between releases
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: orders-enricher
+spec:
+  serviceName: orders-enricher
+  replicas: 4
+  template:
+    spec:
+      containers:
+        - name: app
+          image: registry.example.com/orders-enricher:1.8.0
+          env:
+            - name: APPLICATION_ID
+              value: "orders-enricher"
+            - name: NUM_STANDBY_REPLICAS
+              value: "1"
+            - name: STATE_DIR
+              value: "/var/lib/kafka-streams"
+            - name: PROCESSING_GUARANTEE
+              value: "exactly_once_v2"
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xmx2g"
+          resources:
+            limits:
+              memory: "5Gi"   # heap 2 GB + RocksDB cache 1 GB + write buffer 0.5 GB + margin
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/kafka-streams
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 50Gi
+```
+
+The memory limit deserves an explicit calculation, because it is the most frequent cause of `OOMKilled`. The Java heap is 2 GB, but RocksDB allocates in C++ outside the heap: a 1 GB block cache, write buffers for about 0.5 GB and another 0.5 GB among metaspace, thread stacks and network buffers. The sum is 2 + 1 + 0.5 + 0.5 = 4 GB, so a 5 GB limit leaves 1 GB, that is, a 20% margin. With a limit equal to the heap alone, the kernel kills the container even with the heap half empty.
+
+## Windows, grace period and suppress
+
+A windowed aggregate is updated at every event. A customer who makes 15 purchases in 30 minutes produces 15 updates for the same `(window, customer)` pair, and by default the topology emits them all to the output topic. With 200,000 active customers per window, the traffic on the topic is 200,000 × 15 = 3,000,000 records against the 200,000 that would be needed. The achievable reduction is 1 − 200,000 / 3,000,000 = 93.3%.
+
+The `suppress(untilWindowCloses)` operator holds the updates in a buffer and emits only one, when the window closes. The closing moment does not coincide with the end of the 30 minutes, because the 2-minute grace period keeps the window open for late arrivals: closing happens when stream time, that is, the maximum timestamp observed, exceeds the end of the window plus the grace. This has a consequence that surprises those who discover it in production: if traffic stops, stream time does not advance and the last result does not come out, because Kafka Streams measures time with events and not with the clock.
+
+A numerical example shows the meaning of the emitted data. Customer `C-42` places four orders in the 10:00-10:30 window, of 80 euros, 450 euros, 1,200 euros and 900 euros. The sum is 80 + 450 + 1,200 + 900 = 2,630 euros. The service's anti-fraud threshold is 2,500 euros, so the alert fires with a margin of 130 euros. Without `suppress`, the alert would fire already at the fourth partial update, but with an intermediate value of 1,730 euros after the third order a downstream consumer making decisions on the first value received would act on incomplete data.
+
+When you need to react immediately and not at the end of the window, `suppress` is the wrong tool. An anti-fraud control that must block an account within a few seconds works on partial updates, and you accept handling the logical duplicates downstream with a `(window, customer)` key and the last value winning.
+
+## Exactly-once v2: when it costs and when it is needed
+
+Without transactional guarantees, a crash between the write to the output topic and the commit of the input offset makes the same record be re-read, and the spend total is added twice. With `processing.guarantee=exactly_once_v2`, Kafka Streams wraps in a Kafka transaction the advance of the source offset, the changelog updates and the records written to the destination topic. Either all are seen, or none is.
+
+The cost is real. Transactions impose more frequent commits, and every `commit.interval.ms` becomes a transaction boundary: the default value drops to 100 ms. Downstream consumers must read with `isolation.level=read_committed`, so they see the records only after the commit and end-to-end latency grows by about the commit interval. For a page view count an occasional duplicate changes no decision, whereas for a sum of payments or a spending limit a duplicate has a direct economic effect.
+
+The operating rule is to enable `exactly_once_v2` on topologies whose output changes money, account state or quota counters, and to leave `at_least_once` on those producing approximate metrics. Version 2 requires brokers from 2.5 onwards and reduces the number of transactional producers to one per thread instead of one per task, so with 30 tasks per instance the load on the transaction coordinator falls noticeably compared with the first version.
+
+## Kafka Streams or direct aggregation in an analytical database
+
+When the result of a computation must return to Kafka to trigger other services, Kafka Streams is the natural choice: a card block in 20 ms, a push notification, a dynamic routing. The same library is suited to per-event logic that is not easily expressed in a query, such as a state machine on the order life cycle.
+
+When instead the final consumers are dashboards and reports, writing and maintaining Java services that pre-aggregate by the minute doubles the code to manage, because a columnar engine like ClickHouse performs the same aggregation with a materialized view at a fraction of the cost. The summary comparison:
+
+| Criterion | Kafka Streams | Aggregation in the analytical database |
+| --- | --- | --- |
+| Destination of the result | Another Kafka topic, to trigger services | Tables read by dashboards and ad hoc queries |
+| Typical latency | Tens of milliseconds per event | Seconds, depending on the ingestion flow |
+| State and recovery | RocksDB, changelog, standby to manage | Managed by the database engine |
+| Language to maintain | Java or Kotlin, with topology tests | SQL of the destination database |
+| Operating cost | A service to size and monitor | A materialized view |
+
+To monitor a Kafka Streams service the most useful metrics are `commit-latency-max`, `poll-latency-avg` and `alive-stream-threads`. If the live threads drop, or if the input topic lag grows for longer than a peak, you need to scale the instances, keeping in mind that the maximum parallelism is the number of partitions of the input topic: beyond the 12 instances of this example the others stay waiting without working.
+
+## Three errors that appear in stateful topologies
+
+### Join between different keys or partitions
+
+The symptom is a null enrichment field in most records, with no exception in the log, or a `TopologyException` at startup when the number of partitions does not match. It happens because it seems natural to join two topics that talk about the same customer, without remembering that the join works per task and therefore per partition. The fix is `selectKey` before the join, a `PartitionCount` check on the two topics and, for small master data, a `GlobalKTable`.
+
+### Ephemeral disk state and zero standby
+
+The symptom is a service stopped for ten minutes at every release, with the lag growing. It happens because in an ordinary container `state.dir` points to `/tmp`, which is empty at every restart, and without standby all the state must come back from the changelog. The fix is a persistent volume per pod, `num.standby.replicas=1` and a restore time computed in advance as state size divided by read speed.
+
+### Consuming intermediate updates as if they were final results
+
+The symptom is a total that downstream turns out inflated by a factor equal to the average number of events per window. It happens because a windowed aggregate emits a record at every event and an append-only table sums them all. The fix is to use `suppress` when a final result per window is needed, or to write downstream with a `(window, customer)` key and a replacement rule, so that the last update overwrites the previous ones.
+
+## Check before releasing a topology
+
+1. The orders topic has 12 partitions and the customers table has 8: what happens at startup and how is it solved?
+
+<details>
+<summary>Show answer</summary>
+
+The library refuses to build the topology because the two sides of the join are not co-partitioned, and raises a `TopologyException`. It is solved by bringing the customers topic to 12 partitions, which is possible only by recreating it and copying the data back because the partitions of a compacted topic cannot be reduced or redistributed transparently, or by using a `GlobalKTable` if the master data is small.
+
+</details>
+
+2. The service has 60 GB of state and reads the changelog at 100 MB/s. How long does it stay down after a release with no persistent volume and no standby?
+
+<details>
+<summary>Show answer</summary>
+
+60 GB equal 61,440 MB, and 61,440 MB / 100 MB/s = 614 seconds, that is, about 10 minutes. With `num.standby.replicas=1` the time falls to a few seconds, because the standby already has almost all the state and must read only the latest records of the changelog.
+
+</details>
+
+3. A 30-minute window with 200,000 customers produces on average 15 updates per customer. How many records does it write to the output topic without `suppress`, and with `suppress`?
+
+<details>
+<summary>Show answer</summary>
+
+Without `suppress` it writes 200,000 × 15 = 3,000,000 records. With `suppress(untilWindowCloses)` it writes 200,000, one per customer, a reduction of 93.3%. The trade-off is that the result comes out only after the window closes, grace period included.
+
+</details>
+
+4. The pod has a memory limit of 2 GB and `-Xmx2g`. Why is it killed with `OOMKilled` even though the heap is almost empty?
+
+<details>
+<summary>Show answer</summary>
+
+RocksDB uses native memory outside the heap, for block cache and write buffers, and the JVM also has non-heap usage for metaspace and stacks. The total consumption of the process exceeds the container limit and the kernel terminates it. The limit must be computed as heap plus RocksDB cache plus buffers plus margin, for example 2 + 1 + 0.5 + 0.5 = 4 GB, and rounded up to 5 GB.
+
+</details>
+
+5. One service produces a page view count for a dashboard, another computes the balance of prepaid credits. Which of the two requires `exactly_once_v2`?
+
+<details>
+<summary>Show answer</summary>
+
+The prepaid credits service, because a duplicate or a loss changes a real amount. The view count tolerates an occasional duplicate and does not justify the cost in latency and in transactional commits.
+
+</details>
