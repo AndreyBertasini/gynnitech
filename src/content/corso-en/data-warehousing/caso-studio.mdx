@@ -1,0 +1,300 @@
+---
+enSlug: project-build-a-data-warehouse
+translationReviewed: true
+title: "Project: build a data warehouse"
+description: "A guided project on an omnichannel chain: process matrix, receipt-line grain, conformed dimensions, frozen cost and customer quintiles in ClickHouse, with reconciliation to the cent."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 7
+category: Lab
+headerImage: /course-headers/data-warehousing-caso-studio-ginnytech-ad.webp
+headerImageAlt: "Project: build a data warehouse - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "50 min"
+prerequisites:
+  - data-warehousing/sql
+learningObjectives:
+  - "Collect the business questions, fill in a process matrix and fix the grain at receipt line"
+  - "Design in ClickHouse a fact table with frozen additive measures, a degenerate dimension and an anonymous member with surrogate key zero"
+  - "Validate the schema with queries on margin by category, customer quintiles and accounting reconciliation to the cent"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+An Italian chain with 35 stores and an e-commerce site wants to know every Monday what the net margin is by category and how it is distributed across customer quintiles. This is a scenario built with sample numbers: 28 million euros of annual revenue, of which 20 million in physical stores and 8 million online. The first prototype joins the raw tables of the till system, the e-commerce site and the ERP into a single view. Receipts without a loyalty card disappear, purchase costs change retroactively and the Monday query times out after ten minutes.
+
+> **Key idea:** a data warehouse stands up to comparison with the financial statements only if it fixes the grain at the item line, maps the unknowns to explicit surrogate keys and freezes allocated costs and discounts inside the fact table.
+
+## Three disconnected systems and a prototype that loses 38% of receipts
+
+The stores issue receipts on the till management system, the e-commerce site records orders on PostgreSQL and the purchasing department updates standard costs on a separate ERP. Management asks three questions every week: what is the net margin by category after discounts and returns, how is the margin distributed across the five customer quintiles, which stores generate the most online repurchases.
+
+The first attempt loads the three databases into a single schema and builds a view with `INNER JOIN` between receipt headers, lines, the product master and customers. It produces three measurable defects.
+
+1. 38% of till receipts are paid without a loyalty card, so `customer_id` is null. The `INNER JOIN` with the customers table discards that 38%: 20,000,000 × 0.38 = 7,600,000 euros of store revenue vanish from the totals.
+2. In March the supplier raises the cost of a line of jackets by 12%, from 50 to 56 euros, and the ERP overwrites `unit_cost_eur`. The view recomputes January and February sales with the new cost: if 16,000 jackets were sold in those two months, historical margin drops by 16,000 × 6 euros = 96,000 euros, with nothing having changed.
+3. A 20-euro discount voucher applied to the total of a five-item receipt is subtracted on every line: 5 × 20 = 100 euros instead of 20.
+
+The common cause is building reports directly on application structures, without a dimensional schema with atomic grain, keys for the unknowns and cost freezing at the time of sale. The rest of the lesson builds that schema.
+
+## From questions to the process matrix
+
+The work starts from the questions, not from the tables. Every business question indicates a process to measure and the dimensions to slice the numbers by. Crossing the processes on the rows and the dimensions on the columns gives you the process matrix (the *enterprise bus matrix* in Ralph Kimball's method, [The Data Warehouse Toolkit](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/books/data-warehouse-dw-toolkit/)).
+
+| Process | dim_date | dim_product | dim_customer | dim_channel_store |
+|---|---|---|---|---|
+| Till and e-commerce sales | yes | yes | yes | yes |
+| Returns | yes | yes | yes | yes |
+| Warehouse movements | yes | yes | no | yes |
+| Purchases and price lists | yes | yes | no | no |
+
+The matrix has two purposes. It tells you in which order to build the processes, starting with the one that answers the weekly questions (sales). And it declares which dimensions must be shared: `dim_product` and `dim_date` appear in every row, so marketing, finance and logistics must use the same definitions. A dimension shared with identical attributes and keys across several processes is called a conformed dimension, and it is what lets you compare numbers born in different systems.
+
+```mermaid
+flowchart LR
+    A["POS: receipts and lines"] --> S["Staging layer (faithful copy)"]
+    B["E-commerce: PostgreSQL orders"] --> S
+    C["ERP: price lists and costs"] --> S
+    S --> I["Intermediate layer (cleaning, allocation, cost at date)"]
+    I --> M["Marts layer (star schema in ClickHouse)"]
+    M --> D["Monday dashboards and reports"]
+```
+
+The three-layer path is the one used with dbt: staging faithful to the sources, intermediate where entities are integrated and allocations and costs are computed, marts modeled as a star. The grain of the main fact table is fixed at the lowest level available: **one row for each item line of a receipt or an order**. The receipt number has no descriptive attributes of its own but groups the lines of the same basket, and for this reason it stays in the fact table as a degenerate dimension.
+
+## Integrity and frozen measures
+
+Two design decisions solve defects 1 and 2.
+
+The first is total referential integrity. In the foreign keys of the fact table there is never a `NULL` and there are no orphan keys. Every anonymous receipt gets `customer_sk = 0`, which points to an explicit 'Anonymous Customer' row in `dim_customer`. The same default row exists in every dimension for unclassified values. With this rule the `INNER JOIN` no longer discards anything and the 7,600,000 euros return to the store totals.
+
+The second is to freeze inside the fact the economic values that belong to the event: quantity, gross revenue, allocated discount, net revenue and cost of goods sold at the date of sale. The margin `net_line_eur - cogs_line_eur` becomes an additive measure along any axis and no longer depends on today's price list.
+
+### Discount allocation and cost at date, with the numbers
+
+Take the five-item receipt with a 20-euro voucher.
+
+1. The lines have gross revenue of 50, 30, 10, 6 and 4 euros. Total: 50 + 30 + 10 + 6 + 4 = 100 euros.
+2. The discount rate is 20 / 100 = 20%.
+3. The shares are 50 × 20% = 10 euros, 30 × 20% = 6 euros, 10 × 20% = 2 euros, 6 × 20% = 1.20 euros, 4 × 20% = 0.80 euros. Sum: 10 + 6 + 2 + 1.20 + 0.80 = 20 euros.
+4. The net is 100 − 20 = 80 euros, not the 100 − 100 = 0 euros of the prototype.
+
+For cost, every line reads from the price list history the version valid at the date of sale. A jacket sold on 20 February has `cogs_line_eur` computed at 50 euros per unit, even if today the price list says 56. With 16,000 jackets sold in January-February, the frozen cost is 16,000 × 50 = 800,000 euros and stays so after any price rise.
+
+## The defective prototype
+
+The following block shows the prototype's query, not to be replicated, with the three defects marked.
+
+```sql
+-- ERROR 1: INNER JOIN on customer_id that eliminates anonymous receipts.
+-- ERROR 2: current_unit_cost_eur read from the current master data.
+-- ERROR 3: header-level receipt_discount_eur subtracted for every line.
+SELECT
+    p.category_name,
+    sum(l.qty * l.unit_price_eur - h.receipt_discount_eur) AS wrong_net_revenue,
+    sum(l.qty * p.current_unit_cost_eur) AS wrong_cost_of_goods_sold
+FROM raw_pos.receipt_lines AS l
+INNER JOIN raw_pos.receipt_headers AS h ON l.receipt_id = h.receipt_id
+INNER JOIN raw_crm.customers AS c ON h.customer_id = c.customer_id
+INNER JOIN raw_erp.products AS p ON l.product_id = p.product_id
+GROUP BY p.category_name;
+```
+
+### Discarding anonymous customers with an INNER JOIN
+
+The symptom is store revenue lower than till takings. The join on the CRM's natural key looks normal to someone who works where every order has a registered user. In physical retail a huge share of transactions has no identifier, and the `INNER JOIN` silently eliminates it. The fix is `customer_sk = 0` with the default row, and a control query that compares the row count before and after the join.
+
+### Reading the current cost instead of freezing it
+
+The symptom is a January margin that changes in March. Reading `current_unit_cost_eur` saves a column in the fact table, and it looks like an advantage. In reality it retroactively rewrites margins at every price list update. The fix is a `cogs_line_eur` column populated at load time with the cost valid at the row's date.
+
+### Header amounts without allocation
+
+The symptom is a job that appears at a loss. Bringing `receipt_discount_eur` into a line-grain query without allocating it is the classic error of a violated grain: four T-shirts with a 20-euro voucher come out discounted by 80 euros. The fix is the pro rata allocation seen above, with the rounding remainder assigned to the first line.
+
+## The star schema in ClickHouse
+
+The dimensions all receive the default row, and the fact table carries the frozen measures. Partitioning is monthly and the sort key follows the report filters.
+
+```sql
+-- Customer dimension with the anonymous member.
+CREATE TABLE dim_customer
+(
+    customer_sk UInt64,
+    customer_id String,
+    customer_segment LowCardinality(String),
+    is_anonymous UInt8
+)
+ENGINE = MergeTree
+ORDER BY customer_sk;
+
+-- Mandatory default row for receipts without a loyalty card.
+INSERT INTO dim_customer VALUES (0, 'ANON', 'Anonymous Receipt', 1);
+
+-- Price list history: one row for each cost change.
+CREATE TABLE dim_product_cost
+(
+    product_sk UInt64,
+    valid_from Date,
+    unit_cost_eur Decimal(12, 2)
+)
+ENGINE = MergeTree
+ORDER BY (product_sk, valid_from);
+
+-- Fact table at item-line grain, with frozen additive measures.
+CREATE TABLE fct_sales_lines
+(
+    sale_date Date,
+    receipt_id UInt64,
+    line_num UInt16,
+    channel_store_sk UInt32,
+    product_sk UInt64,
+    customer_sk UInt64,
+    qty UInt32,
+    gross_line_eur Decimal(12, 2),
+    allocated_discount_eur Decimal(12, 2),
+    net_line_eur Decimal(12, 2),
+    cogs_line_eur Decimal(12, 2),
+    margin_line_eur Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(sale_date)
+ORDER BY (sale_date, channel_store_sk, product_sk, customer_sk);
+```
+
+Loading from the intermediate layer is an `INSERT ... SELECT` that does three things: it replaces `NULL`s with key zero, allocates the discount with a window function and reads the cost at date with `ASOF JOIN`.
+
+```sql
+-- Load: key zero for anonymous, allocated discount, cost valid at the sale date.
+INSERT INTO fct_sales_lines
+SELECT
+    l.sale_date,
+    l.receipt_id,
+    l.line_num,
+    l.channel_store_sk,
+    l.product_sk,
+    ifNull(l.customer_sk, 0) AS customer_sk,
+    l.qty,
+    l.gross_line_eur,
+    round(h.receipt_discount_eur * l.gross_line_eur / sum(l.gross_line_eur) OVER (PARTITION BY l.receipt_id), 2) AS allocated_discount_eur,
+    l.gross_line_eur - allocated_discount_eur AS net_line_eur,
+    l.qty * c.unit_cost_eur AS cogs_line_eur,
+    net_line_eur - cogs_line_eur AS margin_line_eur
+FROM stg_receipt_lines AS l
+INNER JOIN stg_receipt_headers AS h ON l.receipt_id = h.receipt_id
+ASOF LEFT JOIN dim_product_cost AS c
+    ON l.product_sk = c.product_sk
+   AND l.sale_date >= c.valid_from;
+```
+
+## Customer quintiles and reconciliation
+
+The quintile is computed in two steps: aggregate the margin per identified customer, then assign each customer to one of five groups with `ntile(5)`. The `customer_sk != 0` filter excludes anonymous customers from the segmentation, which still stay in the totals by category and store.
+
+```sql
+-- Margin per quintile of identified customers, from most to least profitable.
+WITH margin_per_customer AS (
+    SELECT
+        customer_sk,
+        countDistinct(receipt_id) AS total_receipts,
+        sum(net_line_eur) AS net_revenue_eur,
+        sum(margin_line_eur) AS net_margin_eur
+    FROM fct_sales_lines
+    WHERE sale_date >= '2026-01-01'
+      AND customer_sk != 0
+    GROUP BY customer_sk
+),
+quintiles AS (
+    SELECT
+        customer_sk,
+        total_receipts,
+        net_revenue_eur,
+        net_margin_eur,
+        ntile(5) OVER (ORDER BY net_margin_eur DESC) AS profitability_quintile
+    FROM margin_per_customer
+)
+SELECT
+    profitability_quintile,
+    count() AS customer_count,
+    round(avg(total_receipts), 1) AS average_receipts,
+    sum(net_revenue_eur) AS quintile_revenue_eur,
+    sum(net_margin_eur) AS quintile_margin_eur
+FROM quintiles
+GROUP BY profitability_quintile
+ORDER BY profitability_quintile ASC;
+
+-- Accounting reconciliation: the net of the lines must match the amount collected on the headers.
+SELECT
+    toStartOfMonth(f.sale_date) AS month,
+    sum(f.net_line_eur) AS line_net_eur,
+    any(t.collected_eur) AS header_collected_eur,
+    sum(f.net_line_eur) - any(t.collected_eur) AS difference_eur
+FROM fct_sales_lines AS f
+INNER JOIN (
+    SELECT toStartOfMonth(sale_date) AS month, sum(receipt_total_eur) AS collected_eur
+    FROM stg_receipt_headers
+    GROUP BY month
+) AS t ON toStartOfMonth(f.sale_date) = t.month
+GROUP BY month
+ORDER BY month;
+```
+
+With sample numbers, the first quintile can generate 64% of the margin of identified customers. If the total identified margin is 3,000,000 euros, quintile 1 is worth 3,000,000 × 0.64 = 1,920,000 euros and the remaining four quintiles split 1,080,000 euros, 270,000 euros each on average. The figure guides loyalty campaigns, and it is reliable only because cost and discount are frozen and allocated.
+
+Reconciliation is the real test. The monthly difference between the sum of the lines' net and the total collected on the headers must be zero. If it is not, the problem is almost always an unassigned rounding remainder, a return not loaded or a duplicated row.
+
+## Kimball, Inmon or the hybrid approach
+
+You still have to choose how to layer the whole warehouse. Kimball's bottom-up dimensional model starts from business processes and builds star-shaped data marts linked by conformed dimensions. Bill Inmon's top-down approach calls for a central database normalized to third normal form from which the marts are derived.
+
+The practical criterion is this: if you must deliver verifiable value in a few weeks and iterate one process at a time, use the hybrid described above, with faithful staging, normalized intermediate and star marts with conformed dimensions. Reserve Data Vault or pure 3NF for regulated contexts with dozens of legacy systems that change structure and require forensic traceability of every load.
+
+The two ways of going wrong are symmetric. The first is spending twelve months designing an abstract enterprise model of two hundred tables without delivering a single dashboard. The second is creating isolated marts per department, with a different `dim_customer` between marketing and finance, until you have meetings where each division brings a number incompatible with the others. This lesson does not cover ingestion from the tills through message queues or real-time currency conversion.
+
+## Final project check
+
+1. A receipt has three lines of 60, 30 and 10 euros and a 10-euro voucher. What discount do you allocate to the second line, and what is the total net?
+
+<details>
+<summary>Show answer</summary>
+
+The gross total is 100 euros and the rate is 10 / 100 = 10%. The second line receives 30 × 10% = 3 euros of discount. The shares are 6, 3 and 1 euros, the sum is 10 euros and the total net is 100 − 10 = 90 euros.
+
+</details>
+
+2. 38% of the receipts of a store with 5,000,000 euros a year have no loyalty card. How much revenue does an INNER JOIN with the customers table lose?
+
+<details>
+<summary>Show answer</summary>
+
+It loses 5,000,000 × 0.38 = 1,900,000 euros. With `customer_sk = 0` and the 'Anonymous Customer' row in `dim_customer` those 1,900,000 euros stay in the totals.
+
+</details>
+
+3. A product's cost goes from 40 to 44 euros on 1 April. What is the cost of goods sold for 1,000 units sold in March, computed in March and reread in May from the fact table?
+
+<details>
+<summary>Show answer</summary>
+
+The frozen cost is 1,000 × 40 = 40,000 euros, in both readings. Reading the dimension's current cost would give 1,000 × 44 = 44,000 euros in May, i.e. 4,000 euros of margin vanished from the past.
+
+</details>
+
+4. March's difference between the lines' net and the headers' collected amount is 0.03 euros. Which cause do you check first?
+
+<details>
+<summary>Show answer</summary>
+
+The rounding remainders of the discount allocation: three cents indicate lines whose rounded values do not add up to the header discount. Check that the remainder is assigned to the first line of every receipt.
+
+</details>
+
+5. A department creates its own `dim_customer` with attributes different from finance's. What is the consequence and how do you avoid it?
+
+<details>
+<summary>Show answer</summary>
+
+Each division groups on different attributes and brings incompatible numbers to meetings. You avoid it with conformed dimensions, a single `dim_customer` for the whole company declared in the process matrix.
+
+</details>

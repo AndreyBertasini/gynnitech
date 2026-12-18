@@ -1,0 +1,252 @@
+---
+enSlug: clickhouse-in-the-modern-data-warehouse
+translationReviewed: true
+title: "ClickHouse in the modern data warehouse"
+description: "Build in ClickHouse a narrow, expiring copy of the warehouse, with a denormalized table, a sorting key taken from the dominant query, TTL and total reconciliation, and decide between denormalization and a dictionary."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 3
+category: Technical
+headerImage: /course-headers/data-warehousing-clickhouse-ginnytech-ad.webp
+headerImageAlt: "ClickHouse in the modern data warehouse - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "40 min"
+prerequisites:
+  - data-warehousing/data-modeling
+learningObjectives:
+  - "Measure the rows read by a dashboard on a faithful copy of the warehouse and on a wide time-sorted table, and calculate the rows read per displayed cell"
+  - "Design in ClickHouse a denormalized table with a sorting key from the dominant filter, monthly partition, TTL and reconciliation of totals against the source"
+  - "Choose between denormalization and a dictionary for an attribute that changes over time, based on what a report rerun months later must return"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+A sales dashboard reloads every thirty seconds on forty screens. Each reload reruns the same aggregation over the last 24 hours, so 40 screens × 2 reloads a minute × 1,440 minutes = 115,200 executions a day. To take this load off the warehouse, ClickHouse is placed alongside it and the tables are copied as they are. The dashboard stays slow, because it reads eight million rows to show 192. This is a scenario built with sample numbers: eighty days of synthetic orders, eight million rows, ten thousand products, eight channels.
+
+> **Key idea:** ClickHouse does not replace the warehouse. It hosts a narrow, expiring copy of it, flattened onto the question the dashboard repeats, and its speed depends on the shape of the copy more than on the engine.
+
+## Eight million rows for 192 cells
+
+The faithful copy of the warehouse has a fact table and a product table, sorted by identifier. The dashboard asks for orders and revenue by hour and by channel over the last 24 hours, so the answer has 24 hours × 8 channels = 192 cells. To produce them ClickHouse reads 8,010,000 rows (the whole fact table plus the products), combined with a join. With a copy built on the same question, the same result costs 100,864 rows read.
+
+The per-cell count makes the difference obvious.
+
+1. Faithful copy: 8,010,000 rows / 192 cells = about 41,719 rows read per cell.
+2. Copy built on the question: 100,864 rows / 192 cells = about 525 rows read per cell.
+3. Ratio: 8,010,000 / 100,864 = about 79 times less work, with the same result.
+4. Over the whole day: 115,200 × 8,010,000 = 922,752,000,000 rows read against 115,200 × 100,864 = 11,619,532,800, i.e. 923 billion against 11.6 billion.
+
+The measurements are samples and come from synthetic data, so with your data the numbers change. What stays stable is the method: count the rows read and divide them by the cells shown.
+
+So when does it make sense to add ClickHouse next to a warehouse? When the same aggregation on recent data repeats many times a day. The access pattern justifies it, not the total size of the data. If queries are few and heavy, or change with every request, the right place is the warehouse and an extra copy is just a debt to maintain.
+
+## What makes the copy fast
+
+Three ideas hold everything else up.
+
+The first is that the copy is a window, not the source. The warehouse keeps the history, the governance and the tests. ClickHouse keeps the latest periods and the aggregates the dashboard consults, and if something goes wrong the copy is thrown away and repopulated.
+
+The second is that a join costs more than an already flattened table. The ClickHouse documentation is explicit: joins are inherently more expensive than a single denormalized table, and for low-latency queries denormalization is strongly recommended ([minimizing joins](https://clickhouse.com/docs/best-practices/minimize-optimize-joins)). The reason is mechanical. In a standard join ClickHouse builds a hash table from the right side before reading the left, and recent versions push filters down earlier but do not always eliminate that cost. Denormalizing moves the work from read time to load time, where you pay it only once.
+
+The third is that the on-disk order follows the question. The sorting key and the sparse index are explained in the [lesson on ClickHouse fundamentals](/en/course/real-time-analytics/clickhouse-mergetree-fundamentals/) in the real-time module. Here it is enough to remember that the index locates ranges of 8,192-row granules, and that a time filter skips almost all of them only if time is at the head of the key.
+
+| Choice | Faithful copy | Copy built on the question |
+|---|---|---|
+| Table shape | Facts and products separate, as in the warehouse | One wide table with channel and category inside |
+| Sorting key | Order identifier | `toStartOfHour(ts)`, channel |
+| Join at every read | Yes, hash on the products side | None |
+| Rows read for the dashboard | 8,010,000 | 100,864 |
+
+A useful decision criterion before building anything is to compare two numbers. The first is how often the same aggregation repeats on recent data. The second is the cost of a single execution on the warehouse, measured in compute seconds or terabytes scanned. If the frequency is high and the unit cost is not negligible, the copy pays for itself. If the frequency is low, the copy adds a second system to monitor, a second schema to keep aligned and a second place where numbers can diverge, without offsetting it with a real saving. That is why design starts from the list of repeated queries and not from the catalog of tables.
+
+## Three mistakes in the copy
+
+The block creates the faithful copy, fills it and measures the dashboard. `OPTIMIZE ... FINAL` is only there to make part counts repeatable and is not a production practice.
+
+```sql
+-- Faithful copy of the warehouse: tables and keys as in the source.
+CREATE TABLE products_v1
+(
+    product_id UInt32,
+    channel String,
+    category String
+)
+ENGINE = MergeTree
+ORDER BY product_id;
+
+CREATE TABLE orders_v1
+(
+    order_id UInt64,
+    ts DateTime,
+    customer_id UInt32,
+    product_id UInt32,
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+ORDER BY order_id;
+
+INSERT INTO products_v1
+SELECT
+    number,
+    ['web', 'app', 'store', 'marketplace', 'phone', 'email', 'social', 'partner'][1 + number % 8],
+    concat('cat-', toString(number % 50))
+FROM numbers(10000);
+
+INSERT INTO orders_v1
+SELECT
+    number,
+    toStartOfDay(now()) - toIntervalDay(80) + toIntervalSecond(intDiv(number * 864, 1000)),
+    cityHash64(number) % 50000,
+    cityHash64(number, 1) % 10000,
+    round((cityHash64(number, 2) % 20000) / 100, 2)
+FROM numbers(8000000);
+
+OPTIMIZE TABLE orders_v1 FINAL;
+
+-- The dashboard on the faithful copy: it reads the whole fact table.
+SELECT toStartOfHour(o.ts) AS hour, p.channel, count() AS orders, sum(o.amount) AS revenue
+FROM orders_v1 AS o
+INNER JOIN products_v1 AS p ON o.product_id = p.product_id
+WHERE o.ts >= toStartOfDay(now()) - toIntervalDay(1)
+GROUP BY hour, p.channel
+ORDER BY hour, p.channel;
+```
+
+### The star schema copied as is
+
+The symptom is a slow query despite a fast engine and a well-modeled warehouse. The idea seems reasonable: the tables are already tested and documented, loading is a copy and paste. But the key is the warehouse's one, the identifier. The identifier grows with time, but the sparse index does not know that: the dashboard filter is on time and no granule is skipped. The join rebuilds on every reload a union that could be done once, at ingestion. The fix is a new table with time in the key and the attributes already inside.
+
+### All the history, just in case
+
+The symptom is a copy that grows every month without the dashboard benefiting. Everything is copied for every eventuality, but the history is already in the warehouse, which exists for that. In the copy every extra month is space to merge, scan and repopulate, without any dashboard reading it. The fix is a `TTL` consistent with the longest window the dashboard consults.
+
+### ClickHouse treated like an OLTP
+
+The symptom is a one-row correction that occupies the disk for minutes. A change arrives from the warehouse and is applied with `ALTER TABLE ... UPDATE`, as on a transactional database. In ClickHouse it is a mutation: it rewrites the entire modified column in every part that contains the touched rows. Changing a single amount in an 8-million-row part means rewriting that column for 8 million rows. The documentation describes it as a heavy operation to use sparingly. For corrections there are other tools, such as `ReplacingMergeTree`, covered in the [lesson on CDC](/en/course/real-time-analytics/cdc-pattern/).
+
+## The copy shaped like the question
+
+The criteria, in priority order, are four.
+
+1. Start from the question: write the query the dashboard repeats and keep in the copy only the columns it uses.
+2. Flatten the dimensions into the table when they rarely change and the relationship is one-to-many, as with a product's channel and category.
+3. Put the question's filters at the head of the key, partition by month and expire data with a `TTL`. The key can be an expression: with `toStartOfHour(ts)` the filter on `ts` still skips granules, because the function is monotonic. With `ttl_only_drop_parts = 1` a part disappears when all its rows have expired, so with monthly partitions and a 90-day TTL the effective retention can reach about 120 days.
+4. Load append-only from the warehouse and reconcile totals on closed windows.
+
+```sql
+-- The correct copy: wide table, time in the key, 90-day expiry.
+CREATE TABLE orders_wide
+(
+    ts DateTime,
+    order_id UInt64,
+    customer_id UInt32,
+    channel LowCardinality(String),
+    category LowCardinality(String),
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(ts)
+ORDER BY (toStartOfHour(ts), channel)
+TTL ts + INTERVAL 90 DAY
+SETTINGS ttl_only_drop_parts = 1;
+
+-- The join is paid once, at load time.
+INSERT INTO orders_wide
+SELECT o.ts, o.order_id, o.customer_id, p.channel, p.category, o.amount
+FROM orders_v1 AS o
+INNER JOIN products_v1 AS p ON o.product_id = p.product_id;
+
+OPTIMIZE TABLE orders_wide FINAL;
+
+-- The same dashboard, without a join.
+SELECT toStartOfHour(ts) AS hour, channel, count() AS orders, sum(amount) AS revenue
+FROM orders_wide
+WHERE ts >= toStartOfDay(now()) - toIntervalDay(1)
+GROUP BY hour, channel
+ORDER BY hour, channel;
+
+-- Reconciliation on yesterday's closed window: the difference must be zero.
+SELECT
+    (SELECT sum(amount) FROM orders_wide WHERE ts >= toStartOfDay(now()) - toIntervalDay(1))
+  - (SELECT sum(amount) FROM orders_v1 WHERE ts >= toStartOfDay(now()) - toIntervalDay(1)) AS difference;
+```
+
+The copy is reversible as long as the warehouse stays the source: you throw it away and repopulate it at low cost. The sorting key, instead, cannot be changed on an existing table, so you need a new table and a reload. The `TTL` deletes, and an expired datum can be recovered only from the warehouse. Expiry is not even immediate, because it is applied during merges at intervals of at least 14,400 seconds, i.e. four hours, according to the default value of `merge_with_ttl_timeout`.
+
+Corrections that arrive after loading are not applied with an `UPDATE`. You reload the affected partition: `ALTER TABLE ... DROP PARTITION` removes whole parts without rewriting anything, and the corrected window is reinserted from the warehouse. The monthly partition is therefore the unit of expiry and also of correction. If corrections are frequent and point-like, a month is too big, and that is the signal to move to a table engine designed for updates.
+
+## When a dimension changes
+
+A product's category changes: items move from one department to another. Two tools give different answers. Denormalization writes the category inside every order at load time. The dictionary keeps the dimension in memory and resolves it at every read with `dictGet`. The definition, layout and read functions of a dictionary are in the lesson on [dictionaries](/en/course/real-time-analytics/dictionaries/).
+
+The criterion is this: denormalize if the attribute must stay what it was at the time of the event, use a dictionary if it must reflect the current value.
+
+```sql
+-- Dictionary: the category is resolved at read time.
+CREATE DICTIONARY products_dict
+(
+    product_id UInt32,
+    category String
+)
+PRIMARY KEY product_id
+SOURCE(CLICKHOUSE(QUERY 'SELECT product_id, category FROM products_v1'))
+LIFETIME(MIN 600 MAX 900)
+LAYOUT(HASHED_ARRAY());
+
+SELECT 'before' AS moment,
+    (SELECT sum(amount) FROM orders_wide WHERE category = 'cat-7') AS wide_table,
+    (SELECT sum(amount) FROM orders_v1 WHERE dictGet('products_dict', 'category', product_id) = 'cat-7') AS dictionary;
+
+-- The cat-7 department is renamed in the product dimension.
+ALTER TABLE products_v1 UPDATE category = 'cat-new' WHERE category = 'cat-7' SETTINGS mutations_sync = 1;
+SYSTEM RELOAD DICTIONARY products_dict;
+
+SELECT 'after' AS moment,
+    (SELECT sum(amount) FROM orders_wide WHERE category = 'cat-7') AS wide_table,
+    (SELECT sum(amount) FROM orders_v1 WHERE dictGet('products_dict', 'category', product_id) = 'cat-7') AS dictionary;
+```
+
+The common confusion is believing the dictionary keeps the history. It does not: after the reload the old category vanishes from the past, and the historical revenue of `cat-7`, which stays unchanged in the wide table, drops to zero in the dictionary. Nobody sees an error. Reports from months ago change, and with every comparison against the warehouse someone hunts for a bug that isn't there.
+
+A practical test: should last month's report, rerun today, give the same number? If yes, denormalize. If it must follow today's master data, use the dictionary. The opposite also holds: for a dimension that must always reflect the current value, denormalization forces you to rewrite the history with a mutation over the whole table. The dictionary handles lookups on small dimensions well. The best-practices guide discourages `dictGet` in a `WHERE` over a large share of rows, because there are no indexes there; since 25.12, however, the `optimize_inverse_dictionary_lookup` setting, on by default, rewrites an equality filter on `dictGet` into an `IN` on the keys, which uses the primary index when the dictionary key is in the table key.
+
+This lesson does not compare prices or latencies of commercial warehouses, because ClickHouse runs alone here. It does not cover transport from the warehouse, whether an export, a CDC or a dbt model, and the data are synthetic.
+
+## Check before putting the copy into production
+
+1. The dashboard runs 80 reloads an hour on 12 screens for 24 hours. How many executions a day is that, and why do they matter when deciding on the copy?
+
+<details>
+<summary>Show answer</summary>
+
+It is 80 × 12 × 24 = 23,040 executions a day if the 80 reloads are per screen, or 80 × 24 = 1,920 if they are overall. In both cases the same aggregation repeats thousands of times on recent data, which is the pattern in which a dedicated copy repays its upkeep.
+
+</details>
+
+2. A query reads 2,400,000 rows to show 48 cells. How many rows does it read per cell, and what do you check?
+
+<details>
+<summary>Show answer</summary>
+
+It reads 2,400,000 / 48 = 50,000 rows per cell. You check whether the time filter is at the head of the sorting key and whether a join is rebuilding attributes that could have been denormalized.
+
+</details>
+
+3. With monthly partitions, a 60-day TTL and `ttl_only_drop_parts = 1`, how long can a datum last at most?
+
+<details>
+<summary>Show answer</summary>
+
+A part is dropped only when all its rows have expired, so the newest datum of a month keeps the whole month alive. The effective retention can reach about 60 + 30 = 90 days, plus the merge delay.
+
+</details>
+
+4. A report for the previous quarter, rerun today, must give the same revenue by category. Do you use denormalization or a dictionary?
+
+<details>
+<summary>Show answer</summary>
+
+Denormalization. The category written in the row at load time stays that of the event. A dictionary would apply the current category to the whole past and the report would change with no visible error.
+
+</details>

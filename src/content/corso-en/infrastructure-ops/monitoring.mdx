@@ -1,0 +1,216 @@
+---
+enSlug: monitoring-and-alerting-for-data-pipelines
+translationReviewed: true
+title: "Monitoring and alerting for data pipelines"
+description: "Check the freshness, volume and schema of a pipeline, compute a rolling-window z-score by day of the week and write alert rules with owner, severity, retries and runbook."
+module: "Module 13: Data infrastructure and operations"
+order: 3
+category: Technical
+headerImage: /course-headers/infrastructure-ops-monitoring-ginnytech-ad-v3.webp
+headerImageAlt: "Monitoring and alerting for data pipelines - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: "40 min"
+learningObjectives:
+  - "Set up freshness, volume and schema checks with an owner, severity and action for each alert"
+  - "Calculate the z-score of daily volume over an eight-week window of the same weekday and decide whether the alert fires"
+  - "Configure retries with increasing waits before human escalation for unstable external sources"
+prerequisites:
+  - infrastructure-ops/ci-cd
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## A hundred notifications a day and nobody reading them
+
+A case reconstructed with sample numbers, on a medium-sized Italian SaaS company. The team configures a notice for every five-minute delay on all tables, including secondary and test ones. Within three weeks the `#data-alerts` channel accumulates more than a hundred messages a day and the team stops opening it. When the subscriptions pipeline stops for 36 hours, the alert is there, but it sits among 280 irrelevant messages. The finance director notices, calling because the collections report doesn't add up.
+
+Monitoring does not fail for lack of notices. It fails when the notices do not let you tell an incident from noise, and so they stop being read.
+
+> **Key idea:** a useful alert has a named owner, a threshold calibrated on the data's normal behavior and a written action to perform; without these three elements it produces only noise.
+
+Here we build the checks on three dimensions (freshness, volume, schema), a statistical threshold that accounts for weekly seasonality, and the routing and retry rules that turn a check into a sensible alert.
+
+## Freshness, volume and schema: three different questions
+
+A process can finish with exit code zero and have loaded zero rows, because the API source changed format or returned an empty page. Checking only that the job finished without technical errors is not enough. For each critical table you need three distinct checks, each with a precise question: when did the last valid record arrive, how many rows came in compared with normal, which columns exist and of what type.
+
+```mermaid
+flowchart TD
+    A["Pipeline run completed"] --> B{"Freshness: last record within the SLA?"}
+    B -- "No" --> X["Alert (severity based on the table)"]
+    B -- "Yes" --> C{"Volume: rows within the expected band?"}
+    C -- "No" --> X
+    C -- "Yes" --> D{"Schema: columns and types unchanged?"}
+    D -- "No" --> Y["Critical alert (blocks downstream models)"]
+    D -- "Yes" --> E["Table published to consumers"]
+```
+
+The table summarizes what each level measures, which signal reveals it and which severity it is wise to assign to begin with.
+
+| Level | What it measures | Typical anomaly signal | Starting severity |
+| :--- | :--- | :--- | :--- |
+| Freshness | Delay since the last valid update | Table stalled beyond the SLA (for example over 2 hours) | High on core tables |
+| Volume | Deviation of rows from the historical mean | Zero rows or z-score beyond 3 in absolute value | High if the drop exceeds 50% |
+| Schema | Columns added, removed or with a changed type | Key column missing or renamed | Critical, because it breaks consumers |
+| Value quality | Nulls on keys, unexpected duplicates | Null rate above 1% on `order_id` | Medium or high, depending on impact |
+
+Severity is a starting point to review. A table consulted once a month does not deserve the same severity as the one feeding invoicing, even if it has the same type of anomaly.
+
+## Why a fixed volume threshold is wrong twice
+
+The most intuitive volume check is a fixed threshold: if fewer than 8,000 rows come in today, notify. It works as long as traffic is uniform, which almost no business data is. In Italian B2B, Saturday and Sunday are much lower than weekdays: a threshold calibrated on Tuesday fires every Saturday, and one calibrated on Saturday never fires on a Tuesday even if volume halves.
+
+That is why each day is compared with the same weekday over the last eight weeks and the deviation is measured in standard deviations. The z-score is the distance from the mean expressed in units of standard deviation: $z = (x - \mu) / \sigma$. A numeric example, with sample numbers, for the rows loaded every Tuesday over the last eight weeks: 10,200, 9,800, 10,400, 10,000, 9,600, 10,100, 10,300, 9,900.
+
+1. Sum: 10,200 + 9,800 + 10,400 + 10,000 + 9,600 + 10,100 + 10,300 + 9,900 = 80,300 rows.
+2. Mean: 80,300 / 8 = 10,037.5 rows.
+3. Deviations from the mean: 162.5; −237.5; 362.5; −37.5; −437.5; 62.5; 262.5; −137.5.
+4. Sum of squared deviations: 498,750; population variance 498,750 / 8 = 62,343.75.
+5. Standard deviation: square root of 62,343.75, about 249.7 rows.
+6. Lower threshold at three deviations: 10,037.5 − 3 × 249.7 = about 9,288 rows.
+
+If today's Tuesday shows 9,300 rows, the z-score is (9,300 − 10,037.5) / 249.7 = −2.95: below the threshold, no alert. If it shows 9,000 rows the z-score is −4.16 and the alert fires. If it shows 4,100 rows, i.e. less than half the normal, the z-score is −23.8 and the anomaly is obvious. A fixed threshold at 8,000 rows would have let 9,000 pass (which is already an anomalous drop relative to historical variability) and would have fired every Saturday, where the normal volume is around 3,000 rows.
+
+```python
+# ops/volume_zscore.py - z-score of daily volume on the same weekday
+import statistics
+
+def volume_zscore(today: int, same_weekday_history: list[int]) -> float:
+    """same_weekday_history: rows loaded on the last 8 identical weekdays (e.g. the last 8 Tuesdays)."""
+    mean = statistics.fmean(same_weekday_history)
+    std_dev = statistics.pstdev(same_weekday_history)
+    if std_dev == 0:
+        return 0.0 if today == mean else float("inf")  # flat history: any deviation is anomalous
+    return (today - mean) / std_dev
+
+tuesdays = [10200, 9800, 10400, 10000, 9600, 10100, 10300, 9900]
+for rows in (9300, 9000, 4100):
+    z = volume_zscore(rows, tuesdays)
+    print(rows, round(z, 2), "ALERT" if abs(z) > 3 else "ok")  # 9300 ok, 9000 and 4100 ALERT
+```
+
+The code computes the population standard deviation because the eight-value history is the whole reference chosen for comparison. The zero-deviation case is handled separately: a perfectly flat history does not produce a defined z-score and every variation must be treated as anomalous.
+
+## Alert rules with owner, severity and runbook
+
+The statistical check says something is anomalous. The routing rule says who needs to know, how urgent it is and what to do. It must be written as versioned configuration, not as a console setting, so that every threshold change goes through a review.
+
+```yaml
+# ops/alert_rules.yaml - alert rules for critical tables
+alerts:
+  - name: fact_subscriptions_freshness
+    table: fact_subscriptions
+    check: freshness
+    threshold_minutes: 120
+    severity: high              # high = direct mention of the on-call owner
+    owner: "@data-team-oncall"
+    channel: "#data-incidents"
+    runbook: https://wiki.example.com/runbook/subscriptions-freshness
+  - name: fact_orders_volume
+    table: fact_orders
+    check: volume_zscore
+    zscore_abs_max: 3
+    baseline: same_weekday_8_weeks
+    severity: high
+    owner: "@data-team-oncall"
+    channel: "#data-incidents"
+    runbook: https://wiki.example.com/runbook/orders-volume
+  - name: staging_clicks_freshness
+    table: staging_clicks
+    check: freshness
+    threshold_minutes: 360
+    severity: low               # low = daily digest only, no mention
+    owner: "@data-team"
+    channel: "#data-digest"
+    runbook: https://wiki.example.com/runbook/staging-clicks
+```
+
+The separation of channels is part of the design. High-severity notices go to a channel with few messages and a direct mention; low-severity ones end up in a daily digest. With 100 notices a day and 4 real incidents, the initial signal-to-noise ratio was 4%. After removing 8 duplicates and moving 88 low notices into the digest, on a typical day (100 = 4 + 88 + 8) there remain 4 urgent notices in the incidents channel and 88 in the digest: the incidents channel goes back to a relevance rate of 100% and the team reads it again.
+
+The runbook linked to each rule must fit in three lines: how to check the source, how to rerun the job and which stakeholders to notify if the delay exceeds the SLA. A longer runbook is not read during an incident. It is best written right after the first real failure of that pipeline, when the useful steps are still fresh, and corrected every time an intervention finds a missing step. An alert whose link leads to an empty or obsolete page is worse than an alert with no link, because it wastes minutes for someone already under pressure.
+
+## Unstable external sources: persistence before escalation
+
+When a pipeline depends on vendor APIs, advertising platforms or management systems that go into maintenance at night, a single temporary delay must not wake anyone at three. The rule is persistence: the system automatically retries with increasing waits and sends the high-severity alert only if the last attempt fails.
+
+A numeric example: three attempts after waits of 5, 10 and 15 minutes, for a total of 5 + 10 + 15 = 30 minutes of window. If the vendor's maintenance lasts on average 20 minutes, the second or third attempt finds the source available again and nobody is woken. If the source stays down beyond 30 minutes, the alert goes out with the mention of the owner.
+
+```bash
+#!/usr/bin/env bash
+# fetch_with_retry.sh - downloads from an external API with increasing-wait retries
+set -uo pipefail
+
+WAITS=(5 10 15)   # minutes to wait before the 2nd, 3rd and 4th attempt
+for i in 0 1 2 3; do
+  if python3 ingest_ads_api.py --date "$(date -d yesterday +%F)"; then
+    exit 0                          # success: no alert
+  fi
+  if [ "$i" -lt 3 ]; then
+    sleep $(( ${WAITS[$i]} * 60 ))  # increasing wait before retrying
+  fi
+done
+# all attempts failed: send the high-severity alert with the runbook
+curl -s -X POST "$SLACK_WEBHOOK_URL" -H 'Content-Type: application/json' \
+  -d '{"text":"ingest_ads_api failed after 4 attempts in 30 minutes. Runbook: https://wiki.example.com/runbook/ads-api"}'
+exit 1
+```
+
+The initial attempt plus the three following ones make four runs in 30 minutes. A special case concerns data that arrives but is empty: the retry does not solve it, because the call technically succeeded. That is why the volume check lives separately from the retry and runs downstream of every load.
+
+## Three mistakes that turn monitoring into noise
+
+### Sending everything to the same channel with the same urgency
+
+Symptom: a notice on a test table and the blocking of overnight invoicing appear in the same list, looking the same. Why it happens: it is the default behavior of almost every tool and nobody has decided a hierarchy. Fix: assign a severity to every rule in the YAML file, route low ones into a daily digest and high ones with a direct mention of the on-call owner.
+
+### Using fixed thresholds that ignore seasonality
+
+Symptom: punctual alarms every Saturday and Sunday, silenced after a few weeks, which hide a real drop on a Tuesday. Why it happens: the threshold was chosen by looking at an average day. Fix: compare each day with the same weekday over the last eight weeks and use the z-score; for movable holidays, exclude or flag the dates in the baseline calculation.
+
+### Checking only that the job finished without errors
+
+Symptom: the dashboard is empty but the scheduler shows every job green. Why it happens: the connector received a valid response with zero results, because of a wrong filter or an expired token that returns an empty page. Fix: add an explicit check on minimum volume and one on schema downstream of every load, independent of the job's outcome.
+
+## The low-volume case where the z-score is not enough
+
+With tables that receive a few dozen rows a day, the standard deviation is dominated by random noise and the z-score produces false positives. If the mean is 12 rows with a standard deviation of 4, the lower threshold at three deviations is 12 − 3 × 4 = 0 rows: the z-score would fire only on a completely empty day, which is equivalent to checking that the table is not empty. In these cases it is better to replace the statistic with an explicit rule (no rows for more than 24 hours) and keep the z-score for high-volume tables.
+
+## Check yourself on your alert system
+
+1. Monday volumes were 5,100, 4,900, 5,050, 4,950 with a mean of 5,000 and a standard deviation of about 79. Today 4,700 rows arrive: does the alert fire with a threshold of 3?
+
+<details>
+<summary>Show answer</summary>
+
+z = (4,700 − 5,000) / 79 = about −3.8. The absolute value exceeds 3, so the alert fires. With a history this regular even a 6% drop is anomalous. It is wise, however, to check that four observations are enough: with a window this short the standard deviation is unreliable and should be widened to eight weeks.
+
+</details>
+
+2. Why can a pipeline that finishes successfully still have loaded wrong data, and which check catches it?
+
+<details>
+<summary>Show answer</summary>
+
+The job can receive a technically valid but empty response, or one with a changed format, and write zero rows or null columns. It is caught with a minimum-volume check and a schema check run after the load, independent of the job's exit code.
+
+</details>
+
+3. Four attempts with waits of 5, 10 and 15 minutes: how long is the overall window and when does the high-severity alert go out?
+
+<details>
+<summary>Show answer</summary>
+
+The sum of the waits is 5 + 10 + 15 = 30 minutes. The alert goes out after the fourth failed attempt, i.e. about 30 minutes after the first error. A vendor maintenance of 20 minutes is resolved by the second or third attempt without waking anyone.
+
+</details>
+
+4. In a day there are 90 low-severity notices and 5 high-severity ones. After routing the low ones into the digest, what percentage of the incidents channel is relevant?
+
+<details>
+<summary>Show answer</summary>
+
+The incidents channel contains only the 5 high-severity notices, so the relevance percentage is 5 / 5 = 100%, against the 5 / 95 = about 5.3% from before. The daily digest keeps the 90 low notices readable in a single place, without interrupting anyone.
+
+</details>

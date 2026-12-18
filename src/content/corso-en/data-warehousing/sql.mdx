@@ -1,0 +1,217 @@
+---
+enSlug: sql-for-the-data-warehouse-essential-patterns
+translationReviewed: true
+title: "SQL for the data warehouse: the essential patterns"
+description: "Write analytical ClickHouse queries that read only the necessary granules, do not multiply rows in 1:N joins and compute pivots, running totals and year-over-year comparisons with explicit frames and dense monthly series."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 6
+category: Technical
+headerImage: /course-headers/data-warehousing-sql-ginnytech-ad.webp
+headerImageAlt: "SQL for the data warehouse: the essential patterns - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: "40 min"
+learningObjectives:
+  - "Rewrite a time filter with the bare column so as to activate primary index pruning, and estimate the granules read"
+  - "Bring two tables to the same grain with a pre-aggregated CTE before the join and verify that the row count is invariant"
+  - "Compute running totals and year-over-year comparisons with lagInFrame, explicit frames and dense monthly series generated with WITH FILL"
+prerequisites:
+  - data-warehousing/olap
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A scenario built with sample numbers: the `fct_orders` table has 120 million rows, sorted by `(order_date, customer_id)`, and alongside it sits `fct_refunds` with the partial refunds from customer service. For the quarterly close an analyst writes a single query with three defects. It filters the year with `toString(order_date) LIKE '2026-%'`. It joins orders to refunds with a `LEFT JOIN` before summing the gross. It compares each month with the one twelve months earlier using a self-join. The query takes minutes instead of seconds, and the 4,500 orders that received two partial refunds contribute twice to revenue.
+
+> **Key idea:** an analytical query is solid when it leaves bare the column on which the engine skips blocks, brings every table to the same grain before joining it to the others, and explicitly declares the window over which it computes running totals and comparisons.
+
+## Why the columnar engine changes the rules
+
+A transactional database reads a few rows at a time using indexes on many columns. A columnar engine like ClickHouse does the opposite: it reads a few columns over many rows, in compressed blocks, and skipping useless blocks is worth more than any optimization of the single computation. The skipping is driven by the primary index, which does not point to individual rows but to granules, groups of 8,192 rows in the default configuration. For each granule the index keeps the value of the sort key it starts from, and a filter that compares the sort column with constants lets the engine discard whole granules without reading them.
+
+The consequence is that three habits born in small databases become costly or wrong at this scale: applying functions to columns in the `WHERE`, joining tables without checking how many rows match each key, using windows with frames left at their default values. The following sections tackle them one at a time, with the correct ClickHouse query and the calculation that shows how much the result changes.
+
+## Sargable predicates and granules read
+
+A predicate is *sargable* when the engine can use it to search inside the index. Comparing the bare column with constants of the same type, like `order_date >= '2026-01-01' AND order_date < '2027-01-01'`, is sargable. Wrapping the column in a function like `toString(order_date)` or `toMonth(order_date) = 3` makes the engine lose the order relation between the values, and the filter becomes a condition to evaluate row by row.
+
+Let's calculate the effect. The 120,000,000 rows, split into granules of 8,192, make 120,000,000 / 8,192 ≈ 14,649 granules. If the table covers eight years evenly, a filter on 2026 alone concerns about one eighth of the data, i.e. 14,649 / 8 ≈ 1,831 granules. The engine reads 12.5% of the table instead of 100%, an 87.5% reduction in I/O. With the function on the column the granules read stay at 14,649 and every row gets an added conversion to text.
+
+When you need to filter by calendar month or year, rewrite the filter as an interval: instead of `toYear(order_date) = 2026` write the two ends of the period. ClickHouse can exploit certain monotonic functions on the primary key, but relying on that property is fragile, while the explicit interval always works.
+
+## Grain and joins: why the sum inflates
+
+The *grain* of a table is what one of its rows represents: in `fct_orders` an order, in `fct_refunds` a refund. If you join two tables with different grains along the key that links them, every row on the "one" side is repeated for all the matches on the "many" side, and any sum on the "one" side multiplies.
+
+```mermaid
+flowchart LR
+    A["fct_orders<br/>1 row per order"] --> J{"JOIN on order_id"}
+    B["fct_refunds<br/>1 row per refund"] --> J
+    J --> C["Order with 2 refunds:<br/>2 rows out"]
+    C --> D["sum(gross_eur) counts the gross twice"]
+    B --> P["CTE: GROUP BY order_id<br/>1 row per order"]
+    P --> K{"JOIN on order_id"}
+    A --> K
+    K --> E["Order with 2 refunds:<br/>1 row out"]
+```
+
+The numeric example worked step by step. Order 1001 has a gross of 80 euros and two partial refunds of 10 and 15 euros. With the direct join the query produces two rows, each with `gross_eur = 80`. The sum of the gross becomes 80 + 80 = 160 euros instead of 80, while the sum of refunds is 10 + 15 = 25 euros, correct. At scale, the 4,500 orders with two refunds have an average gross of 80 euros, so the excess is 4,500 × 80 = 360,000 euros of sales that do not exist. If you first group the refunds by order, order 1001 has a single row with `total_refund_eur = 25`, the join duplicates nothing, and the net is 80 − 25 = 55 euros.
+
+The check that catches this error costs one query: `count()` on the table before and after the enrichment `LEFT JOIN` must give the same number. If the ratio between the two counts differs from 1, there is a row multiplication to hunt down before publishing any figure.
+
+## The correct monthly query: CTE, pivot and running total
+
+The following query applies the three principles together. It filters dates with intervals on the bare column, brings refunds to the order grain in a CTE, rotates the payment methods into columns with `sumIf` and computes the annual running total and the comparison with the previous year on the monthly series.
+
+```sql
+WITH refunds_per_order AS (
+    -- Step 1: refunds are brought to one row per order_id before any join.
+    SELECT
+        order_id,
+        sum(refund_eur) AS total_refund_eur
+    FROM fct_refunds
+    WHERE refund_date >= '2025-01-01'
+    GROUP BY order_id
+),
+monthly AS (
+    -- Step 2: safe N:1 join and conditional pivot in the same scan.
+    SELECT
+        toStartOfMonth(o.order_date) AS month,
+        sum(o.gross_eur) AS gross_revenue_eur,
+        sum(r.total_refund_eur) AS refunds_eur,
+        sum(o.gross_eur - r.total_refund_eur) AS net_revenue_eur,
+        sumIf(o.gross_eur, o.payment_method = 'card') AS card_revenue_eur,
+        sumIf(o.gross_eur, o.payment_method = 'bank_transfer') AS bank_transfer_revenue_eur
+    FROM fct_orders AS o
+    LEFT JOIN refunds_per_order AS r
+        ON o.order_id = r.order_id
+    WHERE o.order_date >= '2025-01-01'
+      AND o.order_date < '2027-01-01'
+    GROUP BY month
+)
+-- Step 3: windows with a declared frame, annual running total and value from 12 rows earlier.
+SELECT
+    month,
+    net_revenue_eur,
+    card_revenue_eur,
+    bank_transfer_revenue_eur,
+    sum(net_revenue_eur) OVER (
+        PARTITION BY toYear(month)
+        ORDER BY month
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS year_to_date_eur,
+    lagInFrame(net_revenue_eur, 12) OVER (
+        ORDER BY month
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS prior_year_net_revenue_eur
+FROM monthly
+ORDER BY month;
+```
+
+A ClickHouse detail worth knowing: for the columns of the right side of a `LEFT JOIN` with no match, with the default `join_use_nulls = 0` setting the engine returns the type's default value, i.e. 0, and not `NULL`. In the CTE above an order with no refunds therefore has `total_refund_eur = 0` and `o.gross_eur - r.total_refund_eur` is the whole gross. If you want to tell "no refund" from "refund of zero euros", set `join_use_nulls = 1` and use an explicit `coalesce`.
+
+The `lagInFrame` frame needs attention. In ClickHouse this function looks only at the rows included in the frame, and the default frame of a window with `ORDER BY` goes up to the current row. With `UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` the window includes the whole partition, and the 12-row offset works as expected.
+
+## Year-over-year comparisons on a dense series
+
+The `lagInFrame(x, 12)` comparison works only if every month has a row. A product line launched mid-year, or a month with no sales, leaves holes in the sequence, and the 12-row offset no longer corresponds to 12 calendar months.
+
+A numeric example shows it. The `outdoor` line sold nothing in April 2025 and so has no row for that month; in May 2025 it has revenue of 380,000 euros and in April 2026 395,000 euros. Without the missing row, the April 2026 row is 12 positions away from the May 2025 one and the query computes (395,000 − 380,000) / 380,000 = 3.9%, a comparison between different months. With the dense series, April 2025 is 0, the correct comparison is not definable and must stay `NULL`, not become 3.9% or an infinity.
+
+ClickHouse has a dedicated clause for filling holes, `ORDER BY ... WITH FILL`, which inserts the missing rows with default values.
+
+```sql
+-- Dense monthly series for the outdoor line and year-over-year change.
+WITH monthly AS (
+    SELECT
+        toStartOfMonth(order_date) AS month,
+        sum(gross_eur) AS revenue_eur
+    FROM fct_orders
+    WHERE product_line = 'outdoor'
+      AND order_date >= '2025-01-01'
+      AND order_date < '2027-01-01'
+    GROUP BY month
+    ORDER BY month
+        WITH FILL FROM toDate('2025-01-01') TO toDate('2027-01-01') STEP INTERVAL 1 MONTH
+),
+with_lag AS (
+    SELECT
+        month,
+        revenue_eur,
+        lagInFrame(revenue_eur, 12) OVER (
+            ORDER BY month
+            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        ) AS prior_year_revenue_eur
+    FROM monthly
+)
+SELECT
+    month,
+    revenue_eur,
+    prior_year_revenue_eur,
+    -- nullIf avoids division by zero: a zero-base month has no defined change.
+    round((revenue_eur - prior_year_revenue_eur) * 100.0 / nullIf(prior_year_revenue_eur, 0), 1) AS yoy_pct
+FROM with_lag
+WHERE month >= '2026-01-01'
+ORDER BY month;
+```
+
+With a dense series the calculation becomes verifiable by hand. If in March 2025 revenue is 410,000 euros and in March 2026 it is 451,000 euros, the change is (451,000 − 410,000) / 410,000 = 41,000 / 410,000 = 10.0%. When the query returns a value, you can check the corresponding month's row in `prior_year_revenue_eur` and redo this calculation.
+
+## Windows on the fly or materialized columns
+
+Many derived metrics can be computed with a window function at read time or materialized in a table during the build. The criterion depends on what determines the window. If it depends on the filters the user chooses in the dashboard, like the ranking of products within only the selected category and interval, compute the window on the fly: a precomputed column would be valid for a single filter. If it depends on the immutable history of an entity, like a customer's first purchase date or the sequence number of their order, materialize the value in a column of the dbt table: recomputing `min(order_date) OVER (PARTITION BY customer_id)` every time the dashboard opens, over a hundred million orders, wastes memory on a result that does not change.
+
+Both wrong choices are recognizable by their symptom. A static rank that stays fixed when the user filters a region shows rankings inconsistent with the page. A history window recomputed on every click saturates RAM on giant partitions.
+
+## Three recurring mistakes in analytical queries
+
+### Function on the filter column
+
+Symptom: the query gives the right result on a sample but takes minutes on the whole table. It happens because `WHERE toString(order_date) LIKE '2026-%'` looks equivalent to the year filter, but forces the engine to read all the granules and convert every date to text. Fix: write `order_date >= '2026-01-01' AND order_date < '2027-01-01'` and, to verify, read with `EXPLAIN indexes = 1` how many granules are selected.
+
+### 1:N join before summing
+
+Symptom: the report's revenue exceeds the accounting figure by an amount that depends on the number of refunds. It happens because the join repeats the order row for every refund and `sum(gross_eur)` sums the repetition. Fix: bring the "many" side table to the key's grain with a `GROUP BY order_id` CTE and compare `count()` before and after the join, which must stay identical.
+
+### Window function with an implicit frame
+
+Symptom: `last_value(order_date)` returns the date of the current row instead of the customer's last order. It happens because with `ORDER BY` inside `OVER` the default frame goes from the start of the partition to the current row. For a customer with orders of 10, 20 and 30 euros, the last value computed on each row is 10, then 20, then 30, and not 30 for all three. Fix: declare `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` when you want the extreme of the whole partition, and `... AND CURRENT ROW` when you want a running total.
+
+## Check before putting a query into production
+
+1. A table of 240,000,000 rows uses granules of 8,192 rows. A filter on a single year out of six, evenly distributed, selects roughly how many granules?
+
+<details>
+<summary>Show answer</summary>
+
+The total granules are 240,000,000 / 8,192 ≈ 29,297. One year out of six corresponds to about 29,297 / 6 ≈ 4,883 granules, i.e. 16.7% of the table, and this holds only if the filter is written with the bare sort column.
+
+</details>
+
+2. An order of 120 euros has three refunds of 20, 20 and 10 euros. What value does `sum(o.gross_eur)` take with the direct join to `fct_refunds`, and what after the pre-aggregated CTE?
+
+<details>
+<summary>Show answer</summary>
+
+With the direct join the order appears on 3 rows, so 120 × 3 = 360 euros instead of 120. After the CTE the refunds become a single row of 20 + 20 + 10 = 50 euros, the gross stays 120 euros and the net is 120 − 50 = 70 euros.
+
+</details>
+
+3. A product line has revenue in May 2025 of 200,000 euros and in May 2026 of 230,000 euros. What is the year-over-year change, and what must you guarantee for `lagInFrame(x, 12)` to compute it correctly?
+
+<details>
+<summary>Show answer</summary>
+
+The change is (230,000 − 200,000) / 200,000 = 15.0%. The series must have a row for every calendar month, for example generated with `ORDER BY month WITH FILL`, so that the row 12 positions earlier really is May 2025.
+
+</details>
+
+4. An enrichment `LEFT JOIN` takes the count from 5,000,000 to 5,600,000 rows. What does the ratio indicate and how do you fix it?
+
+<details>
+<summary>Show answer</summary>
+
+The ratio 5,600,000 / 5,000,000 = 1.12 indicates that the right side has more than one row per key: 600,000 rows are duplicates. You fix it by grouping the right side at the join key in a CTE, or by choosing a single row per key, until the ratio goes back to 1.0000.
+
+</details>

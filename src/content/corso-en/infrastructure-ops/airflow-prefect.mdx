@@ -1,0 +1,242 @@
+---
+enSlug: orchestration-airflow-prefect-and-dagster
+translationReviewed: true
+title: "Orchestration: Airflow, Prefect and Dagster"
+description: "Build an Airflow DAG with sensors, exponential retries and limited backfills, and compare it with Prefect and Dagster by measuring duration, failure rate and cost per flow."
+module: "Module 13: Data infrastructure and operations"
+order: 5
+category: Technical
+headerImage: /course-headers/infrastructure-ops-airflow-prefect-ginnytech-ad-v3.webp
+headerImageAlt: "Orchestration: Airflow, Prefect and Dagster - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "40 min"
+learningObjectives:
+  - "Model an Airflow DAG with a sensor on incoming data, retries with exponential backoff and idempotent tasks on the day's partition"
+  - "Calculate the duration of a historical backfill as a function of max_active_runs and compare Airflow, Prefect and Dagster on a real flow"
+  - "Measure 95th percentile duration, first-attempt failure rate and cost per flow to choose the orchestration tool"
+prerequisites:
+  - infrastructure-ops/cost-management
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## The warehouse report that at 6:10 showed zero parcels
+
+A scenario built with sample numbers on an Italian logistics operator. Every night three independent cron jobs handle the flow of parcels: at 5:30 a script extracts the movements from the management system, at 6:00 a query aggregates the warehouse KPIs, at 6:30 the email goes out to the managers. Normally the extraction takes 10 minutes and ends at 5:40, with a 20-minute margin before the aggregation. One night the management system is slow because of a backup and the extraction takes 40 minutes: it ends at 6:10. The 6:00 aggregation doesn't know, reads a still-empty table, overwrites the day's KPIs with zero and the 6:30 email tells everyone that zero parcels were moved.
+
+None of the three scripts is wrong. The flaw is that the dependency between extraction and aggregation exists only in the head of whoever chose the times. An orchestrator exists to make that dependency an explicit, executable and observable object.
+
+> **Key idea:** An orchestrator replaces times chosen by eye with declared dependencies: a task starts when its upstream data really exists, and if it fails it does so in a repeatable, measurable way and without duplicating anything.
+
+## What changes when moving from cron to dependency graphs
+
+A cron job knows only one concept, the time. If you want B to start after A, you can only estimate how long A takes and add a margin. That margin is a debt: a slowdown, a doubled volume during the sales season or a concurrent backup is enough to collapse the assumption. An orchestrator turns the same chain into a directed acyclic graph, the DAG, where every arrow says that the downstream task starts only when the upstream one has finished successfully.
+
+The graph brings three capabilities that cron lacks. The first is active waiting on data: a sensor periodically checks whether the expected table or file has arrived and unblocks the next task only then. The second is failure handling: a transient network error is retried with increasing waits, while a logic error is reported after a few attempts instead of repeating forever. The third is the history of runs: every run has a duration, an outcome and a log that can be consulted, and from them you derive the metrics used to govern the flow.
+
+```mermaid
+flowchart LR
+    A["Sensor: today's movements present"] --> B["Extract from the management system"]
+    B --> C["Aggregate KPIs (idempotent on the partition)"]
+    C --> D["Check minimum volume"]
+    D --> E["Send report to managers"]
+    B -. "retry with backoff" .-> B
+```
+
+The diagram shows the difference from the cron chain: no node has its own time. The DAG starts at 5:30, but the aggregation starts when the extraction has finished, whether at 5:40 or at 6:10.
+
+## Airflow, Prefect and Dagster: three mental models
+
+The three most widespread tools solve the same problem with different philosophies. Apache Airflow thinks in tasks and operators: you write a DAG in Python, each node is an instance of an operator (run a script, query a database, wait for a file) and the scheduler runs them in the required order. It has the broadest ecosystem of connectors and a huge user base, which means abundant documentation and people on the market who know it, at the price of infrastructure to manage: scheduler, metadata database, workers.
+
+Prefect thinks in native Python flows. You decorate a function with `@flow` and the functions it calls with `@task`, and you get retries, logging and observability without declaring a separate graph: the graph emerges from how the functions call one another. The initial friction is minimal, and for a small Python team it is often the quickest path to a first reliable pipeline.
+
+Dagster shifts the viewpoint from tasks to assets. You declare that a table `daily_kpi` exists and how it is obtained from `movements_raw`; the orchestrator derives the dependencies and can tell you which assets are up to date and which are not. It is the natural choice when the center of the work is tables and dbt models more than time-based activities.
+
+| Tool | Basic unit | Strength | When it makes sense |
+| :--- | :--- | :--- | :--- |
+| Apache Airflow | DAG of tasks and operators | Connector ecosystem and adoption | Many heterogeneous systems to coordinate, team with established skills |
+| Prefect | Python flows and tasks | Fast development, little infrastructure code | Small Python team that wants retries and observability early |
+| Dagster | Software-defined assets | Lineage between tables and dbt integration | Team centered on analytics engineering and asset quality |
+
+The choice matters less than the discipline applied: a flow with idempotent tasks, sensible retries and measured metrics is reliable on all three, one without these properties is fragile on all three.
+
+## An Airflow DAG with sensor, retries and idempotent task
+
+Let's translate the warehouse case into a DAG. The sensor waits for the movements table to contain rows for the run's logical date; extraction and aggregation are parameterized on the same date, so a second attempt or a recomputation rewrites the same partition instead of accumulating new ones.
+
+```python
+# dags/warehouse_kpi.py - daily DAG with sensor, exponential retries and idempotent writes
+from datetime import datetime, timedelta
+
+from airflow.decorators import dag, task
+from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.sensors.python import PythonSensor
+
+DEFAULT_ARGS = {
+    "owner": "data-team",
+    "retries": 3,
+    "retry_delay": timedelta(minutes=2),      # first retry after 2 min
+    "retry_exponential_backoff": True,         # then 4 min, then 8 min
+    "max_retry_delay": timedelta(minutes=10),
+}
+
+
+def movements_arrived(ds: str) -> bool:
+    # The sensor passes when rows exist for the run's logical date
+    hook = PostgresHook(postgres_conn_id="warehouse")
+    rows = hook.get_first(
+        "SELECT count(*) FROM staging.movements WHERE movement_date = %s", parameters=(ds,)
+    )[0]
+    return rows > 0
+
+
+@dag(
+    dag_id="warehouse_kpi",
+    schedule="30 5 * * *",
+    start_date=datetime(2026, 1, 1),
+    catchup=False,
+    max_active_runs=1,
+    default_args=DEFAULT_ARGS,
+)
+def warehouse_kpi():
+    wait_for_movements = PythonSensor(
+        task_id="wait_for_movements",
+        python_callable=movements_arrived,
+        op_kwargs={"ds": "{{ ds }}"},
+        mode="reschedule",            # frees the worker slot between one check and the next
+        poke_interval=300,            # checks every 5 min
+        timeout=2 * 60 * 60,          # after 2 hours the run fails and the alert fires
+    )
+
+    @task
+    def aggregate_kpi(ds=None):
+        # Delete + insert in the same transaction: the retry rewrites the same partition
+        hook = PostgresHook(postgres_conn_id="warehouse")
+        with hook.get_conn() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM prod.warehouse_kpi WHERE kpi_date = %s", (ds,))
+            cur.execute(
+                """
+                INSERT INTO prod.warehouse_kpi (kpi_date, parcels_moved, parcels_late)
+                SELECT movement_date, count(*), count(*) FILTER (WHERE is_late)
+                FROM staging.movements
+                WHERE movement_date = %s
+                GROUP BY movement_date
+                """,
+                (ds,),
+            )
+
+    wait_for_movements >> aggregate_kpi()
+
+
+warehouse_kpi()
+```
+
+Three choices deserve attention. `mode="reschedule"` prevents the sensor from occupying a worker slot for hours while it waits. `timeout` prevents infinite waiting: if the data does not arrive within two hours, the run fails and someone is notified, which is better than a silently wrong report. Finally, the aggregation uses `DELETE` and `INSERT` in the same transaction on the logical date `ds`: if the task is retried or rerun by hand, the final result is the same.
+
+The same logic in Prefect is more compact, because retries are declared on the decorator and the graph is ordinary Python code.
+
+```python
+# flows/warehouse_kpi_prefect.py - same flow in Prefect, retries with increasing waits
+from prefect import flow, task
+
+
+@task(retries=3, retry_delay_seconds=[120, 240, 480])  # 2, 4, 8 minutes
+def extract_movements(logical_date: str) -> int:
+    # Returns the number of rows loaded into staging for that day
+    ...
+
+
+@task
+def aggregate_kpi(logical_date: str) -> None:
+    # Same idempotent write on the day's partition
+    ...
+
+
+@flow(name="warehouse-kpi")
+def warehouse_kpi(logical_date: str):
+    rows = extract_movements(logical_date)
+    if rows == 0:
+        raise ValueError(f"no movements for {logical_date}: report not sent")
+    aggregate_kpi(logical_date)
+```
+
+In Dagster the same flow would be written as two assets, `movements_staging` and `warehouse_kpi`, the second depending on the first by name: the graph is read from the function signatures and the interface shows at a glance which assets are up to date.
+
+## Backfill duration and retries: a worked numeric example
+
+Two calculations decide whether the configuration holds: the total wait of the retries and the time of a backfill. Let's start with the retries with a `retry_delay` of 2 minutes, exponential backoff and 3 additional attempts. The waits between attempts are 2 min, 4 min and 8 min, so the maximum recovery window is 2 + 4 + 8 = 14 minutes, to which the four execution times are added. If the extraction lasts 10 minutes, in the worst case the task consumes 14 + 4 × 10 = 54 minutes before being declared failed. An extraction that starts at 5:30 and fails four times will be declared failed around 6:24, and the alert arrives with the email still to be sent at 6:30: the decision margin is tight, which is why it is wise to set a duration threshold on the DAG.
+
+Now the backfill. After a logic fix you must recompute 180 days of KPIs. Each run lasts 6 minutes. If you launch all 180 runs together, the source database receives 180 concurrent queries and risks saturating. With `max_active_runs=4` the runs proceed in blocks: 180 / 4 = 45 blocks, each of 6 minutes, for a total of 45 × 6 = 270 minutes, i.e. 4 hours and 30 minutes, with a constant load of 4 simultaneous queries. With `max_active_runs=10` you drop to 18 blocks × 6 min = 108 minutes, but the load on the source rises to 10 simultaneous queries. There is no absolutely right value: you choose the highest one that the source tolerates without degrading the morning reports, and you launch the backfill in a dedicated pool.
+
+```bash
+# Backfill of the 180 days in a dedicated pool, 4 runs at a time
+airflow pools set backfill_pool 4 "Historical recomputations (max 4 slots)"
+airflow dags backfill warehouse_kpi \
+  --start-date 2026-05-01 --end-date 2026-10-27 \
+  --pool backfill_pool --reset-dagruns -y
+```
+
+The `backfill_pool` pool with 4 slots separates the recomputations from the priority queues of the morning pipelines, which use the default pool. This way a four-and-a-half-hour backfill takes no slots away from the 5:30 DAG.
+
+## The metrics to choose and govern the tool
+
+After a month of runs you have the data to decide with numbers rather than preference. Three measures per flow are enough. The 95th percentile duration tells you how much time you need in practice, not on average, and must be compared with the window granted by the SLA. The first-attempt failure rate, i.e. the share of runs that do not succeed without a retry, distinguishes an unstable flow from one that leans on retries to hide problems. The cost per flow, the sum of compute and human work hours to maintain it, shows whether a managed tool really costs less than a self-hosted one.
+
+An example of reading. The `warehouse_kpi` flow executed 300 runs in a quarter, of which 12 failed on the first attempt: the failure rate is 12 / 300 = 4%. Of the 12, 9 recovered with the retry and 3 required manual intervention: the share of errors that the retry absorbs is 9 / 12 = 75%, the non-transient problems are 3 / 300 = 1%. If the median duration is 8 minutes and the 95th percentile is 14 minutes, with an SLA of 30 minutes you have 16 minutes of margin in the typical worst case. If instead the 95th percentile were 28 minutes, the flow would be out of control even with a low failure rate.
+
+The comparison between tools is done on the same flow. If the team already writes Python and has a single critical flow, Prefect Cloud reduces infrastructure work to zero. If the flows are dozens and touch very different systems, managed Airflow (from a cloud provider) offers ready-made connectors. If the heart of the work is a graph of dbt models with quality tests on the assets, Dagster gives more lineage value. Recording these three measures for every flow makes the discussion concrete.
+
+## Three mistakes that make an orchestrator fragile
+
+### Using the workers as a compute engine
+
+Symptom: tasks fail with out-of-memory errors, the worker is terminated by the operating system and the retries repeat the same crash. It happens because it is convenient to load a dataframe with millions of rows into the Python task and do the join in memory. Fix: the orchestrator coordinates, it does not compute. The task sends the SQL command to the warehouse or starts the job on the compute engine, and checks only the outcome. If a task needs more than a few hundred megabytes, the work should be moved.
+
+### Writing non-idempotent tasks
+
+Symptom: after a network error, the day's revenue appears doubled in the dashboard. It happens because the task executed an `INSERT` halfway, failed, and the retry repeated the insertion without deleting the rows already written. Fix: every task writes to its own logical partition with atomic replacement, as in the example with `DELETE` and `INSERT` in the same transaction, or uses a `MERGE` with a natural key. A useful test: run the same task twice and verify that the row count does not change.
+
+### Not measuring the duration and cost of flows
+
+Symptom: a flow that took 10 minutes now takes 55, and nobody notices until it overlaps with the next day's run. It happens because duration grows slowly with volumes and no threshold catches it. Fix: set an `sla` or an alert on the DAG's duration, export the duration and failure metrics to a table and review them every month together with the costs. A flow that grows 10% a month doubles in about seven months: better to notice after one.
+
+## Check before putting a flow into production
+
+1. A cron job launches the extraction at 5:30 and the aggregation at 6:00, but one night the extraction ends at 6:10. Which element of the DAG prevents the aggregation on empty data, and which parameter avoids infinite waiting?
+
+<details>
+<summary>Show answer</summary>
+
+The sensor on the day's movements (or the explicit dependency between the two tasks) starts the aggregation only when the data exists. The sensor's `timeout` parameter, for example 2 hours, makes the run fail if the data does not arrive, so an alert fires instead of a wrong report or an endless wait.
+
+</details>
+
+2. A task with `retries=3`, a `retry_delay` of 2 minutes and exponential backoff takes 10 minutes per attempt. How much time passes, at most, before it is declared failed?
+
+<details>
+<summary>Show answer</summary>
+
+The waits are 2 + 4 + 8 = 14 minutes. The total attempts are 4 (one initial plus three retries), so 4 × 10 = 40 minutes of execution. The total is 14 + 40 = 54 minutes.
+
+</details>
+
+3. You must recompute 240 days with 5-minute runs and the source database tolerates 6 concurrent queries. How long does the backfill take with `max_active_runs=6`?
+
+<details>
+<summary>Show answer</summary>
+
+240 / 6 = 40 blocks, each of 5 minutes: 40 × 5 = 200 minutes, i.e. 3 hours and 20 minutes, with 6 simultaneous queries on the source. It is best launched in a dedicated pool so as not to take slots away from the morning DAGs.
+
+</details>
+
+4. A flow has 450 runs in the quarter and 18 fail on the first attempt, of which 12 recover with the retry. Compute the failure rate and the share absorbed by the retry. What do you conclude?
+
+<details>
+<summary>Show answer</summary>
+
+First-attempt failure rate: 18 / 450 = 4%. Share absorbed by the retry: 12 / 18 ≈ 67%. The problems that require intervention are 6 out of 450, i.e. about 1.3%. The flow is acceptable, but a third of the failures are not transient and their cause should be analyzed instead of increasing the retries.
+
+</details>

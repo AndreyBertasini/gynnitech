@@ -1,0 +1,207 @@
+---
+enSlug: project-complete-data-infrastructure
+translationReviewed: true
+title: "Project: complete data infrastructure"
+description: "Design the data infrastructure of a scale-up going from 10 to 100 million events a month: requirements, SLAs, costs, checks as code, shadow migration and a restore runbook."
+module: "Module 13: Data infrastructure and operations"
+order: 7
+category: Lab
+headerImage: /course-headers/infrastructure-ops-caso-studio-ginnytech-ad.webp
+headerImageAlt: "Project: complete data infrastructure - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "45 min"
+learningObjectives:
+  - "Translate the business requirements of a scale-up into freshness SLAs, a monthly cost estimate and peak throughput for each component"
+  - "Write freshness checks in YAML, ClickHouse monitoring queries and a bash script comparing the old and new systems"
+  - "Plan a 30-day shadow migration with a numeric acceptance criterion and a timed restore runbook"
+prerequisites:
+  - infrastructure-ops/cheat-sheet
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## The transactional database that froze every morning at 9:15
+
+A scenario built with sample numbers on an Italian B2B2C scale-up offering mobility and payments. A year ago the platform generated 10 million events a month and the transactional database also handled the reports. Today it generates 100 million. Every morning at 9:15, when managers open their dashboards, the analytical queries compete with customer transactions: searches slow down, a few payments time out and customer support receives reports. The data team is three people, has a defined operating budget and twelve months to build a platform that can handle further growth.
+
+This project sums up the whole module on a single case. We start from the requirements, turn them into measurable commitments, size the platform with explicit calculations, write the checks as code, plan a migration without interrupting the reports and prepare the restore.
+
+> **Key idea:** A complete data architecture is judged by the clarity of its SLAs, its expected monthly costs and its proven restore times, not by the number of technologies listed in the diagram.
+
+## From requirements to measurable commitments
+
+A list of tools is not a project. The project begins with the stakeholders' requests, translated into verifiable sentences. The operations manager wants dashboards ready at 9:00 with updated data: it becomes a freshness SLA of 15 minutes for the event tables and 60 minutes for the aggregated ones. Customer support wants to stop receiving payment timeouts: it becomes a separation requirement, no analytical queries on the transactional database. Management wants a predictable cost: it becomes a monthly budget with an alarm threshold at 80%. The team wants to sleep: it becomes a maximum restore time of 60 minutes, to be tested every quarter.
+
+Every commitment has a number and a verification date. When a requirement cannot be turned into a number, it is usually not yet clear what is being promised, and it is better to find out before choosing the tools.
+
+## The architecture for a team of three
+
+With three people, the winning architecture avoids clusters to administer and uses standard managed services. Events arrive through a connector with change data capture (CDC) from the transactional database and are written to an object store in Parquet format. A managed columnar warehouse, ClickHouse Cloud, serves dashboards and ad hoc queries. dbt versions the SQL transformations, GitHub Actions runs CI and a managed orchestrator coordinates the dependencies. Alerts arrive on a messaging channel, with paging only for critical failures.
+
+```mermaid
+flowchart LR
+    A["Transactional database (OLTP)"] -->|"CDC"| B["Managed connector"]
+    B --> C["Object store (Parquet + lifecycle)"]
+    C --> D["ClickHouse Cloud (analytical)"]
+    D --> E["dbt: incremental models"]
+    E --> F["Dashboards and ad hoc queries"]
+    G["Orchestrator"] --> B
+    G --> E
+    H["Monitoring: freshness, volume, schema"] --> G
+    H --> I["Alerts on channel and paging"]
+```
+
+The table associates with each component the choice, the SLA and the monthly cost estimate. The costs are sample ranges, to be replaced with real price lists.
+
+| Component | Choice | SLA | Monthly cost (EUR) |
+| :--- | :--- | :--- | :--- |
+| Raw storage and lake | Object store with Parquet and lifecycle | Freshness under 15 minutes | 80 – 150 |
+| Ingestion | Managed connector with CDC | Freshness under 15 minutes | 250 – 400 |
+| Analytical compute | ClickHouse Cloud separate from the OLTP | Queries under 2 seconds | 450 – 700 |
+| Transformation and CI | dbt and GitHub Actions with Slim CI | Hourly or daily refresh | 50 – 100 |
+| Orchestration and alerts | Managed orchestrator, channel and paging | Critical notification under 5 minutes | 100 – 200 |
+
+## Sizing from the numbers: load, growth and budget
+
+Before accepting a figure, you compute it. The current volume is 100 million events a month. Over 30 days, the daily average is 100,000,000 / 30 = 3,333,333 events, i.e. 3,333,333 / 86,400 ≈ 39 events per second. But events do not arrive uniformly: with a peak factor of 8 times in rush hours, the load to sustain is 39 × 8 ≈ 309 events per second. Sizing is done on the peak, not on the average.
+
+Growth went from 10 to 100 million in 12 months, a factor of 10. The compound monthly rate is the twelfth root of 10, i.e. 10^(1/12) ≈ 1.2115: about 21% a month. If the pace continued, in 12 months the volume would be 100 × 10 = 1,000 million a month. A hypothesis of this kind must not be used to buy tomorrow's capacity today: it must be used to choose components that scale on demand, starting from the minimum reliable configuration and reviewing the estimate every quarter.
+
+Storage is modest. With events of about 300 bytes in JSON, 100 million events take up 100,000,000 × 300 B = 30 GB a month. The Parquet format with compression typically reduces by 5 times, so about 6 GB a month compressed: after a year of history at the current scale that is 72 GB. The storage cost is therefore a small fraction of the budget, and what weighs is ingestion and compute, as the table shows.
+
+The budget is obtained by summing the extremes of the table: the minimum is 80 + 250 + 450 + 50 + 100 = 930 euros a month, the maximum is 150 + 400 + 700 + 100 + 200 = 1,550 euros. The cost per million events therefore goes from 930 / 100 = 9.30 euros to 1,550 / 100 = 15.50 euros. With an alarm threshold at 80% of the maximum, the notice fires at 0.8 × 1,550 = 1,240 euros: beyond that figure a review of the five most expensive models opens before the end of the month.
+
+## Freshness checks and monitoring as code
+
+SLAs are promises only if someone verifies them. In dbt, source freshness is declared in YAML and run with `dbt source freshness`, which the orchestrator launches at intervals.
+
+```yaml
+# models/sources.yml - freshness SLAs declared for the lake sources
+version: 2
+sources:
+  - name: lake
+    database: analytics
+    schema: raw
+    loaded_at_field: ingested_at
+    freshness:
+      warn_after: {count: 10, period: minute}   # warning before violating the 15-minute SLA
+      error_after: {count: 15, period: minute}
+    tables:
+      - name: app_events
+      - name: payments
+        freshness:
+          error_after: {count: 30, period: minute}  # looser SLA for batch payments
+```
+
+Volume and growth are checked with a query on ClickHouse's system dictionary. The columns used are the real ones of the `system.parts` table.
+
+```sql
+-- ClickHouse: rows and sizes per monthly partition of the events table
+SELECT
+    partition,
+    sum(rows) AS row_count,
+    round(sum(data_uncompressed_bytes) / 1e9, 2) AS uncompressed_gb,
+    round(sum(data_compressed_bytes) / 1e9, 2) AS compressed_gb
+FROM system.parts
+WHERE active AND database = 'analytics' AND table = 'fact_events'
+GROUP BY partition
+ORDER BY partition DESC
+LIMIT 6;
+```
+
+The output is used to compare real growth with the estimated one. If the current month's partition has 100 million rows and 6 GB compressed, the previous calculation is confirmed. If the compressed GB are 15, the compression ratio is much worse than 5 to 1 and should be investigated, for example on the column types or the sort key.
+
+## The plan in three quarterly phases
+
+Implementation unfolds in three phases. In the first 30 days the object store, ClickHouse and the CDC replica are activated, immediately separating the dashboards from the transactional database: it is the intervention that solves the 9:15 problem. Within 90 days the incremental dbt models with Slim CI, the alerts on freshness, volume and schema and the runbook for the five most likely failures are completed. In the following months the five most expensive models are optimized, the retention of raw data is set and the first quarterly restore drill is run.
+
+Each phase has a numeric exit criterion, not just a date. Phase 1 is closed when no analytical query runs on the OLTP any more, verified with the connection log. Phase 2 is closed when all critical tables have an SLA, owner and runbook. Phase 3 is closed when the restore drill meets the 60-minute limit. With the criteria written down, management can read the status without translating.
+
+## Shadow migration without stopping the reports
+
+The move from the old system to the new one must happen without interrupting the reports. For 30 days the new pipelines run in parallel and every night a script compares the daily totals of the two systems. The acceptance criterion is written in advance: a maximum deviation of 0.1% on the event count and on the payments total for 14 consecutive days. Only then are the dashboards repointed to the new warehouse.
+
+```bash
+# scripts/shadow_compare.sh - compares the day's events between the old OLTP and the new ClickHouse
+set -euo pipefail
+DAY="${1:-$(date -d yesterday +%F)}"
+OLD=$(psql "$OLTP_URL" -t -A -c \
+  "SELECT count(*) FROM events WHERE created_at::date = '${DAY}'")
+NEW=$(clickhouse-client --host "$CH_HOST" --secure --query \
+  "SELECT count() FROM analytics.fact_events WHERE toDate(event_time) = '${DAY}'")
+GAP=$(awk -v a="$OLD" -v b="$NEW" 'BEGIN { d = (a-b)/a*100; if (d<0) d=-d; printf "%.4f", d }')
+echo "${DAY} old=${OLD} new=${NEW} gap=${GAP}%"
+# acceptance threshold: 0.1%
+awk -v s="$GAP" 'BEGIN { exit (s <= 0.1 ? 0 : 1) }'
+```
+
+An example of reading. On day 12 the old system counts 3,402,118 events and the new one 3,401,950. The difference is 3,402,118 − 3,401,950 = 168 events, the deviation is 168 / 3,402,118 ≈ 0.0049%, well under 0.1%. The day is accepted. If on another day the new system counted 3,395,000, the difference would be 7,118 events, 0.21%: the criterion is not met and the 14-consecutive-day counter restarts from zero, pending an understanding of the cause, for example late events not yet arrived.
+
+## Restore: test it before it is needed
+
+The restore runbook says what to do, in what order and with which commands if ClickHouse is unreachable or if a deploy has corrupted a table. The most important part is the drill. The team restores a backup in a separate environment and times it: if the operation takes 22 minutes, the measured restore time is 22 minutes, well within the 60 promised. If the drill has never been done, the number 60 is a hope, not a commitment.
+
+The runbook for each failure has the same structure: observable symptom, confirmation check, containment action, correction action, final check. For an ingestion delay, for example: the 15-minute SLA is violated, check the connector's status, restart the replica from the last known offset, verify that the count of the last 60 minutes matches the OLTP. A runbook written in a calm moment is worth more than three written during an incident.
+
+## Mistakes to avoid in the 12-month project
+
+### Oversizing for hypothetical loads
+
+Symptom: a quarter's budget ends up in unused capacity, designed for billions of rows a day when today a few million arrive. It happens because recent growth makes buying in advance look prudent. It is solved with components that scale on demand, a minimum reliable configuration and a quarterly review of the estimate with the real data from the partition query.
+
+### Forgetting transfers and retention
+
+Symptom: the invoice grows faster than the volumes. It happens when data cross different cloud regions or raw logs stay uncompressed for years. It is solved by keeping storage and compute in the same region, defining lifecycle rules on the object store (for example moving to cheaper storage classes after 90 days) and counting transfer costs in the initial estimate.
+
+### Delivering the architecture without a runbook or a backup drill
+
+Symptom: at the first real incident the team discovers that restore takes 4 hours, not 60 minutes. It happens because a clean diagram gives the impression of being finished. It is solved by requiring, for every critical component, a runbook and a timed restore drill before going into production, and a quarterly repetition.
+
+## End-of-project check
+
+1. The company estimates a peak of 8 times the average and a volume of 150 million events a month. How many events per second must ingestion sustain at the peak?
+
+<details>
+<summary>Show answer</summary>
+
+The average is 150,000,000 / 30 = 5,000,000 events a day, i.e. 5,000,000 / 86,400 ≈ 58 events per second. At the peak: 58 × 8 ≈ 463 events per second.
+
+</details>
+
+2. A volume goes from 20 to 60 million events in 6 months. What is the compound monthly growth rate?
+
+<details>
+<summary>Show answer</summary>
+
+The total factor is 60 / 20 = 3. The monthly rate is 3^(1/6) ≈ 1.2009, i.e. about 20% a month. This pace, kept up for a year, would multiply the volume by 3² = 9.
+
+</details>
+
+3. In the shadow migration the old system counts 2,800,000 events and the new one 2,796,000. The criterion is a maximum deviation of 0.1%. Is the day accepted?
+
+<details>
+<summary>Show answer</summary>
+
+The difference is 4,000 events. The deviation is 4,000 / 2,800,000 ≈ 0.143%, above 0.1%. The day is not accepted and the consecutive-day count restarts from zero; the cause must be investigated, for example late events or filtered duplicates.
+
+</details>
+
+4. The sum of the minimum costs of five components is 930 euros and that of the maximums 1,550 euros. At what monthly spending do you set the alarm at 80% of the maximum?
+
+<details>
+<summary>Show answer</summary>
+
+0.8 × 1,550 = 1,240 euros. Beyond this threshold the review of the five most expensive models starts before the end of the month.
+
+</details>
+
+5. Why is a timed restore drill worth more than the number written in the runbook?
+
+<details>
+<summary>Show answer</summary>
+
+Because the written time is an estimate and the measured one is a fact. The drill uncovers forgotten steps, missing permissions and real copy times, and lets you promise a restore time that the team has already met at least once.
+
+</details>

@@ -1,0 +1,258 @@
+---
+enSlug: oltp-vs-olap-columnar-storage-and-vectorized-execution
+translationReviewed: true
+title: "Data Warehouse: OLTP vs OLAP, columnar storage and the vectorized engine"
+description: "Why a report over 50 million orders blocks the PostgreSQL checkout, and how sorted, compressed, vectorized columnar storage cuts the read from 40 GB to a few megabytes."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 1
+category: Technical
+headerImage: /course-headers/data-warehousing-fondamenti-ginnytech-ad-v3.webp
+headerImageAlt: "Data Warehouse: OLTP vs OLAP, columnar storage and the vectorized engine - official lesson image on GinnyTech, created by AD"
+difficulty: intermediate
+duration: "40 min"
+prerequisites: []
+learningObjectives:
+  - "Calculate the bytes read by an aggregate query on row-oriented and column-oriented layouts from row width, number of columns and number of rows"
+  - "Choose the sort key of a MergeTree table in ClickHouse from the dominant filters and estimate the fraction of skipped granules"
+  - "Diagnose the ratio of rows read to rows returned with system.query_log and fix SELECT *, random keys and point UPDATEs"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+On Monday at nine, a B2B e-commerce site runs the weekly margin-by-region query on the production PostgreSQL. For four minutes the disk stays saturated, the CPU climbs to 98%, and anyone trying to pay gets a checkout timeout. This is a scenario built with sample numbers: the `orders` table has 50 million rows, 60 columns and about 800 bytes per row, so 40 GB on disk. No index is missing and the server is not undersized. The problem is the kind of work you are asking from an engine built for a different job.
+
+> **Key idea:** a transactional database is optimized to read and write a few whole rows, a data warehouse to read a few columns of a huge number of rows. The physical layout changes, and with the layout the cost of every query changes.
+
+## What a transactional workload asks for and what an analytical one asks for
+
+The site's checkout runs short operations: it inserts an order, reads a customer by identifier, updates a shipment status. Each touches a handful of rows and needs all of their fields. This kind of workload is called OLTP (*online transaction processing*) and demands strong guarantees: isolation between concurrent transactions, durable writes, latencies of a few milliseconds.
+
+Monday's report does the opposite. It scans twelve months of orders, uses three fields, and returns about twenty aggregated rows. It is an OLAP (*online analytical processing*) workload: huge reads, almost no point writes, tolerance for latencies of seconds. The two requests differ on every axis that matters to the architecture.
+
+| Aspect | OLTP (PostgreSQL, MySQL) | OLAP (columnar data warehouse) |
+|---|---|---|
+| Typical operation | Read or write 1-100 whole rows | Aggregate millions of rows over 3-10 columns |
+| On-disk layout | One row after another, all columns contiguous | One file per column, homogeneous values contiguous |
+| Writes | Point updates, ACID transactions | Block loads, append-only |
+| Main index | B-tree on the primary key | Sparse index on a sort key |
+| Success metric | Latency per transaction, concurrency | Bytes read per answer, scan throughput |
+
+When you run an analytical report on an OLTP engine you are not misusing a good tool: you are paying for a structure designed to read whole rows in a case where you need only three numbers per row.
+
+## Why the row layout wastes reads
+
+PostgreSQL stores rows inside 8 KB pages. Within a page the fields of one row are contiguous, followed by the fields of the next row. To extract `net_amount_eur` from a row the disk must load the whole page, including the courier notes, the addresses and the promo codes. In our scenario the query uses `created_at`, `region_code` and `net_amount_eur`, 20 bytes per row out of 800 in total.
+
+The comparison between the two layouts is easier to see drawn out.
+
+```mermaid
+flowchart TB
+    subgraph R["Row layout (OLTP)"]
+        direction LR
+        R1["Row 1: id, date, region, notes, payload, amount"]
+        R2["Row 2: id, date, region, notes, payload, amount"]
+        R3["Row 3: id, date, region, notes, payload, amount"]
+    end
+    subgraph C["Column layout (OLAP)"]
+        direction LR
+        C1["Date file: d1, d2, d3, ..."]
+        C2["Region file: r1, r2, r3, ..."]
+        C3["Amount file: i1, i2, i3, ..."]
+        C4["Notes file: n1, n2, n3, ... (not read)"]
+    end
+    Q["Query: date, region, amount"] --> R
+    Q --> C
+```
+
+With the row layout, the query reads all the pages that contain rows of the period, which means the whole table. With the column layout it reads only the three requested files and ignores the others.
+
+### Calculating bytes read, step by step
+
+Let's do the math with the sample numbers. The table has 50,000,000 rows of 800 bytes.
+
+1. Row layout: the engine reads all the pages, so 50,000,000 × 800 bytes = 40,000,000,000 bytes, i.e. 40 GB.
+2. Column layout, no other tricks: you need 3 columns totaling 20 bytes per row, so 50,000,000 × 20 bytes = 1,000,000,000 bytes, i.e. 1 GB.
+3. The ratio between the two results is 40 GB / 1 GB = 40x less reading, just from choosing columns.
+4. With a disk that sustains 500 MB/s, the first read takes 40,000 MB / 500 MB/s = 80 seconds of pure I/O, the second 1,000 MB / 500 MB/s = 2 seconds.
+
+The four minutes on Monday include contention with transactions, eviction of hot pages from `shared_buffers` and row-by-row computation, but the dominant weight is that 40x the row layout cannot avoid.
+
+## Compression, sorting and block skipping
+
+The column layout has a second advantage, less visible. In a column file all values have the same type and often the same distribution, so they compress well. A `region_code` column with twenty distinct values shrinks by a large factor with a dictionary or run-length encoding. A column of sorted timestamps compresses with delta encoding because two consecutive values differ by a few seconds. On real data a factor of 5 to 10 on numeric and low-cardinality text columns is normal, although the actual value depends on the entropy of the data and the chosen codec.
+
+Physical sorting multiplies the effect. ClickHouse, which we will use as the reference engine throughout the module, splits each table part into granules of 8,192 rows and keeps for each granule an entry in the sparse index (the sort key of its first row). If the table is sorted by `(region_code, created_at)`, the rows of one region are adjacent and within them the dates increase. A query with `WHERE region_code = 'IT-LOM' AND created_at >= '2026-01-01'` consults the index, finds the stretch of granules that may contain those rows and skips all the others without decompressing them. The ClickHouse documentation describes this mechanism in the section on sparse primary indexes ([primary index guide](https://clickhouse.com/docs/guides/best-practices/sparse-primary-indexes)).
+
+> The sparse index does not locate a row. It locates a range of granules. The more the filter values are clustered in the sort key, the narrower the range.
+
+### Estimating the granules read with the right key
+
+Let's go back to the scenario and add stated assumptions: the table holds 5 years of history (60 months), 10 evenly distributed regions, and the report queries 1 region and the last 12 months.
+
+1. Starting size of the 3 columns: 1 GB (previous calculation).
+2. Monthly partitioning: the 48 oldest months are not even opened. 12 months out of 60 remain, i.e. 20% → 1 GB × 0.20 = 200 MB.
+3. Key `(region_code, created_at)`: within each partition the `IT-LOM` rows are a contiguous stretch equal to 1/10 → 200 MB × 0.10 = 20 MB uncompressed.
+4. Compression 5x on the columns read: 20 MB / 5 = 4 MB actually read from disk.
+5. I/O time at 500 MB/s: 4 MB / 500 MB/s = 8 ms.
+
+From 40 GB to 4 MB: a factor of 10,000 combining three independent mechanisms (40x for columns, 5x for partitions, 10x for the key, 5x for compression, for a total of 40 × 5 × 10 × 5 = 10,000). None of them is magic. Each, however, requires a decision made when the table is created.
+
+## Vectorized execution
+
+Once the bytes have reached memory, the computation cost remains. A row engine evaluates the expression `net_amount_eur * 1.22` one row at a time, with a chain of function calls for every record. A vectorized engine takes a block of a few thousand values of the same column, which sit contiguous in memory and therefore in the CPU cache, and applies the operation to the whole block with SIMD instructions (*single instruction, multiple data*): a 256-bit register holds four 64-bit values and adds them in a single cycle.
+
+The advantage is compound. Fewer function calls per row, sequential memory accesses that exploit the processor's prefetch, a single cycle for several values. You do not have to write anything special to get it, but some schema choices make it possible: fixed-width numeric types (`UInt32`, `Decimal(12, 2)`) vectorize well, variable-length strings much less, and `LowCardinality(String)` recovers an internal numeric representation.
+
+To check how much work a query really does you don't need to guess. ClickHouse records the statistics of every execution.
+
+```sql
+-- Rows and bytes read by the latest report queries, compared with the rows returned.
+SELECT
+    query_id,
+    read_rows,
+    formatReadableSize(read_bytes) AS bytes_read,
+    result_rows,
+    round(read_rows / greatest(result_rows, 1)) AS rows_read_per_row_returned,
+    query_duration_ms
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND event_date = today()
+  AND query ILIKE '%orders_analytics_correct%'
+ORDER BY event_time DESC
+LIMIT 10;
+```
+
+The `rows_read_per_row_returned` ratio is the thermometer of the design: a weekly report that returns 52 rows and reads 50 million signals that the index and partitioning are not doing their job.
+
+## Three mistakes imported from the transactional world
+
+People coming from PostgreSQL bring habits that are correct in their context and harmful here. The block below gathers them in a single table and a single query.
+
+```sql
+-- Schema modeled like a transactional database, do not copy.
+CREATE TABLE orders_analytics_wrong
+(
+    order_uuid String,
+    created_at DateTime,
+    region_code String,
+    customer_notes String,
+    raw_payload_json String,
+    net_amount_eur Float64
+)
+ENGINE = MergeTree
+ORDER BY order_uuid;
+
+-- Report query: SELECT * and a filter far from the sort key.
+SELECT *
+FROM orders_analytics_wrong
+WHERE created_at >= '2026-01-01 00:00:00'
+  AND region_code = 'IT-LOM';
+```
+
+### SELECT * in reporting views
+
+The symptom is a dashboard that gets worse with every column added to the table, even if no chart uses it. It happens because in row databases reading three or sixty fields of the same page costs almost the same, and the habit carries over to the warehouse intact. In a columnar engine every column you list is one more file to open, read and decompress, including text notes and JSON payloads of kilobytes per row. The fix is to list the necessary columns and, in shared models, ban the asterisk with a lint rule.
+
+### Sort key on a random UUID
+
+The symptom is a time query that reads 100% of the rows while filtering a single month. A UUID as the first column of the key seems natural because it is the order's primary key. But UUIDs are uniformly distributed, so every granule ends up with dates and regions from all periods, and the minimum and maximum of each block cover the entire five-year range. The filter discards nothing. Compression gets worse for the same reason: nearby values are not similar. The fix is to put the columns of the most frequent filters in the key and keep the identifier as the last column, useful only for the rare point lookups.
+
+### Point UPDATEs to sync state
+
+The symptom is a growing mutation queue and new writes slowing down. Sending thousands of `UPDATE orders SET status = 'shipped' WHERE ...` per minute seems the most direct way to reflect the order state. But compressed column files are immutable: every mutation rewrites the modified column in all the parts that contain the touched rows. The fix is to insert a new row with the updated status and read the latest version, with engines like `ReplacingMergeTree` or with an events table, and to load in blocks of thousands of rows.
+
+## The correct analytical table
+
+Let's put the criteria together in priority order.
+
+1. Isolate the analytical load from the production database: the warehouse is fed in micro-batch or append-only streaming, never with reports run on the database that serves customers.
+2. Choose the sort key from the dominant filters, from the columns with fewer distinct values to those with more: region first, then the timestamp, then the identifier.
+3. Use compact fixed-width types: `LowCardinality(String)` for repeated strings, `Decimal(12, 2)` or integers for amounts, and keep out of the hot table text blobs that grouping does not need.
+4. Write queries that list only the necessary columns.
+
+```sql
+-- Correct schema: monthly partition, key from the filters, compact types.
+CREATE TABLE orders_analytics_correct
+(
+    region_code LowCardinality(String),
+    order_status LowCardinality(String),
+    created_at DateTime,
+    order_id UInt64,
+    customer_id UInt64,
+    net_amount_eur Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(created_at)
+ORDER BY (region_code, created_at, order_id);
+
+-- Reads 2 data columns plus the 2 key columns, skips partitions and blocks out of range.
+SELECT
+    toStartOfWeek(created_at) AS week,
+    count() AS order_count,
+    sum(net_amount_eur) AS net_revenue_eur
+FROM orders_analytics_correct
+WHERE region_code = 'IT-LOM'
+  AND created_at >= '2026-01-01 00:00:00'
+GROUP BY week
+ORDER BY week ASC;
+```
+
+The cost of fixes is asymmetric. Rewriting a `SELECT` is free. Changing the sort key or partitioning on a table that has already accumulated five terabytes requires creating a new table and reloading it. That is why the key must be chosen up front, looking at the queries the business actually runs.
+
+## Pay-per-use cloud warehouse or dedicated columnar engine
+
+After choosing columnar storage you still have to choose the engine family. On one side, cloud data warehouses with pay-per-use pricing, per byte scanned or per compute credit (BigQuery, Snowflake). On the other, columnar engines with dedicated resources and low latency, such as ClickHouse.
+
+The criterion is this: if the workload is nightly batch transformations and reports consulted by a few dozen analysts, the pay-per-use model charges only when you work and does not ask you to manage a cluster. If instead you serve dashboards exposed to external customers, hundreds of queries per second under 100 ms or continuous event streams, a dedicated engine costs less and answers sooner, because you do not pay on every page reload.
+
+### A worked example
+
+With sample numbers, suppose a chart inside your application gets 100,000 reloads a day and each scans 200 MB of columns.
+
+1. Data scanned per day: 100,000 × 200 MB = 20,000,000 MB, i.e. 20 TB.
+2. In a 30-day month: 20 TB × 30 = 600 TB scanned.
+3. At a hypothetical rate of 5 dollars per TB scanned: 600 × 5 = 3,000 dollars a month for that chart alone.
+
+On the same chart a dedicated service has a fixed cost, independent of the number of reloads within its capacity. The result flips the choice when reloads increase, and flips it the other way when the chart is viewed five times a day by three people. It is not about which product is better, but about which cost curve your workload follows. Real compression ratios and prices vary by vendor and contract, so redo the calculation with your own numbers before deciding.
+
+This lesson does not cover open table formats on object storage such as Apache Iceberg and Delta Lake, nor star-schema dimensional modeling, which appear in later lessons of the module.
+
+## Check yourself on your first analytical table
+
+1. A table has 20 million rows of 500 bytes and a report uses 2 columns of 8 bytes each. How many GB does a row layout read and how many a column layout, ignoring compression and partitions?
+
+<details>
+<summary>Show answer</summary>
+
+Row: 20,000,000 × 500 bytes = 10,000,000,000 bytes, i.e. 10 GB. Column: 20,000,000 × 16 bytes = 320,000,000 bytes, i.e. 320 MB. The ratio is 10,000 MB / 320 MB, about 31x less reading just from the choice of columns.
+
+</details>
+
+2. A table is sorted by `(created_at, region_code)` and a query filters only `region_code = 'IT-LOM'` over 10 evenly distributed regions. Does pruning work well?
+
+<details>
+<summary>Show answer</summary>
+
+No. The region is the second column of the key, so the `IT-LOM` rows are scattered across every date range and almost every granule contains some. The engine skips little or nothing. With the key `(region_code, created_at)` the filter finds a contiguous stretch equal to about 1/10 of the table.
+
+</details>
+
+3. Why does summing warehouse stock over a whole month with `sum()` give a wrong result even if the engine is very fast?
+
+<details>
+<summary>Show answer</summary>
+
+The engine's speed does not change the semantics of the measure. Stock is a snapshot at an instant: 100 units sitting still for 30 days become 3,000 units if you sum the days. Over time you need average, last value or maximum, and the lesson on dimensional modeling covers semi-additive measures.
+
+</details>
+
+4. A report returns 40 rows and reads 80 million rows. Which ratio do you compute and what does it suggest?
+
+<details>
+<summary>Show answer</summary>
+
+The ratio is 80,000,000 / 40 = 2,000,000 rows read per row returned. A value that high is not an error in itself, because an aggregation has to read a lot, but if the filter concerns one region and one month it must bring `read_rows` down by one or two orders of magnitude. Check the sort key, partitioning and selected columns.
+
+</details>

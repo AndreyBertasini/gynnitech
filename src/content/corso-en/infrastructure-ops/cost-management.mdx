@@ -1,0 +1,220 @@
+---
+enSlug: data-infrastructure-cost-management
+translationReviewed: true
+title: "Cost management for data infrastructure"
+description: "Find the five models that weigh most on the invoice, convert them to incremental, shut down idle environments and set a budget guardrail with an end-of-month projection."
+module: "Module 13: Data infrastructure and operations"
+order: 4
+category: Decision
+headerImage: /course-headers/infrastructure-ops-cost-management-ginnytech-ad-v3.webp
+headerImageAlt: >-
+  Cost management for data infrastructure - official lesson image on GinnyTech, created by AD
+difficulty: avanzato
+duration: "40 min"
+learningObjectives:
+  - "Identify the five most expensive models with a cumulative ranking and convert them from append-only to incremental"
+  - "Calculate the monthly saving of an incremental conversion and of an auto-suspend from frequency and cost per run"
+  - "Assign an owner and budget guardrails with an end-of-month projection visible to all teams"
+prerequisites:
+  - infrastructure-ops/monitoring
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## The invoice that went from 1,800 to 5,400 euros in two months
+
+A case reconstructed with sample numbers, on an Italian retail company. The data warehouse's monthly invoice goes from 1,800 to 5,400 euros in two months, without the stored data having grown comparably. Log analysis shows a single dominant cause: a dbt model materialized as `table` rebuilds three years of transaction history from scratch every sixty minutes to feed a dashboard that management opens twice a week.
+
+The calculation is immediate. The model runs 24 × 30 = 720 times a month and each run costs about 5.00 euros of compute, so 720 × 5.00 = 3,600 euros a month. The difference between the old invoice and the new one is 5,400 − 1,800 = 3,600 euros: the model alone explains the entire increase.
+
+> **Key idea:** in the analytical cloud, spending follows the compute wasted re-reading and rewriting the same data, far more than the terabytes stored; to reduce it you need visibility per model, incremental processing and automatic limits.
+
+The lesson follows the order in which you intervene in practice: first you look at where the spending goes, then you fix the worst model, then you put guardrails so the problem does not come back.
+
+## Where the money really goes
+
+Many teams try to save by deleting old files from the object store, where a terabyte costs a few tens of euros a month, and ignore the queries that scan the whole table every time a dashboard is opened. The items that dominate spending are almost always three: full `table` models run too often, queries without a filter on the partition key, development and test environments left on with no automatic shutdown. Storage counts, but it is generally the smallest item and the slowest to grow.
+
+```mermaid
+flowchart TD
+    A["Monthly warehouse invoice"] --> B["Compute (model runs and queries)"]
+    A --> C["Storage (object store and tables)"]
+    A --> D["Dev and CI environments"]
+    B --> B1["Table models rebuilt too often"]
+    B --> B2["BI queries without a partition filter"]
+    C --> C1["Infinite retention of raw logs"]
+    D --> D1["Clusters on 24 hours a day"]
+```
+
+Each branch has a typical intervention and an order of magnitude of saving, shown in the table. They are indicative ranges to verify against your own logs, not promises.
+
+| Cost item | Typical cause of waste | High-impact intervention | Expected saving |
+| :--- | :--- | :--- | :--- |
+| dbt `table` models | Full rewrite of the history on every run | Conversion to `incremental` on partition | 50% – 80% of compute |
+| BI dashboards | `SELECT *` queries with no time filter | Precomputed aggregate tables and cache | 30% – 60% of queries |
+| Dev and CI environments | Clusters active 24 hours a day or full refresh in pull requests | Auto-suspend at 5 minutes and CI on changes only | 40% – 70% of dev costs |
+| Object-store storage | Infinite retention of uncompressed raw logs | Lifecycle to cold storage or deletion | 20% – 40% of storage |
+
+## The ranking of the five most expensive models
+
+The first step is always to measure. From the warehouse's query log you extract, for each model, the spend of the last thirty days, and sort from highest. A CSV export with two columns, model name and cost in euros, and a Python script that computes the cumulative share is enough.
+
+```python
+# ops/top_cost_models.py - cumulative ranking of models by monthly compute cost
+costs_eur = {
+    "fact_orders_full": 3600,
+    "dash_sales_agg": 420,
+    "sessions_rebuild": 310,
+    "stg_events_dedup": 260,
+    "ml_features_daily": 190,
+    "other_22_models": 620,
+}
+total = sum(costs_eur.values())  # 5400
+cumulative = 0
+for name, cost in sorted(costs_eur.items(), key=lambda kv: kv[1], reverse=True)[:5]:
+    cumulative += cost
+    print(f"{name:20s} {cost:6d} euros  cumulative share {cumulative / total:.1%}")
+# the last line prints 88.5%: five models out of 27 explain almost the whole invoice
+```
+
+With the example's numbers, the five models are worth 3,600 + 420 + 310 + 260 + 190 = 4,780 euros. The share of the 5,400 euro total is 4,780 / 5,400 = 88.5%. The other twenty-two models weigh 620 euros, 11.5%. Optimizing twenty-seven models uniformly would be wasted work: the lever is in the first five, and within the first five in the first, which alone is worth 3,600 / 5,400 = 66.7% of spending.
+
+## From rebuilding everything to incremental processing
+
+An incremental model reads from the source table only the rows that are new or modified since the last run and adds or replaces them in the destination table. In the invoice case, the model rebuilt 1,095 days of history (three years) every hour. In incremental form it processes a three-day window, to absorb late-arriving orders, i.e. 3 / 1,095 = 0.27% of the data.
+
+The configuration is declared in the dbt project. The filter on the time window lives in the model's SQL body, inside the conditional block that dbt runs only in incremental runs; here the configuration part is shown.
+
+```yaml
+# dbt_project.yml - conversion of the most expensive model from table to incremental
+models:
+  retail:
+    marts:
+      fact_orders:
+        +materialized: incremental
+        +unique_key: order_id               # avoids duplicates on rewritten rows
+        +incremental_strategy: delete+insert
+        +on_schema_change: append_new_columns
+        +partition_by: toYYYYMM(order_date)  # the monthly filter lets old partitions be skipped
+```
+
+The saving is computed from the cost per run and the frequency. The cost does not drop in proportion to the data read, because each run has a fixed startup and write overhead. Suppose the incremental run costs 0.40 euros instead of 5.00.
+
+1. Initial state: 720 runs × 5.00 euros = 3,600 euros a month.
+2. Incremental only, hourly frequency unchanged: 720 × 0.40 euros = 288 euros a month. Saving 3,600 − 288 = 3,312 euros, i.e. 92%.
+3. Incremental and daily frequency, because the dashboard is opened twice a week: 30 × 0.40 euros = 12 euros a month. Saving 3,600 − 12 = 3,588 euros, i.e. 99.7%.
+
+The third step depends on a business decision and not a technique: you need to ask the dashboard's readers how fresh the data they need must be. If two openings a week tolerate yesterday's data, the hourly frequency was a cost with no beneficiary. The 92% saving of the second step is already above the 50%–80% range in the table, and is plausible only because here a single model dominates the invoice; on a portfolio of ordinary models the order of magnitude stays that of the range.
+
+## Development environments and storage: two silent leaks
+
+Development environments do not appear in production dashboards, so their cost goes unnoticed. A development cluster at 2.00 euros an hour left on 24 hours a day costs 2.00 × 24 × 30 = 1,440 euros a month. With an auto-suspend at five minutes, and assuming the team uses it on average 6 hours a day, the cost becomes 2.00 × 6 × 30 = 360 euros: saving 1,080 euros, 75%. CI deserves the same attention, with a simple criterion: a pull request must rebuild only the modified models and those downstream, not the whole project.
+
+On storage the lever is the retention policy. Suppose 40 TB of raw logs, of which 30 TB older than 90 days, at 23 euros per TB per month in standard storage and 4 euros per TB per month in cold storage. Moving the 30 old TB reduces spending by 30 × (23 − 4) = 570 euros a month. The rule is declared once on the bucket.
+
+```bash
+#!/usr/bin/env bash
+# apply_lifecycle.sh - moves raw logs to cold storage after 90 days
+set -euo pipefail
+
+cat > /tmp/lifecycle.json <<'EOF'
+{
+  "Rules": [
+    {
+      "ID": "raw-logs-to-cold-storage",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "raw/logs/" },
+      "Transitions": [ { "Days": 90, "StorageClass": "GLACIER" } ],
+      "Expiration": { "Days": 730 }
+    }
+  ]
+}
+EOF
+# apply the rule to the bucket (logs older than 730 days are deleted)
+aws s3api put-bucket-lifecycle-configuration \
+  --bucket acme-data-lake --lifecycle-configuration file:///tmp/lifecycle.json
+```
+
+Before setting deletion at 730 days, check that no regulatory or audit obligation requires a longer retention for that prefix. The transition to cold storage has a retrieval cost: use it for data that is rarely read, not for data that a model rescans every week.
+
+## Budget guardrails with an end-of-month projection
+
+A notice that arrives at the end of the month, with the invoice, is a report and not a guardrail. You need a daily check that projects spending onto the whole month and warns while there is still time to intervene. Linear projection is the simplest: spend so far divided by the days elapsed, multiplied by the days in the month.
+
+```python
+# ops/budget_guardrail.py - linear end-of-month projection and 75% budget threshold
+def check_budget(spent_so_far: float, day_of_month: int, days_in_month: int, budget: float) -> str:
+    projection = spent_so_far / day_of_month * days_in_month
+    if spent_so_far >= 0.75 * budget:
+        return f"ALERT 75% threshold: spent {spent_so_far:.0f} of {budget:.0f} euros"
+    if projection > budget:
+        return f"ALERT projection: {projection:.0f} euros expected against a budget of {budget:.0f}"
+    return "ok"
+
+# example: 900 euros spent in 10 days of a 30-day month, budget 2000 euros
+print(check_budget(900, 10, 30, 2000))  # projection 2700 euros, exceeds the budget: ALERT projection
+```
+
+A numeric example. The monthly budget is 2,000 euros and on the tenth day of the month spending is 900 euros. The 75% threshold is 0.75 × 2,000 = 1,500 euros, not yet reached. The projection is 900 / 10 × 30 = 2,700 euros, i.e. 700 euros (35%) over budget. The projection notice fires on day 10, while the threshold one would have fired around day 17, because 1,500 / 90 euros a day = about 16.7 days. Seven days of advance are enough to find the responsible model with the ranking seen earlier.
+
+Every spending domain needs a named owner and a dashboard visible to the technical teams: whoever writes the queries must see how much it costs to run them every hour instead of every day. On exploratory queries and ad hoc environments, add a hard limit on duration and memory per query. A Cartesian join launched by mistake on tables of billions of rows can consume a week's budget in an afternoon if there is no timeout.
+
+## Three mistakes that waste time without reducing spending
+
+### Shutting down resources without measuring who uses them
+
+Symptom: after a cut to the invoice, analysts export CSVs locally and urgent requests increase. Why it happens: the cut looked only at cost, without comparing it with the number of reads. Fix: before shutting down any resource, compute the cost per read. A model costing 300 euros a month read 2 times a month costs 150 euros per read; one costing 300 euros read 600 times costs 0.50. The first is a candidate for cutting, the second is not.
+
+### Keeping the invoice hidden from whoever writes the code
+
+Symptom: models rebuilt every hour with nobody knowing how much they cost. Why it happens: the invoice goes to administration, other people write the code, and no incentive links the two. Fix: publish a dashboard every week with cost per model and per team, and add to code review an explicit question about the execution cost of new models.
+
+### Optimizing everything instead of the top five
+
+Symptom: weeks of work on models costing a few euros a month while the first is worth thousands. Why it happens: the invoice is perceived as a diffuse problem and not as a very concentrated distribution. Fix: sort by cost and work from the top until the cumulative share passes 80%. In the example the first five models are enough to reach 88.5%.
+
+## The case of unexpected spikes from ad hoc workloads
+
+Even with optimized overnight pipelines, a spike can come from outside: a new BI tool or an exploratory notebook that queries the high-granularity raw tables directly. The protection must not hinder exploration. Two levels work best: an automatic notice on a shared channel when 75% of the planned budget is reached and a hard limit on queries in the environments dedicated to ad hoc analysis.
+
+The temptation is to raise the limit when an analyst hits it. Before doing so, ask which table they are reading and whether an aggregated version exists that answers the same question at a fraction of the cost. A daily aggregate table with 100 rows a day instead of 50 million events reduces the bytes read by a factor of 500,000, and the analyst gets the answer faster. The limit works as a signal: it serves to bring out the need for a ready table, not to punish whoever runs into it.
+
+## Check yourself on your invoice
+
+1. A `table` model at 8.00 euros per run runs every 2 hours. How much does it cost a month, and how much if it becomes incremental at 0.50 euros per run with the same frequency?
+
+<details>
+<summary>Show answer</summary>
+
+Runs per month: 12 a day × 30 = 360. Current cost: 360 × 8.00 = 2,880 euros. Incremental cost: 360 × 0.50 = 180 euros. Saving 2,880 − 180 = 2,700 euros a month, 93.75%. If the data consumer accepts a daily update, the cost falls to 30 × 0.50 = 15 euros.
+
+</details>
+
+2. Spending of 1,100 euros after 12 days in a 30-day month, budget 2,500 euros. Does the projection notice fire? And the 75% threshold one?
+
+<details>
+<summary>Show answer</summary>
+
+Projection: 1,100 / 12 × 30 = 2,750 euros, over the 2,500 budget by 250 euros (10%): the projection notice fires. The 75% threshold is 1,875 euros and current spending is 1,100, so that notice has not yet fired. The projection flags the problem about a week in advance.
+
+</details>
+
+3. A development cluster at 1.50 euros an hour stays on 24 hours a day. With auto-suspend the team uses it on average 8 hours a day. How much is saved in a 30-day month?
+
+<details>
+<summary>Show answer</summary>
+
+Before: 1.50 × 24 × 30 = 1,080 euros. After: 1.50 × 8 × 30 = 360 euros. Saving 720 euros a month, 66.7%.
+
+</details>
+
+4. Why is the cumulative ranking of models preferable to a uniform intervention on all models?
+
+<details>
+<summary>Show answer</summary>
+
+Spending is very concentrated: in the example the first model is worth 66.7% of the invoice and the first five 88.5%. A uniform intervention devotes the same time to models costing a few euros and to the one costing thousands, while the ranking shows where an hour of work pays off most.
+
+</details>
