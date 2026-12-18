@@ -141,4 +141,36 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'GinnyTech introductory module on study method, first principles, reproducibility and learning plan for data work.',
   },
+  'dashboard-visualizzazione': {
+    title: 'Dashboards and data visualization',
+    description:
+      'Build dashboards that drive decisions, with visual hierarchy, semantic consistency, alerting and operational context.',
+    seoTitle: 'Data visualization: dashboards, SQL, stories | GinnyTech',
+    seoDescription:
+      'Free data visualization course: visual perception, SQL and Python for data, executive dashboards and storytelling, with a complete case study.',
+  },
+  'data-warehousing': {
+    title: 'Data warehouse and analytical modeling',
+    description:
+      'Learn how to design a scalable analytical system with the correct grain, historization and architectural trade-offs.',
+    seoTitle: 'Data warehouse: dimensional modeling, SCD | GinnyTech',
+    seoDescription:
+      'Design a data warehouse: OLTP vs OLAP, star schema, SCD, snapshots and architecture trade-offs. Free lessons with examples and a case study.',
+  },
+  'infrastructure-ops': {
+    title: 'Data infrastructure and operations',
+    description:
+      'Bring serious engineering discipline to data workloads, deploys, observability, security and incident response.',
+    seoTitle: 'Data infrastructure and operations | GinnyTech',
+    seoDescription:
+      'IaC, Docker, CI/CD for SQL and dbt, observability, incident response, secrets and cost governance for data systems.',
+  },
+  'metriche-fondamenti': {
+    title: 'Metrics, KPI trees and analytical fundamentals',
+    description:
+      'Learn to read numbers as systems, with KPI trees, unit economics, correct baselines and causal reading of signals.',
+    seoTitle: 'Metrics, KPI trees and analytical fundamentals | GinnyTech',
+    seoDescription:
+      'North star metric, KPI tree, guardrail metrics, unit economics, baselines and causal reading of KPIs for more rigorous decisions.',
+  },
 };

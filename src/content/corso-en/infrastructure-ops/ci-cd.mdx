@@ -1,0 +1,232 @@
+---
+enSlug: ci-cd-for-data-pipelines
+translationReviewed: true
+title: "CI/CD for data pipelines"
+description: "Set up a GitHub Actions pipeline for dbt with Slim CI, an isolated schema per pull request, Airflow DAG tests and atomic rollback, calculating the time and cost saved."
+module: "Module 13: Data infrastructure and operations"
+order: 2
+category: Technical
+headerImage: /course-headers/infrastructure-ops-ci-cd-ginnytech-ad-v3.webp
+headerImageAlt: >-
+  CI/CD for data pipelines - official lesson image on GinnyTech, created by AD
+difficulty: advanced
+duration: "40 min"
+learningObjectives:
+  - "Configure a GitHub Actions workflow that runs dbt build only on the modified models in an isolated schema for each pull request"
+  - "Calculate CI time and cost with and without incremental state selection (state:modified+) on a 400-model project"
+  - "Prepare Airflow DAG tests, staging with volume checks and a documented atomic rollback before deploying to production"
+prerequisites:
+  - infrastructure-ops/introduzione
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## The join that doubled the revenue shown to the board
+
+A case reconstructed with sample numbers on an Italian analytics team. An analyst has to exclude cancelled orders from the revenue model. They change the filter directly on the production view and, to retrieve the payment status, add a join with the payments table. Each order has on average two payment rows (deposit and balance), so the join multiplies the rows: the query that yesterday returned 10,000 orders and 480,000 euros of revenue now returns 20,000 rows and 960,000 euros. The dashboard refreshes at 7:00 and at 9:00 the board of directors discusses a doubled revenue.
+
+The change was correct in intent and wrong in form, but the real problem is another: no mechanism forced the change to meet real data before reaching users. In software this mechanism has existed for decades and is called continuous integration. For data it is adapted with a few adjustments, because the result of a transformation is not a program to launch but a table to fill.
+
+> **Key idea:** Every change to a SQL model or a DAG must go through a pull request, be run in an isolated schema on real data and pass automated tests on keys and volumes before touching the tables that users read.
+
+## The three phases of a CI/CD pipeline for data
+
+A data pipeline has three moments. In the continuous integration phase, which triggers when the pull request is opened or updated, the system runs the style check on the SQL, compiles the project and builds only the modified models and their descendants, inside a temporary schema dedicated to that pull request. In the staging phase, after the merge into the main branch, the change runs on complete recent data, with checks on row counts and key uniqueness. In the deploy phase, the production release happens atomically or on a fraction of the data (canary), with the previous version always ready to be restored.
+
+```mermaid
+flowchart LR
+    A["Pull request opened"] --> B["Lint and compile"]
+    B --> C["Slim CI (state:modified+) in schema pr_412"]
+    C --> D["Tests on keys and volumes"]
+    D --> E["Merge into main"]
+    E --> F["Staging on recent data"]
+    F --> G["Atomic deploy to production"]
+    G -. "anomaly" .-> H["Rollback to the previous tag"]
+```
+
+Each arrow is a point at which the change can be stopped, and every stop happens far from the users. The cost of an error grows with every step to the right: a multiplicative join found in the `pr_412` schema costs a comment on the pull request, the same error found by the board of directors costs trust.
+
+| Phase | When it triggers | What it verifies | If it fails |
+| :--- | :--- | :--- | :--- |
+| Lint and compile | Every commit on a branch | SQL syntax, references, YAML | The pull request cannot be merged |
+| Slim CI | Opening or updating the pull request | dbt build and tests in the isolated schema | Error reported on GitHub |
+| Staging | Merge into the main branch | Rows, nulls and duplicates on recent data | The production deploy stops |
+| Deploy | Approval after staging | Atomic update, schema cleanup | Restore of the previous tag |
+
+## Slim CI: building only what has changed
+
+The `dbt build` command runs models and tests in graph order. In a project with hundreds of models, rebuilding them all on every pull request is slow and costly. The `state:modified+` selection compares the current project with the `manifest.json` of the last production deploy and selects only the changed models and their descendants. The `--defer` option lets the selected models read the unbuilt upstreams directly from the production tables, avoiding replicating them in the pull request's schema.
+
+The following workflow downloads the production manifest, creates a `pr_<number>` schema and launches the incremental build. The file lives in `.github/workflows/dbt-ci.yml`.
+
+```yaml
+# .github/workflows/dbt-ci.yml - Slim CI for dbt on every pull request
+name: dbt-ci
+on:
+  pull_request:
+    paths: ["models/**", "macros/**", "dbt_project.yml"]
+
+concurrency:
+  group: dbt-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true          # a new push cancels the previous build
+
+jobs:
+  slim-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DBT_SCHEMA: pr_${{ github.event.pull_request.number }}   # isolated schema for the PR
+      DBT_PROFILES_DIR: ./ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Download the production manifest
+        run: aws s3 cp s3://data-ci/prod/manifest.json ./prod-manifest/manifest.json
+      - name: Lint SQL
+        run: sqlfluff lint models --dialect postgres
+      - name: Build only the modified models
+        run: dbt build --select state:modified+ --defer --state ./prod-manifest --fail-fast
+```
+
+Some details matter more than they seem. `concurrency` with `cancel-in-progress` prevents ten consecutive pushes from launching ten parallel builds on the same schema. `timeout-minutes` stops a blocked query from consuming hours of credits. `paths` limits the workflow to the files that count: a change to the README must not cost minutes of warehouse time.
+
+The temporary schema must be dropped when the pull request closes. A second workflow, triggered by the `closed` event, removes it, and a bash script makes it independent of the number of tables it contains.
+
+```bash
+# scripts/drop_pr_schema.sh - drops the isolated schema when the PR is closed or merged
+set -euo pipefail
+PR_NUMBER="$1"
+psql "$WAREHOUSE_URL" -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS pr_${PR_NUMBER} CASCADE;"
+echo "schema pr_${PR_NUMBER} removed"
+```
+
+## How much is saved: CI time and cost in numbers
+
+Take a dbt project of 400 models, with an average time of 6 seconds per model and a warehouse that costs 12 euros per hour of active compute. A full build lasts 400 × 6 s = 2,400 s, i.e. 40 minutes, and costs 40 / 60 × 12 = 8 euros per run. The team opens on average 30 pull requests a week, so full CI costs 30 × 8 = 240 euros a week and blocks every developer for 40 minutes on each push.
+
+With Slim CI, a typical pull request modifies 12 models, which have 18 descendants. The selected models are 12 + 18 = 30. The time drops to 30 × 6 s = 180 s, i.e. 3 minutes, and the cost to 3 / 60 × 12 = 0.60 euros per run. Per week you spend 30 × 0.60 = 18 euros instead of 240: the saving is 240 − 18 = 222 euros, 92.5%, and the wait time for the developer goes from 40 to 3 minutes, a reduction of 37 minutes per push.
+
+The cost of the additional tests in the isolated schema must be counted. If every pull request also runs 25 uniqueness and volume tests of 2 seconds each, 50 s are added, i.e. less than a minute and about 0.17 euros: the full CI stays at 3.8 minutes and about 0.77 euros per run, still ten times less than the whole build. The saving must not be paid for with worse coverage: selection by modified state includes the descendants' tests precisely for this reason.
+
+## Tests that would have stopped the multiplicative join
+
+An effective test for the opening case checks two things: that the order key is unique and that the number of rows does not change abnormally compared with production. In dbt the first is declared in the models' YAML file.
+
+```yaml
+# models/marts/schema.yml - declarative tests on the revenue model's keys
+version: 2
+models:
+  - name: fact_orders
+    columns:
+      - name: order_id
+        tests:
+          - unique        # catches the multiplicative join
+          - not_null
+      - name: amount_eur
+        tests:
+          - not_null
+    tests:
+      - dbt_utils.equal_rowcount:
+          compare_model: ref('fact_orders_prod_snapshot')
+          # fails if the row count differs from production
+```
+
+In the case of the join with payments, the table in the `pr_412` schema would have 20,000 rows and 10,000 distinct values of `order_id`: the `unique` test flags 10,000 duplicates and blocks the pull request. The row count test would have reached the same result with a comparison of 20,000 against 10,000, a gap of 100% against a threshold that should be on the order of a few percentage points.
+
+For Airflow DAGs the analogous logic is the import test. A syntax error or a missing import in a DAG does not appear until the scheduler loads it, often in production. In CI you load the DAG folder with `DagBag` and verify that the list of import errors is empty.
+
+```python
+# tests/test_dag_integrity.py - parses all DAGs and fails if one is broken
+from airflow.models import DagBag
+
+
+def test_no_import_errors():
+    dag_bag = DagBag(dag_folder="dags/", include_examples=False)
+    assert dag_bag.import_errors == {}, f"DAGs that cannot be loaded: {dag_bag.import_errors}"
+
+
+def test_every_dag_has_owner_and_retry():
+    dag_bag = DagBag(dag_folder="dags/", include_examples=False)
+    for dag_id, dag in dag_bag.dags.items():
+        assert dag.default_args.get("owner"), f"{dag_id}: owner missing"
+        assert dag.default_args.get("retries", 0) >= 1, f"{dag_id}: no retry configured"
+```
+
+The second test turns a team convention into a verified rule: a DAG without an owner or without retries does not pass CI. For pure transformation logic it is best to extract Python functions independent of Airflow and test them with `pytest` on small local fixtures, without starting a scheduler or connections.
+
+## Staging, canary and atomic rollback
+
+After the merge, the change goes into staging. Here the data are recent and complete, and the checks become quantitative: the day's row count must be within an expected band, keys must remain unique, null values on critical columns must be zero. The production deploy can be atomic, swapping the new schema for the old one in a single operation, or canary: the new logic runs on a fraction of the data, for example 10% of customers, and only if the checks hold is it extended to 100%.
+
+Rollback must be a command, not a handcrafted operation. With Git-tag-based deploys, going back means rerunning the pipeline on the previous tag and, for the tables, restoring the preserved previous schema.
+
+```bash
+# scripts/rollback.sh - goes back to the previous production tag and reruns the deploy
+set -euo pipefail
+PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD~1)
+echo "rollback to ${PREVIOUS_TAG}"
+git checkout "${PREVIOUS_TAG}"
+dbt build --target prod --select state:modified+ --state ./prod-manifest
+# atomic rename: the old stable schema takes the place of the new one
+psql "$WAREHOUSE_URL" -v ON_ERROR_STOP=1 -c \
+  "ALTER SCHEMA analytics RENAME TO analytics_failed; ALTER SCHEMA analytics_prev RENAME TO analytics;"
+```
+
+The schema rename is a metadata operation and completes in a few seconds even with billions of rows, but it works only if the deploy has preserved the previous schema as `analytics_prev`. It must therefore be designed together with the deploy, not improvised during the incident. The restore time must be tried at least once: if rollback takes 5 minutes, you can promise stakeholders a maximum error window of 5 minutes plus detection time.
+
+## Three common mistakes when configuring CI for data
+
+### Rebuilding the whole warehouse on every pull request
+
+Symptom: developers wait 40 minutes for a two-line change and stop opening small pull requests. It happens because the full command is the simplest to write. It is solved with `state:modified+` and `--defer`, with a reduced time window on the fact tables in the CI schema (for example the last 7 days) and with a production manifest updated at every deploy.
+
+### Running CI on the production schema
+
+Symptom: a draft pull request overwrites a table read by dashboards and the numbers change without anyone approving anything. It happens when the CI's dbt profile points to the same schema as the deploy. It is solved by enforcing the `pr_<number>` schema in the workflow, a database user without write permissions on production and a check that makes CI fail if the target schema does not start with `pr_`.
+
+### Not having a documented and tested rollback
+
+Symptom: a subtle logic error passes the syntax tests, is discovered after hours and the team rebuilds the tables by hand, with different numbers at every attempt. It happens because rollback seems a rare event and is therefore not prepared. It is solved with a versioned script like `rollback.sh`, the previous schema preserved and a timed quarterly drill.
+
+## Check before the merge into main
+
+1. A pull request modifies 8 models that have 22 descendants, each of 5 seconds. How long does Slim CI last and how much does it cost with a warehouse at 12 euros an hour?
+
+<details>
+<summary>Show answer</summary>
+
+The selected models are 8 + 22 = 30. The time is 30 × 5 s = 150 s, i.e. 2.5 minutes. The cost is 2.5 / 60 × 12 = 0.50 euros per run.
+
+</details>
+
+2. After a join with a table with several rows per order, `fact_orders` has 15,000 rows but 9,000 distinct values of `order_id`. Which tests fail and how many duplicates do they flag?
+
+<details>
+<summary>Show answer</summary>
+
+The `unique` test on `order_id` fails, flagging 15,000 − 9,000 = 6,000 duplicate rows. The row count comparison with production also fails, if production had about 9,000, with a gap of about 67%.
+
+</details>
+
+3. Why must a CI workflow have `concurrency` with `cancel-in-progress` and an explicit `timeout-minutes`?
+
+<details>
+<summary>Show answer</summary>
+
+`concurrency` prevents several consecutive pushes on the same pull request from launching parallel builds on the same schema, with doubled costs and overlapping results. `timeout-minutes` limits the damage of a blocked query: without a threshold, the job consumes compute credits until the runner expires, usually after hours.
+
+</details>
+
+4. A deploy has preserved the previous schema as `analytics_prev`. Why is rollback by rename fast even with billions of rows, and which condition must be true in advance?
+
+<details>
+<summary>Show answer</summary>
+
+The rename changes only the schema's metadata and moves no data, so it takes a few seconds regardless of size. The condition is that the deploy has already preserved the previous schema, and that the restore time has been tested before a real incident.
+
+</details>

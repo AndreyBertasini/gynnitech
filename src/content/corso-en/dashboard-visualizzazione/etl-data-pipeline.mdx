@@ -1,0 +1,209 @@
+---
+enSlug: etl-and-pipelines-for-dashboards
+translationReviewed: true
+title: "ETL and pipelines for dashboards"
+description: >-
+  Calibrate the refresh frequency on the cost of decision delay, block publication with volume, freshness and orphan key tests and handle late data with a reload window.
+module: "Module 7: Dashboards and data visualization"
+order: 6
+category: Technical
+headerImage: /course-headers/dashboard-visualizzazione-etl-data-pipeline-ginnytech-ad.webp
+headerImageAlt: "ETL and pipelines for dashboards - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 30 min
+learningObjectives:
+  - Design a batch pipeline with volume, freshness and referential integrity tests
+  - Choose the refresh frequency based on the cost of decision delay and compute the saving against a uniform refresh
+  - Version the transformations and separate development and production environments with a controlled promotion
+  - Reload a rolling window of days to absorb late data without duplicating records
+prerequisites:
+  - dashboard-visualizzazione/python-data-analysis
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A constructed scenario, with example numbers: an Italian clothing e-commerce sets the update of all 24 commercial tables every five minutes, because the director wants "the numbers in real time". After a month the warehouse bill has tripled. When the analyst checks the dashboard accesses, they discover that the executive views are opened once a day, at nine in the morning, during the sales meeting. For twenty-three hours and fifty-five minutes a day the pipeline works for nobody.
+
+## Refresh costs, and delay has a price
+
+An ETL pipeline for business intelligence exists to deliver data that someone uses to decide. Three quantities are kept in balance and none can be maximized alone: the freshness of the data, the reliability of the numbers and the processing cost. If you push freshness to the maximum, the cost grows almost in proportion to the number of runs and the probability of reading partial data increases, because each run can fall in the middle of an upstream load. If you push reliability without looking at costs, you end up with checks so heavy that they delay every publication.
+
+> **Key idea:** the refresh frequency isn't decided based on the desire to have "live" numbers, but based on the moment when someone takes the decision that number must guide, and on how much waiting costs.
+
+The reasoning translates into a simple question to ask every requester before writing a line of code: who looks at this dashboard, how many times a day, and what changes if the data are six hours late. If the answer is "nothing, we decide on Monday", a nightly refresh is the right choice and costs a fraction of continuous refresh.
+
+## From the decision to the update frequency
+
+The following table gathers three families of dashboards with very different needs. The frequencies indicated are reasonable starting points, to be corrected with your organization's access logs.
+
+| Dashboard type | Typical frequency | Cost of delay | Required tests |
+| :--- | :--- | :--- | :--- |
+| Executive and finance | Daily, before 08:00 | Low within 24 hours | Accounting reconciliation and null value check |
+| Marketing and acquisition | Every 4-6 hours | Medium: optimization of ongoing campaigns | Minimum volume and channel integrity |
+| Operations and logistics | Every 15-30 minutes | High: shipping blocks and anti-fraud | Freshness and immediate alert on Slack |
+
+The operations row deserves a separate comment. A one-hour delay on a warehouse dashboard means wrong shipments, so there the cost of delay justifies a frequent refresh. The same logic applied to the executive dashboard produces only a higher bill. There is no absolutely correct frequency: there is a frequency proportionate to the decision cycle of whoever reads.
+
+## What uniform refresh really costs: a complete calculation
+
+Let's return to the e-commerce scenario with 24 tables and estimate the cost with a unit price of 0.02 euros per run of a table, an example number that lets you redo the calculation with your price list.
+
+With uniform refresh every five minutes there are 24 hours × 60 min / 5 min = 288 runs a day per table. On 24 tables we get 24 × 288 = 6,912 daily runs, equal to 6,912 × 0.02 euros = 138.24 euros a day.
+
+After comparing with the access logs we classify the tables into three groups: 10 tables feed the executive views (1 run a day), 8 feed marketing (one every 4 hours, that is 6 runs a day) and 6 feed operations (one every 15 minutes, that is 96 runs a day). The total is 10 × 1 + 8 × 6 + 6 × 96 = 10 + 48 + 576 = 634 runs a day, that is 634 × 0.02 euros = 12.68 euros a day.
+
+The difference is 138.24 - 12.68 = 125.56 euros a day, equal to 125.56 × 30 = 3,766.80 euros a month. In relative terms the reduction is 125.56 / 138.24 = 90.8%. Runs fall from 6,912 to 634, so 6,278 fewer runs every day, and no real decision has been slowed down, because the tables serving fast decisions keep the high frequency.
+
+Note that 91% of the saving comes from having stopped updating often what isn't needed. No SQL optimization would give a comparable return.
+
+## Raw, staging and mart: three levels with one responsibility each
+
+A pipeline designed for BI separates data into levels, and each level answers a single question. The raw level preserves what arrives from the sources without changes, so you can always redo a calculation. The staging level cleans types, duplicates and time zones. The mart level contains tables already at the grain the dashboards need, with business definitions written only once.
+
+```mermaid
+flowchart LR
+    A["Sources (orders, payments, returns)"] --> B["Raw: faithful copy"]
+    B --> C["Staging: types, duplicates, time zone"]
+    C --> D{"Volume, freshness, key tests"}
+    D -- "All passed" --> E["Mart: tables for dashboards"]
+    D -- "At least one failed" --> F["Alert to the technical channel"]
+    F --> G["Production stays on the last healthy version"]
+    E --> H["Dashboard with last update time"]
+```
+
+The decisive point of the diagram is the central diamond: publication from the staging level to the mart happens only if the tests pass. In case of failure the dashboard keeps reading the previous version, and it is important that it shows the date of that update, otherwise nobody notices that the data are stalled.
+
+## Automated tests before publication
+
+An effective test costs little and protects a lot. Three checks cover almost all real failures: volume (the table has at least some rows and hasn't lost half of them), freshness (the last record isn't too old) and referential integrity (every key of the facts exists in the corresponding dimension).
+
+```sql
+-- Volume and freshness check on the batch in staging (ClickHouse)
+SELECT
+  count() AS rows_loaded,
+  countIf(customer_id IS NULL) AS null_customers,
+  dateDiff('minute', max(updated_at), now()) AS lag_minutes
+FROM staging.mart_daily_kpis
+HAVING rows_loaded = 0 OR null_customers > 0 OR lag_minutes > 120;
+```
+
+The query returns a row only if something is wrong: zero rows loaded, null customers or a delay above the SLA's 120 minutes. The orchestrator interprets a row as "stop". The second check looks for orphan keys, that is orders with a channel that doesn't exist in the dimension table.
+
+```sql
+-- Referential integrity: orders with a channel missing from the dimension
+SELECT count() AS orphan_orders
+FROM staging.fact_orders AS o
+LEFT ANTI JOIN dim.channels AS c ON o.channel_id = c.channel_id
+HAVING orphan_orders > 0;
+```
+
+If this query returns a value, there is a new advertising channel that entered the facts before being registered in the dimension. Without the check, a normal `INNER JOIN` in the mart would make those orders disappear from the dashboard without any visible error.
+
+## Separate environments and versioned orchestration
+
+Transformations live in a repository, not in an editor window connected to production. Every change goes through a development environment with a reduced copy of the data, then through a test environment with real volumes, and only afterwards is promoted to production. The schedule definition stays in a versioned file, so whoever comes after you knows when and why a table is recomputed.
+
+```yaml
+# BI pipeline schedule: frequency per group of tables
+pipeline: bi_daily_marts
+environments:
+  dev:  { schema: dev_bi,  sample_rate: 0.05 }
+  test: { schema: test_bi, sample_rate: 1.0 }
+  prod: { schema: bi,      sample_rate: 1.0 }
+schedules:
+  - group: executive
+    cron: "30 5 * * *"        # once a day, before 08:00
+  - group: marketing
+    cron: "0 */4 * * *"       # every 4 hours
+  - group: operations
+    cron: "*/15 * * * *"      # every 15 minutes
+gates:
+  - volume_min_rows: 1
+  - freshness_max_minutes: 120
+  - orphan_keys_max: 0
+```
+
+The separation of schemas prevents the classic case: a new column tested directly on the table the dashboards are reading, with fluctuating numbers in the middle of the working day.
+
+## Late data: the rolling reload window
+
+In many sectors the data of a day keep arriving for days. An e-commerce's returns or the bank confirmations of a payment can appear up to five days later. If the pipeline processes only "yesterday", those records stay out forever from the total of the day they belong to.
+
+Take day D with 40,000 orders and 3% of returns. Total returns are 40,000 × 3% = 1,200 and arrive like this: 500 on day D+1, 300 on D+2, 200 on D+3, 120 on D+4 and 80 on D+5. Sum: 500 + 300 + 200 + 120 + 80 = 1,200. A pipeline that looks only at yesterday records, at the nightly close of day D+1, 500 returns out of 1,200, that is 41.7% of the total: the return rate of day D appears to be 500 / 40,000 = 1.25% instead of the real 3.0%, an underestimate of 1.75 percentage points. With a 7-day reload window the value is corrected as the records arrive and at D+5 the rate is 1,200 / 40,000 = 3.0%.
+
+```sql
+-- Incremental reload of the last 7 days, replacing the partitions (ClickHouse)
+ALTER TABLE bi.mart_daily_returns
+  DELETE WHERE day >= today() - 7;
+
+INSERT INTO bi.mart_daily_returns
+SELECT toDate(returned_at) AS day, count() AS returns_count
+FROM staging.returns
+WHERE returned_at >= today() - 7
+GROUP BY day;
+```
+
+Deleting and reinserting the window makes the operation idempotent: if the pipeline is run twice, the result doesn't change. For very large tables it is preferable to replace whole daily partitions instead of using `DELETE`, but the principle stays the same.
+
+## Three mistakes that undermine trust in dashboards
+
+### Updating production during development
+
+The symptom is a number that changes between ten and eleven in the morning without anyone having touched the data. It happens because it is convenient to try the change where the data already exist, and a `TRUNCATE` followed by an `INSERT` seems a quick operation. For those few seconds, however, the table is empty or partial. You avoid it by always writing to a staging schema and promoting the table only after the tests, with an atomic replacement.
+
+### Skipping referential integrity tests
+
+The symptom is a dashboard turnover lower than the accounting one, with a difference that matches no calculation error. The cause is an inner join that silently discards rows with a key without a match, for example a new channel not yet present in the dimension. The remedy is the `LEFT ANTI JOIN` check shown above, run before publication, and a rule that a new channel is registered in the dimension before appearing in the facts.
+
+### Not recording the time of the last successful load
+
+The symptom is an executive commenting on "today's" data while reading yesterday's, because the nightly pipeline failed and nobody reported it. It happens because a dashboard without an update date always seems fresh. It is solved with a small metadata table that records the last successful run and with a clearly visible label in every view, next to the title.
+
+## Check on your pipeline
+
+1. A table feeds a dashboard consulted only on Monday in the meeting. Which frequency do you choose and with what argument do you defend it in front of whoever asks for real time?
+
+<details>
+<summary>Show answer</summary>
+
+A daily update or at most every 4 hours, completed before the meeting. The argument is the decision cycle: if the decision is taken once a week, every run between one Monday and the next costs money without changing any choice. You can bring the scenario's calculation: from 6,912 to 634 runs a day, a saving of 90.8%.
+
+</details>
+
+2. With a price of 0.02 euros per run, how much does a table updated every 15 minutes cost per day?
+
+<details>
+<summary>Show answer</summary>
+
+Every 15 minutes is 24 × 60 / 15 = 96 runs a day, so 96 × 0.02 euros = 1.92 euros a day, about 57.60 euros over 30 days.
+
+</details>
+
+3. Why does the check query return a row only in case of a problem, instead of always returning a positive or negative outcome?
+
+<details>
+<summary>Show answer</summary>
+
+Because the orchestrator can interpret the result simply: no rows means everything in order, one row means publication blocked. A test that always returns a value requires a second logic to decide whether that value is acceptable, and the threshold ends up hidden outside the query.
+
+</details>
+
+4. Day D has 40,000 orders and 1,200 total returns, of which 500 arrived the next day. What return rate does the dashboard see at the nightly close of D+1 if there is no reload window, and how much is missing from the real value?
+
+<details>
+<summary>Show answer</summary>
+
+It sees 500 / 40,000 = 1.25%. The real value is 1,200 / 40,000 = 3.0%. 1.75 percentage points are missing, that is 700 returns that will arrive in the following days and will be recovered only if the pipeline reloads the last days.
+
+</details>
+
+5. A nightly pipeline fails and the dashboard still shows yesterday's numbers with no indication. Which minimal change prevents the problem from going unnoticed?
+
+<details>
+<summary>Show answer</summary>
+
+A metadata table with the time of the last successful load, read by the dashboard and shown next to the title. Add an alert to the technical channel when the delay exceeds the SLA, so the failure is reported before someone notices it by reading an old number.
+
+</details>

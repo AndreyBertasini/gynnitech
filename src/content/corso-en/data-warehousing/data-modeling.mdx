@@ -1,0 +1,282 @@
+---
+enSlug: dimensional-modeling-fact-and-dimension-tables
+translationReviewed: true
+title: "Dimensional modeling: fact and dimension tables"
+description: "Declare the grain, classify measures and keep dimension history with SCD Type 2 in ClickHouse, so that January revenue stays the same even after a territory reorganization."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 2
+category: Technical
+headerImage: /course-headers/data-warehousing-data-modeling-ginnytech-ad.webp
+headerImageAlt: "Dimensional modeling: fact and dimension tables - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "45 min"
+prerequisites:
+  - data-warehousing/fondamenti
+learningObjectives:
+  - "Declare the grain of a fact table in one sentence and allocate a header-level discount pro rata to the lines without altering the total"
+  - "Classify additive, semi-additive and non-additive measures and choose the correct aggregation over time"
+  - "Implement an SCD Type 2 dimension in ClickHouse and rebuild the historical region of a sale with a join on the surrogate key or with ASOF JOIN"
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+A distributor of mechanical components reorganizes its sales territories in October. The following Monday, the management control dashboard shows that January-September revenue for the `NORD-OVEST` zone has dropped by 1.4 million euros, and that the same amount has appeared under `LOMBARDIA-EST`. With a 10% commission on zone revenue, that is 140,000 euros of bonuses changing hands without anyone having sold anything. This is a scenario built with sample numbers. The calculation is correct: what is missing is a model that remembers what the world looked like when the sale happened.
+
+> **Key idea:** a fact table records events at a declared grain, dimensions describe the context, and every attribute that can change must be versioned with a surrogate key, otherwise the past is rewritten with every updated master record.
+
+## How the dashboard broke
+
+In the operational database the `customers` table has one row per customer and a `sales_region` column. Management moves 180 customers from `NORD-OVEST` to `LOMBARDIA-EST` with a direct `UPDATE`. The dashboard joins the year's invoice lines to the current master data, so every January invoice inherits the October region. A second query, which joins order headers and lines, multiplies the fixed header discount by the number of lines and makes jobs that were profitable look like losses.
+
+The two anomalies have different causes. The first concerns time: an attribute changes and nobody keeps the previous value. The second concerns granularity: an amount that belongs to the order was written on every line. Ralph Kimball's dimensional method ([Kimball and Ross, The Data Warehouse Toolkit](https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/books/data-warehouse-dw-toolkit/)) was created to prevent both with simple rules.
+
+## Fact table, dimension table and the grain
+
+A star schema has a fact table at the center and dimensions around it. The fact table contains the measures (quantity, revenue) and the keys that point to the dimensions. The dimensions contain the descriptive attributes you filter and group by: customer, product, date, channel.
+
+```mermaid
+erDiagram
+    DIM_CUSTOMER_SCD2 ||--o{ FCT_INVOICE_LINES : "customer_sk"
+    DIM_PRODUCT ||--o{ FCT_INVOICE_LINES : "product_sk"
+    DIM_DATE ||--o{ FCT_INVOICE_LINES : "invoice_date"
+    DIM_CUSTOMER_SCD2 {
+        UInt64 customer_sk
+        UInt64 customer_id
+        string sales_region
+        date valid_from
+        date valid_to
+        UInt8 is_current
+    }
+    FCT_INVOICE_LINES {
+        date invoice_date
+        UInt64 invoice_id
+        UInt16 line_number
+        UInt64 customer_sk
+        UInt64 product_sk
+        decimal gross_line_eur
+        decimal allocated_discount_eur
+        decimal net_line_eur
+    }
+    DIM_PRODUCT {
+        UInt64 product_sk
+        string category
+    }
+    DIM_DATE {
+        date invoice_date
+        UInt16 year
+        UInt8 month
+    }
+```
+
+Before choosing a column you must write in one sentence what a row of the fact table represents: "one row for each product line of an issued invoice". That sentence is the grain. Everything follows from it: every measure must hold for that unit and no other, and every dimension must have a single value for that unit. If a column only makes sense at order level, it cannot live in a line-level table.
+
+The grain also gives the table its shape. There are three fundamental types, and the business question chooses which one to use.
+
+| Fact table type | What a row represents | Typical question |
+|---|---|---|
+| Transactional | A point event (invoice line, click) | How much did we sell by product and region? |
+| Periodic snapshot | The state at regular intervals (end-of-day stock) | How much stock did we have at month end? |
+| Accumulating snapshot | A case moving through stages, with one date per stage | How many days pass between order and delivery? |
+
+## Additive, semi-additive and non-additive measures
+
+Not all measures add up the same way. Additive ones (quantity sold, net revenue in euros) add up along any dimension. Semi-additive ones, like stock or an account balance, add up across products or branches at the same instant but not over time. Non-additive ones (unit price, margin percentage) never add up: you recompute them as the ratio between the sum of the numerator and the sum of the denominator.
+
+The trickiest case is stock. A warehouse has 100 units of a component sitting still for 30 days. If you save a snapshot every evening and run `sum(stock_qty)` over the month you get 100 × 30 = 3,000 units, a value with no physical meaning that turns unsold goods into an abundance of stock. Over time you need three operators: average (100 units of daily average), last value (100 units at month end) or maximum.
+
+```sql
+-- Periodic warehouse snapshot: one row per product per day.
+CREATE TABLE fct_stock_daily
+(
+    snapshot_date Date,
+    product_sk UInt64,
+    warehouse_sk UInt32,
+    stock_qty Int32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(snapshot_date)
+ORDER BY (product_sk, snapshot_date);
+
+-- Month-end stock (last value) and daily average, never the sum over time.
+SELECT
+    toStartOfMonth(snapshot_date) AS month,
+    product_sk,
+    argMax(stock_qty, snapshot_date) AS month_end_stock,
+    round(avg(stock_qty), 1) AS average_stock
+FROM fct_stock_daily
+GROUP BY month, product_sk
+ORDER BY month, product_sk;
+```
+
+Summing across warehouses on the same day remains valid: 60 units in Piacenza and 40 in Verona make 100 units. What you cannot do is sum the days.
+
+## Allocating the header discount to the lines
+
+Let's go back to the dashboard's second error. An order has four lines and a 50-euro discount voucher on the whole order. If you write 50 euros on each line, `sum(order_header_discount_eur)` returns 200 euros and the margin of every multi-product order is distorted. The rule is to allocate the header amount pro rata before loading the fact table, in proportion to each line's gross revenue.
+
+### Pro rata allocation, step by step
+
+1. The four lines have gross revenue of 400, 300, 200 and 100 euros. Gross total: 400 + 300 + 200 + 100 = 1,000 euros.
+2. The header discount is 50 euros, so the discount rate on the order is 50 / 1,000 = 5%.
+3. Applied to each line: 400 × 5% = 20 euros, 300 × 5% = 15 euros, 200 × 5% = 10 euros, 100 × 5% = 5 euros.
+4. Check: 20 + 15 + 10 + 5 = 50 euros, equal to the starting discount, and total net revenue is 1,000 − 50 = 950 euros.
+
+With decimal amounts, rounding remainders appear at the cent. The usual practice is to assign the remainder to the first line, so that the sum of the parts always matches the total. In ClickHouse the allocation is expressed with a window function over the header.
+
+```sql
+-- Pro rata allocation of the header discount to the lines, at transformation time.
+SELECT
+    l.invoice_id,
+    l.line_number,
+    l.gross_line_eur,
+    round(
+        h.header_discount_eur * l.gross_line_eur / sum(l.gross_line_eur) OVER (PARTITION BY l.invoice_id),
+        2
+    ) AS allocated_discount_eur
+FROM stg_invoice_lines AS l
+INNER JOIN stg_invoice_headers AS h ON l.invoice_id = h.invoice_id;
+```
+
+## Slowly Changing Dimensions: remembering how it was
+
+The first error, the regions, remains. You have three strategies. Type 1 overwrites the value and loses the history: fine for fixing a typo in a customer name. Type 2 keeps the history by adding a new row on every relevant change. Type 3 adds a column with the previous value and keeps only one generation of history, so it is of little use.
+
+In a Type 2 dimension the natural key (`customer_id`) stays the same, while the surrogate key (`customer_sk`) changes with every version. Validity is bounded by `valid_from` and `valid_to`, plus an `is_current` flag. Sales point to the surrogate key that was valid on the invoice date, and so the historical geography stays frozen.
+
+ClickHouse does not like point updates, so the old row is closed by inserting a new version of the same row with `ReplacingMergeTree`, which keeps the latest one per sort key.
+
+```sql
+-- Customer dimension SCD Type 2: one row for each version of the attribute.
+CREATE TABLE dim_customer_scd2
+(
+    customer_sk UInt64,
+    customer_id UInt64,
+    sales_region LowCardinality(String),
+    valid_from Date,
+    valid_to Date,
+    is_current UInt8,
+    version UInt32
+)
+ENGINE = ReplacingMergeTree(version)
+ORDER BY customer_sk;
+
+-- Initial state: customer 5001 is in NORD-OVEST since 2025-01-01, with no end date.
+INSERT INTO dim_customer_scd2 VALUES
+    (101, 5001, 'NORD-OVEST', '2025-01-01', '9999-12-31', 1, 1);
+
+-- Territory change in October: version 101 is closed and 102 is opened, no UPDATE.
+INSERT INTO dim_customer_scd2 VALUES
+    (101, 5001, 'NORD-OVEST', '2025-01-01', '2026-09-30', 0, 2),
+    (102, 5001, 'LOMBARDIA-EST', '2026-10-01', '9999-12-31', 1, 1);
+```
+
+Row 101, inserted twice, has the same sort key, so at the next background merge the one with the higher `version` remains. Until the merge has happened, queries that must be exact read with `FINAL`.
+
+```sql
+-- Fact table at invoice-line grain, with the historical surrogate key.
+CREATE TABLE fct_invoice_lines
+(
+    invoice_date Date,
+    invoice_id UInt64,
+    line_number UInt16,
+    customer_sk UInt64,
+    customer_id UInt64,
+    product_sk UInt64,
+    gross_line_eur Decimal(12, 2),
+    allocated_discount_eur Decimal(12, 2),
+    net_line_eur Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(invoice_date)
+ORDER BY (invoice_date, customer_sk, invoice_id);
+
+-- As-was view: the region is the one valid on the invoice date.
+SELECT
+    d.sales_region AS region_at_time_of_sale,
+    sum(f.gross_line_eur) AS gross_revenue_eur,
+    sum(f.allocated_discount_eur) AS allocated_discount_eur,
+    sum(f.net_line_eur) AS net_revenue_eur
+FROM fct_invoice_lines AS f
+INNER JOIN dim_customer_scd2 AS d FINAL ON f.customer_sk = d.customer_sk
+GROUP BY region_at_time_of_sale;
+```
+
+If the facts arrive without the surrogate key, you rebuild it with a range join. ClickHouse offers `ASOF JOIN`, which for each invoice finds the customer version with the closest `valid_from` without exceeding the date.
+
+```sql
+-- Surrogate key assignment at load time: latest version valid at the invoice date.
+SELECT
+    s.invoice_id,
+    s.line_number,
+    s.invoice_date,
+    d.customer_sk,
+    d.sales_region
+FROM stg_invoice_lines AS s
+ASOF LEFT JOIN dim_customer_scd2 AS d
+    ON s.customer_id = d.customer_id
+   AND s.invoice_date >= d.valid_from;
+```
+
+With this model, the January-September invoices point to `customer_sk = 101` with region `NORD-OVEST`, those from October onward to `customer_sk = 102` with region `LOMBARDIA-EST`. The 1.4 million euros and the 140,000 euros of commissions stay where they were born.
+
+## Three modeling mistakes that look reasonable
+
+### Header and line measures in the same table
+
+The symptom is a margin that changes depending on the number of lines in the order. Writing the order discount on every line seems convenient, because it avoids a second table. It happens because the grain declaration was skipped. To fix it, allocate pro rata before loading as shown above, or move the order measures into an order-grain fact table and link them with the `invoice_id` key.
+
+### Summing a stock level over time
+
+The symptom is an abundance of stock that nobody in the warehouse recognizes. It happens because SQL syntax does not distinguish measures: `sum()` adds up any numeric column. The fix is to keep snapshots in a separate table and document, for each measure, the aggregation allowed over time (last value, average, maximum).
+
+### Joining on the natural key of an overwritten dimension
+
+The symptom is the past changing: a closed financial statement is rerun and gives a different number. It happens because the Type 1 `UPDATE` rewrites the master data and the join on the natural key applies it to all invoices. The fix is Type 2 with a surrogate key. Looking for the change after the fact, two years later, is not recoverable: the exact dates of the old region moves have been lost.
+
+## Star schema or One Big Table
+
+On columnar engines like ClickHouse you have two ways of serving queries. The star schema keeps facts and dimensions separate and joins them at read time. The One Big Table copies the dimension attributes into the fact table, so queries do no joins.
+
+The One Big Table suits streams of immutable events where scan speed matters and the dictionary compression of `LowCardinality` cancels the cost of repeated attributes. The star schema suits cases where dimensions are shared across many fact tables (conformed dimensions) or change often: updating the commercial hierarchy of a product in five ten-terabyte OBTs is a heavy operation, in a single dimension it is one row.
+
+A common compromise keeps the star schema and the SCD2 snapshots in dbt's intermediate layer and materializes a final OBT only for the most frequent dashboards. With dbt, the Type 2 dimension is generated with `dbt snapshot`. This lesson does not cover Data Vault 2.0 or recursive hierarchies of variable depth.
+
+## Check yourself on your dimensional model
+
+1. An order has three lines with gross revenue of 600, 300 and 100 euros and a header shipping charge of 30 euros. How much shipping do you allocate to each line?
+
+<details>
+<summary>Show answer</summary>
+
+The gross total is 600 + 300 + 100 = 1,000 euros, so the rate is 30 / 1,000 = 3%. The shares are 18, 9 and 3 euros, which add up to 30 euros.
+
+</details>
+
+2. A stock level of 80 units stays unchanged for 31 days. Which value do you report for the month and which is an error?
+
+<details>
+<summary>Show answer</summary>
+
+You report 80 units as the last value or as the daily average. The value 80 × 31 = 2,480 obtained by summing the days is an error, because stock is semi-additive over time.
+
+</details>
+
+3. A customer changes region on 1 October. With an SCD Type 2, which region does an invoice from 15 September belong to, and which one an invoice from 15 October?
+
+<details>
+<summary>Show answer</summary>
+
+The 15 September invoice points to the surrogate key with the earlier `valid_from` and a `valid_to` of 30 September, so to the old region. The 15 October one points to the new version, valid from 1 October.
+
+</details>
+
+4. When do you choose a One Big Table over a star schema on ClickHouse?
+
+<details>
+<summary>Show answer</summary>
+
+When the data are immutable events, scan latency is the priority, the master-data attributes rarely change and are not shared with other fact tables. If the dimensions are conformed across several processes or change often, the star schema stays.
+
+</details>

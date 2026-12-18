@@ -1,0 +1,217 @@
+---
+enSlug: schema-evolution-and-change-management
+translationReviewed: true
+title: "Schema evolution and change management"
+description: "Evolve the tables of a ClickHouse data warehouse without breaking dashboards and dbt jobs: classify changes, apply expand-migrate-contract, monitor consumers with system.query_log and block accidental changes with dbt contracts."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 4
+category: Technical
+headerImage: /course-headers/data-warehousing-schema-evolution-ginnytech-ad.webp
+headerImageAlt: "Schema evolution and change management - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: "40 min"
+learningObjectives:
+  - "Classify a schema change as additive or destructive and choose between ADD COLUMN, a compatibility view and a new model version"
+  - "Run an expand-migrate-contract cycle in ClickHouse and verify with system.query_log that no consumer reads the old column any more before the DROP"
+  - "Declare a schema contract in dbt with versions and a deprecation date, and estimate storage cost and migration window"
+prerequisites:
+  - data-warehousing/clickhouse
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A reconstructed case with sample numbers: the `analytics.fct_orders` table of a retail company has 300 million rows and feeds 14 dbt models, 8 Business Intelligence reports and 2 extracts to financial planning, 24 consumers in all. On Thursday afternoon an engineer cleans up the names: they run `RENAME COLUMN discount_amount TO promo_discount_eur` and convert `is_b2b` from `UInt8` to `String`. On Friday at 07:00, 17 of the 24 consumers still read the old name or the old type and fail with `Unknown identifier` or a type error. The team spends three hours restoring the schema and rerunning the backlog of calculations before the stores open.
+
+> **Key idea:** the columns of an analytical table are a public interface. A public interface is changed by adding, migrating the callers with objective evidence and only at the end removing, never by replacing in one go.
+
+## What you can change without warning anyone
+
+The code that reads a table does not all live in your repository. Besides the dbt models there are queries saved in BI tools, finance spreadsheets connected to the warehouse, data scientists' notebooks. To decide how risky a change is, you need a clear classification.
+
+| Change | Type | Effect on consumers that list the columns |
+|---|---|---|
+| `ADD COLUMN` at the end, with a default | additive | none |
+| New table or new view | additive | none |
+| `RENAME COLUMN` or `DROP COLUMN` | destructive | immediate identifier error |
+| Narrowing the type (`Int64` to `Int32`, `String` to `Date`) | destructive | error or data loss |
+| Changing formula or unit under the same name | destructive (silent) | different numbers with no error at all |
+| Changing the grain (one row per order instead of per order line) | destructive (silent) | sums multiplied or halved |
+
+The last two rows are the most dangerous, because no job fails and dashboards keep showing plausible numbers. A noisy destructive change is discovered within an hour, a silent one after the fourth quarter.
+
+ClickHouse adds a physical constraint: the columns of the `ORDER BY` key and of the partition key cannot be modified or renamed. Changing the key means creating a new table, copying the data into it and swapping the names. That is always a migration with an explicit version.
+
+## The expand, migrate, contract cycle
+
+The procedure that turns a destructive change into a safe sequence has three phases, and each can be released and rolled back independently of the others.
+
+```mermaid
+flowchart LR
+    A["Initial state<br/>(discount_amount)"] --> B["EXPAND<br/>add promo_discount_eur<br/>and a compatibility view"]
+    B --> C["MIGRATE<br/>consumers switch to the new name<br/>(query_log monitors the leftovers)"]
+    C --> D{"Zero reads of the<br/>old name for 14 days?"}
+    D -- "no" --> C
+    D -- "yes" --> E["CONTRACT<br/>DROP COLUMN discount_amount"]
+```
+
+In the expand phase you add the new column next to the old one and make sure both are available, directly or through a view. No consumer notices. In the migrate phase the teams update their own models and reports on their own schedule, and you measure who still reads the old name. In the contract phase, only when the measurement says zero for an agreed period, you remove the old column. If something goes wrong before that point the release is reversible with one line, because the original column is still there.
+
+The discipline also requires an owner for each phase. Whoever proposes the change owns the expansion and the contraction, while the owners of the consumers own the migration; without this split the middle phase drags on forever, because nobody feels authorized to close it and the old column stays in production for years.
+
+The operating principle boils down to this: never rename or delete a column in the same release in which you introduce its replacement.
+
+## Expand phase: new column and compatibility view
+
+In ClickHouse `ADD COLUMN` is a metadata operation: it does not rewrite existing data, so it is immediate even on 300 million rows. If the new column has as its default an expression on the old one, for the parts already written the value is computed at read time, and no immediate backfill is needed.
+
+```sql
+-- PHASE 1 (EXPAND): the new column derives from the old one for rows already written.
+ALTER TABLE analytics.fct_orders
+    ADD COLUMN IF NOT EXISTS promo_discount_eur Decimal(12, 2) DEFAULT discount_amount;
+
+-- Transition view: exposes both names, so no existing report breaks.
+CREATE OR REPLACE VIEW analytics.v_fct_orders_compat AS
+SELECT
+    order_id,
+    order_date,
+    customer_id,
+    promo_discount_eur,
+    promo_discount_eur AS discount_amount
+FROM analytics.fct_orders;
+
+-- The job that loads new orders must write both columns
+-- as long as at least one consumer is on the old name.
+INSERT INTO analytics.fct_orders (order_id, order_date, customer_id, discount_amount, promo_discount_eur)
+SELECT order_id, order_date, customer_id, discount_eur, discount_eur
+FROM staging.orders_incoming;
+```
+
+The compatibility view is the weak point of the cycle if you use it without noticing one consequence: whoever reads `discount_amount` through the view ends up in the log as a reader of the `promo_discount_eur` column, because that is the physical column touched. To really measure who uses the old name you therefore have to look at the query text, besides the columns.
+
+## Migrate phase: reading system.query_log
+
+`system.query_log` records every finished query with text, user, tables and columns read. On a cluster it must be queried on every node, for example with `clusterAllReplicas`. The following query lists who still uses the old name, whether reading the column directly or going through the compatibility view.
+
+```sql
+-- PHASE 2 (MIGRATE): who still reads discount_amount in the last 14 days?
+SELECT
+    user,
+    count() AS executions,
+    max(event_time) AS last_read,
+    any(substring(query, 1, 120)) AS example
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND event_date >= today() - 14
+  AND query_kind = 'Select'
+  AND (
+        has(columns, 'analytics.fct_orders.discount_amount')
+        OR positionCaseInsensitive(query, 'discount_amount') > 0
+      )
+  AND NOT positionCaseInsensitive(query, 'system.query_log') > 0
+GROUP BY user
+ORDER BY last_read DESC;
+
+-- PHASE 3 (CONTRACT): run only if the query above returns 0 rows.
+-- The default of promo_discount_eur depends on discount_amount: it must first be written to disk and then detached.
+ALTER TABLE analytics.fct_orders MATERIALIZE COLUMN promo_discount_eur;
+ALTER TABLE analytics.fct_orders MODIFY COLUMN promo_discount_eur REMOVE DEFAULT;
+ALTER TABLE analytics.fct_orders DROP COLUMN IF EXISTS discount_amount;
+```
+
+The materialization step is easy to forget. As long as `promo_discount_eur` has as its default an expression on `discount_amount`, ClickHouse refuses to drop the column it depends on, and for the old parts the value exists only as a computation at read time. `MATERIALIZE COLUMN` writes it physically with a mutation on only the parts that need it, so it should be scheduled in a low-load window.
+
+Every user that appears in the list is a consumer to notify, with the planned shutdown date. The query is not infallible: it covers the log's retention window, so a quarterly report that runs once every ninety days may not appear in 14. The observation period must be decided from the longest cycle of your consumers, not from a fixed figure.
+
+## dbt contracts and model versions
+
+Measuring after the fact is not enough, you need a brake beforehand. A public dbt model with `contract.enforced: true` declares the name and type of every column, and the build fails if the table produced does not match. The following block shows the contract on version 1 and version 2, which removes the old column with a deprecation date.
+
+```yaml
+# models/marts/fct_orders.yml: schema contract and model versions.
+models:
+  - name: fct_orders
+    latest_version: 2
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: order_id
+        data_type: UInt64
+      - name: order_date
+        data_type: Date
+      - name: discount_amount
+        data_type: Decimal(12, 2)
+      - name: promo_discount_eur
+        data_type: Decimal(12, 2)
+    versions:
+      - v: 1
+        deprecation_date: 2027-01-31   # date after which v1 is removed
+      - v: 2
+        columns:
+          - include: all
+            exclude: [discount_amount]
+```
+
+Every destructive change after this point produces an error in CI and not a call at seven in the morning. The choice between evolving in place and publishing `v2` follows a simple rule. If you add optional attributes that change neither the grain nor the meaning of existing columns, `ADD COLUMN` on the table in use is enough. If you change the grain, remove or rename columns, or modify the formula of an established metric, publish a new version with a deprecation window. Creating a `v2`, `v3` and `v4` for every extra column multiplies storage and compute, while altering the margin formula inside `v1` makes the historical numbers change under the same name.
+
+## A worked calculation: double column versus rollback
+
+You can estimate the cost of the safe procedure with the example's numbers. A `Decimal(12, 2)` column takes 8 bytes per row (it is a `Decimal64`). Over 300 million rows that is 300,000,000 × 8 bytes = 2.4 GB uncompressed. With a compression ratio of 4 to 1, typical for numeric columns with many repeated values, 2.4 / 4 = 0.6 GB remain. Keeping that extra column for the duration of the cycle is therefore a cost of the order of half a gigabyte.
+
+The duration is computed from the calendar. The expansion lasts 1 day. The 17 consumers to migrate each have a different owner: at a pace of about 4 consumers a week you need 17 / 4 ≈ 4.3 weeks, so 5 weeks rounding up, i.e. 35 days. After that comes the observation-only window of 14 days at zero reads. The full cycle lasts 1 + 35 + 14 = 50 days, with an extra column of 0.6 GB.
+
+The alternative is the in-place rename: zero storage cost, but 17 of 24 consumers down, 3 hours of recovery with at least 2 people involved, i.e. 6 hours of emergency work, plus the loss of trust in the dashboard's numbers. With a figure of 0.6 GB against 17 reports switched off the choice is obvious.
+
+## Three mistakes you pay for on Friday morning
+
+### Renaming or deleting a column on the exposed table
+
+Symptom: a few hours after the release, reports arrive from people you didn't know read that table. It happens because the rename looks like the cleanest way to avoid leaving duplicates, and the tests in your repository pass. The code that breaks is outside: queries saved in Metabase or Superset, spreadsheets, data science scripts. Fix: apply expand-migrate-contract and measure the readers with `system.query_log` before the `DROP`.
+
+### Changing the meaning of a column while keeping the name
+
+Symptom: no error, but in October sales appear to fall. It happens because someone changed `total_revenue_eur` from gross to net of VAT under the same label. At a 22% rate, a gross of 1,220,000 euros becomes a net of 1,220,000 / 1.22 = 1,000,000 euros, and the dashboard shows a change of (1,000,000 − 1,220,000) / 1,220,000 = −18.0% without a single order having changed. Fix: a column with a new meaning gets a new name (`net_revenue_eur`), with the old one kept until the end of the migration.
+
+### Converting the type of a dirty historical column
+
+Symptom: `ALTER TABLE ... MODIFY COLUMN channel_code UInt16` starts and then stays blocked. It happens because the column was `String` and in 2023 someone wrote `'WEB_01'`: the conversion fails on that value. In ClickHouse the change is a mutation that rewrites the parts, and a failed mutation stays in the queue in `system.mutations` with the reason in `latest_fail_reason`, blocking the following ones on the same table. Fix: before converting, look for non-conforming values with a profiling query, add a new column of the right type and populate the value with `toUInt16OrZero` or with an explicit map, then follow the normal cycle.
+
+## Check before touching a public table
+
+1. You need to add the column `coupon_code String DEFAULT ''` to `fct_orders`. Do you need a `v2` of the model?
+
+<details>
+<summary>Show answer</summary>
+
+No. It is an additive change: consumers that list the columns do not see it and the grain does not change. `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` and adding the column to the contract's YAML file are enough.
+
+</details>
+
+2. After a `RENAME COLUMN` in production, 17 of 24 consumers fail. What percentage of the fleet stopped, and what would have prevented the failure?
+
+<details>
+<summary>Show answer</summary>
+
+17 / 24 ≈ 70.8% of consumers. The failure would have been prevented by the expand-migrate-contract cycle: add the new column, keep the old one throughout the migration and delete it only after 14 days of zero reads in `system.query_log`.
+
+</details>
+
+3. You created a compatibility view that exposes `discount_amount` as an alias of `promo_discount_eur`. Why is searching `columns` in `system.query_log` alone not enough to know who still uses the old name?
+
+<details>
+<summary>Show answer</summary>
+
+Whoever reads through the view touches the physical column `promo_discount_eur`, not `discount_amount`, so they do not appear in the table's list of columns read. You must add a search for the name in the query text, or check use of the view in the `views` column.
+
+</details>
+
+4. A team changes the formula of `total_revenue_eur` from gross to net of 22% VAT without changing the name. On a gross of 1,220,000 euros, by how much does revenue appear to fall, and how do you fix it?
+
+<details>
+<summary>Show answer</summary>
+
+The net is 1,220,000 / 1.22 = 1,000,000 euros and the apparent change is (1,000,000 − 1,220,000) / 1,220,000 = −18.0%. You fix it by introducing a column with a new name (`net_revenue_eur`) and keeping `total_revenue_eur` with its old meaning until the migration ends.
+
+</details>

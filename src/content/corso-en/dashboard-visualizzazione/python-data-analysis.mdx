@@ -1,0 +1,204 @@
+---
+enSlug: python-for-data-analysis-and-dashboards
+translationReviewed: true
+title: "Python for data analysis and dashboards"
+description: >-
+  Split the work between the SQL warehouse and Python, isolate weekly anomalies with a rolling-window z-score and deliver a chart, a control table and a note with baseline and refresh date.
+module: "Module 7: Dashboards and data visualization"
+order: 5
+category: Technical
+headerImage: /course-headers/dashboard-visualizzazione-python-data-analysis-ginnytech-ad.webp
+headerImageAlt: "Python for data analysis and dashboards - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: 30 min
+learningObjectives:
+  - Build a control view by user, segment and week with pandas starting from a table already aggregated in the warehouse
+  - Isolate anomalies with a rolling-window z-score and standard deviation, excluding the observed week from the baseline
+  - Deliver a chart, a table and an interpretive note with baseline and refresh date
+  - Decide when an exploratory notebook should be turned into a versioned workflow
+prerequisites:
+  - dashboard-visualizzazione/sql-per-analisti
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A reconstructed case, with example numbers: every Monday morning an analyst of an analytics team downloads into a notebook the 36 million raw events of the last 90 days to understand whether the new payment flow has lowered conversion. The laptop takes forty minutes just to make the first chart appear, and when it finally appears nobody remembers the question anymore. The statistical work takes five minutes, all the rest is transport of rows nobody will read.
+
+## The boundary between warehouse and notebook
+
+Python and SQL aren't competitors. The warehouse is built to read hundreds of millions of rows, apply time filters, join tables and aggregate, and it does so with indexes, compressed columns and parallelism. Python, with `pandas` and `scipy`, has its strength where arithmetic becomes less trivial: rolling windows, asymmetric distributions, statistical tests, charts annotated with events. If you make Python do the database's job, you use a laptop's memory where a cluster would be needed.
+
+> **Key idea:** bring into Python only the table already aggregated at the grain of the analysis, that is one row per week and segment; the notebook serves to reason about numbers, not to transport them.
+
+The following table assigns to each phase the most suitable tool and says what comes out of each.
+
+| Workflow phase | Tool | Output | Advantage |
+| :--- | :--- | :--- | :--- |
+| Extraction, join and aggregation | SQL in the warehouse | Table by week and segment | Speed and filters consistent with the dashboard |
+| Anomaly detection | Python (`pandas`, `scipy`) | Rolling-window z-score | Statistical flexibility |
+| Visual exploration | `matplotlib` or `plotly` | Chart annotated with events | Full control of labels and scales |
+| Delivery to the business | Report or dashboard | Chart, table and interpretive note | Immediate decision |
+
+When one of the rows of the table isn't respected, the symptom is usually the same: the notebook is slow or produces numbers slightly different from those of the official dashboard, because the filters were rewritten by hand in pandas.
+
+```mermaid
+flowchart LR
+    A["SQL warehouse: aggregation by week and segment"] --> B["pandas: mean and deviation over 8 weeks"]
+    B --> C{"Z-score beyond 2 in absolute value"}
+    C -- "Yes" --> D["Week highlighted on the chart"]
+    C -- "No" --> E["Normal oscillation"]
+    D --> F["Delivery: chart, table, note with refresh date"]
+    E --> F
+```
+
+The diagram summarizes the path we follow in the rest of the lesson: aggregation stays in the database, the statistical judgment goes through an explicit rule and the delivery always contains three elements.
+
+## The compact extraction: one row per week and segment
+
+The first step is a query that already returns the control view. Here the grain is week by segment, the metric is checkout conversion computed as users who complete the purchase divided by active users, and the denominator is protected by `nullIf`.
+
+```sql
+-- Compact extraction from the warehouse (ClickHouse), ready for pandas
+SELECT
+  toStartOfWeek(event_time) AS week,
+  user_segment,
+  uniqExact(user_id) AS active_users,
+  round(
+    uniqExactIf(user_id, event_name = 'checkout_completed') * 100.0
+      / nullIf(uniqExact(user_id), 0), 2
+  ) AS conv_pct
+FROM fact_events
+WHERE event_time >= today() - 84
+GROUP BY week, user_segment
+ORDER BY week, user_segment;
+```
+
+With 84 days and 5 segments the result is 12 weeks × 5 segments = 60 rows. The notebook used to download 36 million events: now it reads 60. It is worth counting distinct users also in the numerator, otherwise a user with three checkouts in the same week inflates conversion and the value doesn't match the dashboard.
+
+## Transport cost: how much downloading raw rows weighs
+
+Let's put numbers on the opening case. The event stream produces about 400,000 rows a day. Over 90 days that is 400,000 × 90 = 36,000,000 rows. If each row occupies about 150 bytes in memory, the notebook has to handle 36,000,000 × 150 = 5,400,000,000 bytes, that is 5.4 GB, just to load the table, before any pandas operation that usually requires an additional copy.
+
+The aggregated extraction returns 60 rows: even at 150 bytes each it is 9,000 bytes, less than 9 KB. The ratio between the two sizes is 5,400,000,000 / 9,000 = 600,000 times. Time behaves accordingly: the forty minutes of Monday become a few seconds, those needed by the query in the warehouse.
+
+What is lost is access to detail per user, but the original question didn't require it. If later you need to understand why a segment dropped, you do a second extraction, aimed at that segment and those weeks, instead of loading everything in advance.
+
+## Isolating anomalies with a rolling-window z-score
+
+Looking at a chart by eye to decide whether a week is anomalous works badly: a normal Friday oscillation can look like a failure, and a slow decline goes unnoticed. The z-score measures by how many standard deviations a value departs from the mean of a reference window. For each segment you compute mean and standard deviation of the previous eight weeks, and highlight the weeks that exceed two deviations.
+
+The word previous matters. If you include the observed week in its own baseline, a very low value lowers the mean and widens the deviation, and the anomaly weakens by itself. That is why the code uses `shift(1)` before `rolling`.
+
+```python
+# Z-score on an 8-week rolling window, excluding the current week
+import pandas as pd
+
+df = pd.read_sql(query, conn)  # query: compact extraction from the previous paragraph
+df = df.sort_values(["user_segment", "week"])
+
+g = df.groupby("user_segment")["conv_pct"]
+df["mean_8w"] = g.transform(lambda s: s.shift(1).rolling(8, min_periods=8).mean())
+df["std_8w"] = g.transform(lambda s: s.shift(1).rolling(8, min_periods=8).std())
+df["z"] = (df["conv_pct"] - df["mean_8w"]) / df["std_8w"]
+df["anomaly"] = df["z"].abs() > 2
+```
+
+With 12 weeks of history and a window of 8, each segment has 4 evaluable weeks: the first 8 serve only to build the baseline. If you need a longer period, extend the query to 26 weeks instead of shortening the window, because a window that is too short produces an unstable deviation.
+
+## A complete calculation on one segment
+
+Take the segment "new mobile users". The conversions of the previous eight weeks, in percent, are 3.2 / 3.4 / 3.1 / 3.3 / 3.5 / 3.2 / 3.3 / 3.0.
+
+The sum is 3.2 + 3.4 + 3.1 + 3.3 + 3.5 + 3.2 + 3.3 + 3.0 = 26.0, so the mean is 26.0 / 8 = 3.25%. The deviations from the mean are -0.05, +0.15, -0.15, +0.05, +0.25, -0.05, +0.05, -0.25 and the squares sum to 0.0025 + 0.0225 + 0.0225 + 0.0025 + 0.0625 + 0.0025 + 0.0025 + 0.0625 = 0.18. Pandas computes the sample standard deviation, so you divide by n - 1 = 7: the variance is 0.18 / 7 = 0.0257 and the standard deviation is about 0.160 percentage points.
+
+The observed week records a conversion of 2.6%. The deviation is 2.6 - 3.25 = -0.65 points and the z-score is -0.65 / 0.160 = -4.05, well beyond the threshold of 2 in absolute value: the week must be flagged. If instead it had been 3.0%, the deviation would be -0.25 points and the z-score -0.25 / 0.160 = -1.56, within normal oscillation. The same absolute variation of 0.25 points, therefore, is noise in one case and signal in the other depending on how stable the segment is: the z-score contains this information, a comparison by eye doesn't.
+
+The value of 2 as a threshold is a convention. On 60 points with an approximately normal distribution you expect about 5% false alarms, that is 3 points flagged by pure chance. For a dashboard that sends alerts a higher threshold, 3, or a rule requiring two consecutive weeks beyond the threshold is advisable.
+
+## Delivering chart, table and note
+
+An interactive chart delivered alone leaves the reader with two doubts: what the exact values are and when they date from. The minimum package contains the chart with the baseline drawn, a table with the numbers of the last weeks and a two-line note saying what has changed, relative to which reference and until when the data are updated.
+
+```python
+# Chart with baseline and anomalous weeks highlighted
+import matplotlib.pyplot as plt
+
+seg = df[df["user_segment"] == "new_mobile"].dropna(subset=["mean_8w"])
+fig, ax = plt.subplots(figsize=(8, 3.5))
+ax.plot(seg["week"], seg["conv_pct"], marker="o", label="Weekly conversion (%)")
+ax.plot(seg["week"], seg["mean_8w"], linestyle="--", label="Mean of the previous 8 weeks")
+ax.scatter(seg.loc[seg["anomaly"], "week"], seg.loc[seg["anomaly"], "conv_pct"],
+           s=90, zorder=3, label="Beyond 2 standard deviations")
+ax.set_title("New mobile users: conversion drops below the baseline")
+ax.legend()
+fig.savefig("conversion_new_mobile.png", dpi=150)
+```
+
+The title declares the message, not the variable name. In the note you write the perimeter, for example "active users, checkout completed, weeks starting Monday, data updated to 17 November 2026", so whoever reads knows what they are looking at without asking.
+
+## When the notebook must become a workflow
+
+If a management asks for the same analysis every Monday, the notebook has stopped being exploration and has become production. The signal is repetition: the third time you launch the same cells in the same order, the work deserves another home. Move the aggregation into a versioned SQL model in the warehouse, put the z-score computation in a script with explicit parameters and have it run in an orchestrator, with the same volume and freshness tests seen in the lesson on pipelines. The notebook stays useful for exploring the anomalies the workflow flags, not for producing the report.
+
+## Three recurring mistakes in analysis with Python
+
+### Downloading the whole table with SELECT star
+
+The symptom is a notebook that occupies gigabytes, slows every cell and returns conversions a few decimals different from the dashboard's. It happens because downloading everything and filtering afterwards seems more flexible, but every filter rewritten by hand in pandas is an opportunity to diverge from the official definition. The fix is the aggregated query shown above, with the filters in the warehouse.
+
+### Delivering only the chart
+
+The symptom is the question "but what exactly is the September value" that arrives after every presentation. The chart is considered complete because it is beautiful, but it contains neither the numbers, nor the baseline, nor the update date. It is solved with the three-element package described before.
+
+### Judging anomalies by eye
+
+The symptom is an alarm for a normal Friday dip and, in the same week, no attention to a slow but constant decline. It happens because the eye compares with the last point and not with historical variability. The rolling-window z-score moves the judgment onto an explicit rule anyone can redo.
+
+## Check on your notebook
+
+1. A notebook reads 90 days of raw events at 400,000 rows a day. How many rows does it load and what alternative do you propose?
+
+<details>
+<summary>Show answer</summary>
+
+It loads 400,000 × 90 = 36,000,000 rows. The alternative is a query in the warehouse that returns one row per week and segment, for example 12 weeks × 5 segments = 60 rows, leaving to Python only the statistical computation.
+
+</details>
+
+2. Why does the z-score computation use `shift(1)` before `rolling` in the window?
+
+<details>
+<summary>Show answer</summary>
+
+To exclude the observed week from its own baseline. If you included it, an extreme value would shift the mean and widen the standard deviation, reducing the z-score exactly when you want it to emerge.
+
+</details>
+
+3. The previous eight weeks have a mean of 3.25% and a standard deviation of 0.160 points. A week scores 3.0%. Is it an anomaly with threshold 2?
+
+<details>
+<summary>Show answer</summary>
+
+No. The deviation is 3.0 - 3.25 = -0.25 points and the z-score is -0.25 / 0.160 = -1.56, in absolute value below 2. The same week at 2.6% would give -4.05 and would be flagged.
+
+</details>
+
+4. With threshold 2 and 60 roughly normal points, how many false alarms do you expect, and how do you reduce them?
+
+<details>
+<summary>Show answer</summary>
+
+About 5%, that is 60 × 0.05 = 3 points flagged by chance. You reduce them by raising the threshold to 3 or by requiring at least two consecutive weeks beyond the threshold before sending the alert.
+
+</details>
+
+5. A management asks for the same chart every Monday. What do you change in how you produce it?
+
+<details>
+<summary>Show answer</summary>
+
+You move the aggregation into a versioned SQL model, put the z-score in a parametric script and have it run by an orchestrator with volume and freshness tests. The notebook remains for investigating the cases the workflow flags.
+
+</details>

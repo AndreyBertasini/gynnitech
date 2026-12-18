@@ -1,0 +1,226 @@
+---
+enSlug: olap-cubes-rollup-cube-and-grouping-sets
+translationReviewed: true
+title: "OLAP: cubes, ROLLUP, CUBE and GROUPING SETS"
+description: "Build multidimensional reports in a single scan with ROLLUP, CUBE and GROUPING SETS in ClickHouse, tell subtotals from NULLs with grouping(), and recompute margins and unique customers at every level."
+module: "Module 9: Data warehouse and analytical modeling"
+order: 5
+category: Technical
+headerImage: /course-headers/data-warehousing-olap-ginnytech-ad.webp
+headerImageAlt: "OLAP: cubes, ROLLUP, CUBE and GROUPING SETS - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: "40 min"
+learningObjectives:
+  - "Classify a measure as additive, semi-additive or non-additive and choose how to recompute it on the subtotals of a cube"
+  - "Write in ClickHouse a query with ROLLUP or GROUPING SETS that produces detail, subtotals and total in a single scan, labeling the summary rows with grouping()"
+  - "Calculate shares of the parent total, rankings and running totals with window functions on top of an aggregated result"
+prerequisites:
+  - data-warehousing/schema-evolution
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A scenario built with sample numbers: a retail chain with 120 stores, four regions and eight product categories prepares the board pack every month. The analyst pastes together four `SELECT ... GROUP BY` queries with `UNION ALL`: the first by region and category, the second by region only, the third by category only, the fourth for the total. The fact table has 200 million rows, so each run reads it four times. The pack then reports a company margin of 28%, computed as the average of the individual stores' margins, while the financial statements say 22%. No input data was dirty: the operator and the way of combining the measures were wrong.
+
+> **Key idea:** an OLAP cube is correct when every aggregation level comes from a single read of the data and every ratio is recomputed as sum of the numerator over sum of the denominator, never as an average of ratios.
+
+## Why four pasted queries are not a cube
+
+A multidimensional report asks for the same number at different granularities: detail by region and category, region subtotal, category subtotal, grand total. With `UNION ALL` every level is an independent query. On a columnar engine the cost adds up: if a full scan of the necessary columns takes 12 seconds, four scans take 4 × 12 = 48 seconds, while a multilevel aggregation in a single pass takes about 14, because it reads the data once and updates several aggregation tables in memory. The `WHERE` filter also has to be copied in four places, and forgetting just one is enough to get subtotals computed over a different period from the detail.
+
+Then there is a problem of meaning. In the subtotal block the collapsed columns are filled with `NULL` or with a fixed string like `'TOTAL'`. If the real data contains a product with no category, its detail row already has `category IS NULL` and the report can no longer tell it apart from the summary row.
+
+SQL solved these two problems with multidimensional grouping operators, introduced in the SQL:1999 standard and inspired by the work on the data cube by Gray and colleagues ([Gray et al., 1997](https://doi.org/10.1023/A:1009726021843)). ClickHouse supports all three, with a peculiarity on missing values that we see below.
+
+## The lattice of groupings: GROUPING SETS, ROLLUP and CUBE
+
+A grouping on two dimensions, region and category, can take four forms: both columns, region only, category only, neither. These combinations form a lattice, and each operator chooses which nodes to compute.
+
+```mermaid
+flowchart TD
+    A["(region, category)"] --> B["(region)"]
+    A --> C["(category)"]
+    B --> D["() grand total"]
+    C --> D
+    subgraph ROLLUP
+        A
+        B
+        D
+    end
+```
+
+`GROUPING SETS` is the general form: you list the exact combinations, for example `GROUP BY GROUPING SETS ((region, category), (region), ())`. `ROLLUP(a, b, c)` is a shortcut for an ordered hierarchy and generates $N+1$ levels: `(a, b, c)`, `(a, b)`, `(a)` and `()`. It is used for paths like year, quarter, month or country, region, city. `CUBE(a, b, c)` generates all $2^N$ combinations and is used when every dimension must be crossed with all the others.
+
+| Operator | Levels generated with 2 dimensions | Levels with 3 dimensions | Typical use |
+|---|---|---|---|
+| `GROUPING SETS` | those listed | those listed | a few cuts chosen by the business |
+| `ROLLUP(a, b)` | 3 | 4 | ordered hierarchies (time, geography) |
+| `CUBE(a, b)` | 4 | 8 | free exploration on few dimensions |
+
+A small numeric example makes the count concrete. Take two regions and two categories with these revenues in thousands of euros: North-Food 400, North-Home 200, South-Food 250, South-Home 150. With `ROLLUP(region, category)` the result has 4 detail rows, 2 region subtotals (North = 400 + 200 = 600 and South = 250 + 150 = 400) and 1 total (600 + 400 = 1,000), i.e. 7 rows. With `CUBE(region, category)` the 2 category subtotals (Food = 400 + 250 = 650 and Home = 200 + 150 = 350) are added and you reach 9 rows. The total returned by both routes is the same, 650 + 350 = 1,000, and it is the first reconciliation check to run.
+
+## grouping() and the NULL problem
+
+Subtotal rows have the collapsed columns empty. To know whether an empty value means "all regions" or "unassigned region" you need metadata, and that is the job of the `grouping(column)` function: it returns 1 when the column has been collapsed by the grouping and 0 when the value, even if `NULL`, belongs to a detail row. Adding `grouping(region) + grouping(category)` gives you a level index, 0 for detail, 1 for `ROLLUP` subtotals, 2 for the total.
+
+ClickHouse has a rule worth knowing. By default the collapsed columns do not become `NULL` but take the type's default value, that is an empty string for `String` and zero for numbers. With `SETTINGS group_by_use_nulls = 1` the engine returns `NULL`, as other databases do. In both cases `grouping()` remains the only reliable way to recognize a subtotal: comparing with `''` or with `NULL` is fragile, because a real datum can have the same value.
+
+In report queries it is therefore best to label the rows with a `CASE` on `grouping()` and treat a genuine `NULL` with a separate label, for example `'MISSING CATEGORY'`. The report reader sees two different rows with different names, and the reconciliation test between levels keeps working.
+
+## Additive, semi-additive and non-additive measures
+
+A cube sums along the dimensions, but not all measures can be summed along every dimension. Before building the cube, classify each measure.
+
+| Measure | Type | Rule on the subtotal |
+|---|---|---|
+| net revenue (euros) | additive | `sum(revenue)` on every dimension |
+| warehouse stock (units) | semi-additive | sum across stores, but not over time: use the last value or the average |
+| margin percentage | non-additive | `sum(margin) / sum(revenue)` at every level |
+| unique customers | non-additive | `uniqExact(customer_id)` computed on the set of each level |
+
+The following calculation shows why the average of ratios fails. The North region has three stores: A with revenue of 600,000 euros and margin 15%, B with 300,000 euros and margin 30%, C with 100,000 euros and margin 40%. The absolute margins are 600,000 × 0.15 = 90,000 euros, 300,000 × 0.30 = 90,000 euros and 100,000 × 0.40 = 40,000 euros. Total revenue is 600,000 + 300,000 + 100,000 = 1,000,000 euros and total margin 90,000 + 90,000 + 40,000 = 220,000 euros, so the correct margin is 220,000 / 1,000,000 = 22%. The simple average of the three ratios gives (15 + 30 + 40) / 3 = 28.33%, i.e. 6.33 percentage points too much. Store C weighs a third of the result while generating a tenth of the revenue.
+
+The same happens with distinct counts. If 1,000 customers buy in January, 900 in February and 300 buy in both months, the unique customers of the two months are 1,000 + 900 − 300 = 1,600. The sum of the two months gives 1,900 and counts 300 people twice, an error of 18.75% (300 / 1,600). For stock the problem is different: 500 units at the end of January and 520 at the end of February do not make 1,020 units at the end of the two months, but 520, because stock is a level and not a flow.
+
+## The correct query in ClickHouse
+
+The following query produces detail, region subtotal and grand total in a single read of `fct_store_sales`, labels the rows with `grouping()` and recomputes margin and unique customers at every level.
+
+```sql
+-- A single pass over the fact table: detail, region subtotals and total.
+SELECT
+    CASE
+        WHEN grouping(region) = 1 THEN 'COMPANY TOTAL'
+        ELSE coalesce(region, 'UNASSIGNED REGION')
+    END AS region_report,
+    CASE
+        WHEN grouping(category) = 1 THEN 'REGION SUBTOTAL'
+        ELSE coalesce(category, 'MISSING CATEGORY')
+    END AS category_report,
+    grouping(region) + grouping(category) AS level,
+    sum(net_revenue_eur) AS revenue_eur,
+    sum(net_margin_eur) AS margin_eur,
+    -- Ratio recomputed at every level: sum of the numerator over sum of the denominator.
+    round(sum(net_margin_eur) * 100.0 / nullIf(sum(net_revenue_eur), 0), 2) AS margin_pct,
+    -- Exact cardinality on the set of each level, not the sum of the levels below.
+    uniqExact(customer_id) AS unique_customers
+FROM fct_store_sales
+WHERE sale_date >= '2026-01-01'
+  AND sale_date < '2027-01-01'
+GROUP BY ROLLUP(region, category)
+ORDER BY grouping(region), region_report, grouping(category), revenue_eur DESC
+SETTINGS group_by_use_nulls = 1;
+```
+
+The reconciliation check is a result you can verify by eye. The sum of `revenue_eur` on the rows with `level = 1` must match the `level = 2` row. In the numbers of the previous example 600 + 400 = 1,000. For the margin, the company total is not the average of the regional margins: if the North has revenue 600 and margin 22% and the South revenue 400 and margin 18%, the absolute margins are 132 and 72, their sum is 204 and the company margin is 204 / 1,000 = 20.4%, while the simple average (22 + 18) / 2 = 20% would already be wrong.
+
+Moving from `UNION ALL` to `ROLLUP` takes a few minutes of rewriting and brings the time from about 48 to about 14 seconds in the sample numbers: the cost drops by a factor of 48 / 14 ≈ 3.4.
+
+## Shares, rankings and running totals with window functions
+
+After aggregation you often need shares of the parent total, rankings and running totals. Window functions work on the already aggregated rows and do not change their number. It is best to compute them on a detail-only result, in a CTE, because mixing detail rows and subtotals in the same partition counts the same revenue twice.
+
+```sql
+-- Category share of the region's revenue, ranking and monthly running total.
+WITH monthly_sales AS (
+    SELECT
+        region,
+        category,
+        toStartOfMonth(sale_date) AS month,
+        sum(net_revenue_eur) AS revenue_eur
+    FROM fct_store_sales
+    WHERE sale_date >= '2026-01-01'
+      AND sale_date < '2027-01-01'
+    GROUP BY region, category, month
+)
+SELECT
+    region,
+    category,
+    month,
+    revenue_eur,
+    -- Share of the parent total: the window is partitioned by region and month.
+    round(revenue_eur * 100.0 / sum(revenue_eur) OVER (PARTITION BY region, month), 1) AS region_share_pct,
+    -- Ranking of the categories within the region for each month.
+    rank() OVER (PARTITION BY region, month ORDER BY revenue_eur DESC) AS position,
+    -- Year-to-date running total with an explicit frame, for each region and category pair.
+    sum(revenue_eur) OVER (
+        PARTITION BY region, category
+        ORDER BY month
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS year_to_date_eur
+FROM monthly_sales
+ORDER BY region, month, position;
+```
+
+With the North's data for January, Food 400 and Home 200 thousand euros, the Food share is 400 / 600 = 66.7% and the Home share 200 / 600 = 33.3%. The two shares add up to 100%, a second reconciliation check that is easy to automate.
+
+## Three mistakes that distort a cube
+
+### Building subtotals with UNION ALL
+
+Symptom: the pack takes a multiple of the expected time and the subtotals differ from the detail by a few euros. It happens because each branch is a query of its own, with its own `WHERE`, and whoever changes a filter in one place does not update the others. Fix: replace the chain with `ROLLUP` or `GROUPING SETS`, so the filter is written once and the table is read once.
+
+### Averaging percentages or summing distinct counts across levels
+
+Symptom: the total's margin does not match the financial statements, the year's unique customers exceed the number of customers in the master data. It happens because `avg(row_margin_pct)` gives the same weight to a 5-euro order and a 500,000-euro job, and because a customer active in two months is counted twice. Fix: compute `sum(margin) / sum(revenue)` at every level and use `uniqExact` inside the same grouping. If the BI engine exposes non-additive measures, set the default aggregation to "do not sum" to stop it from summing subtotals.
+
+### Labeling subtotals with COALESCE instead of grouping()
+
+Symptom: two rows called `SUBTOTAL` with different figures appear in the report. It happens because `coalesce(category, 'SUBTOTAL')` treats in the same way the `NULL` produced by the roll-up and the `NULL` of a product with no category. Fix: decide the meaning with `grouping()` and use `coalesce` only inside the `ELSE` branch, with a different label for the missing datum.
+
+## Full CUBE or targeted GROUPING SETS
+
+With two or three dimensions `CUBE` is convenient: 2² = 4 or 2³ = 8 levels are few and the user can cross every axis. With more dimensions the number of levels grows exponentially and the intermediate cells explode. Take six dimensions, region (20 values), category (50), channel (10), segment (5), month (12) and device (4). The finest detail can have up to 20 × 50 × 10 × 5 × 12 × 4 = 2,400,000 combinations, and `CUBE` computes its projections on 2⁶ = 64 levels. A large part of those views is never read by any report.
+
+The practical rule is this. Use `CUBE` up to three dimensions when free exploration is the goal. Beyond that, list with `GROUPING SETS` only the four or five cuts the dashboard actually shows, for example `(region, month)`, `(category, month)`, `(channel, month)` and `()`. Memory grows linearly with the number of chosen cuts and not with the possible combinations.
+
+Two notes on limits. If you only need the grand total row, ClickHouse's `WITH TOTALS` modifier is lighter than a `ROLLUP`. If distinct counts are very expensive and you can accept an error of about 1%, `uniq` or `uniqHLL12` instead of `uniqExact` reduce memory and time, but then the subtotal does not reconcile to the cent and must be declared in the report.
+
+## Check yourself on your OLAP queries
+
+1. A report has four `SELECT`s joined by `UNION ALL` to obtain detail, region subtotal, category subtotal and total. Which operator do you rewrite it with, and how many levels does it generate with two dimensions?
+
+<details>
+<summary>Show answer</summary>
+
+You use `GROUP BY CUBE(region, category)`, which generates 2² = 4 levels: detail, region, category and total. Alternatively `GROUPING SETS ((region, category), (region), (category), ())` gives the same result with an explicit list. The table is read once and the `WHERE` is written once.
+
+</details>
+
+2. Three stores have revenues of 200,000, 300,000 and 500,000 euros and margins of 10%, 20% and 30%. What is the company margin and how much does it differ from the average of the three margins?
+
+<details>
+<summary>Show answer</summary>
+
+The absolute margins are 200,000 × 0.10 = 20,000 euros, 300,000 × 0.20 = 60,000 euros and 500,000 × 0.30 = 150,000 euros. The total is 20,000 + 60,000 + 150,000 = 230,000 euros on 1,000,000 euros of revenue, i.e. 23%. The simple average (10 + 20 + 30) / 3 = 20% underestimates by 3 percentage points because it gives the smallest store the same weight as the largest.
+
+</details>
+
+3. In a query with `ROLLUP(region, category)` two rows with an empty category appear in the North region. How do you tell the subtotal from the missing datum?
+
+<details>
+<summary>Show answer</summary>
+
+The row with `grouping(category) = 1` is the region subtotal, the one with `grouping(category) = 0` and an empty or `NULL` category is a detail row with no category. Label them with a `CASE` on `grouping()` and give the missing datum a different name, for example `'MISSING CATEGORY'`. Remember that in ClickHouse the collapsed columns are the empty string unless you set `group_by_use_nulls = 1`.
+
+</details>
+
+4. In January 1,200 customers buy, in February 1,000, and 400 buy in both months. How many are the unique customers of the two months, and by how much does the sum of the two months err?
+
+<details>
+<summary>Show answer</summary>
+
+Unique customers are 1,200 + 1,000 − 400 = 1,800. The sum of the two months gives 2,200, an excess of 400 customers, equal to 400 / 1,800 ≈ 22.2%. The correct value is obtained with `uniqExact(customer_id)` in the same grouping of the two months.
+
+</details>
+
+5. A proposal asks for `CUBE` on eight dimensions "to have all the views ready". How many levels does it generate and what do you propose instead?
+
+<details>
+<summary>Show answer</summary>
+
+It generates 2⁸ = 256 levels. Propose `GROUPING SETS` with the four or five cuts the dashboards actually read, checking them in `system.query_log`, so the memory cost stays proportional to the chosen cuts and not to the 256 possible combinations.
+
+</details>
