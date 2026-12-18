@@ -1,0 +1,273 @@
+---
+enSlug: kafka-connect-source-sink-debezium-cdc-and-schema-registry
+translationReviewed: true
+title: "Kafka Connect: source, sink, Debezium CDC and Schema Registry"
+description: >-
+  How to integrate operational databases and data warehouses with Kafka Connect:
+  worker-task-internal topics architecture, Change Data Capture with Debezium,
+  Single Message Transforms, Schema Registry and Dead Letter Queue.
+module: "Module 11: Kafka and event streaming"
+order: 4
+category: Technical
+headerImage: /course-headers/kafka-streaming-kafka-connect-ginnytech-ad.webp
+headerImageAlt: "Kafka Connect: source, sink, Debezium CDC and Schema Registry - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 50 min
+prerequisites:
+  - kafka-streaming/kafka-fondamenti
+learningObjectives:
+  - Configure Kafka Connect in distributed mode, distinguishing worker, task and the three internal coordination topics
+  - Capture mutations from PostgreSQL with Debezium on the WAL and compute the growth risk of the replication slot when the connector stops
+  - Apply Single Message Transforms, Schema Registry contracts and Dead Letter Queue to isolate corrupted records without stopping a sink
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+An Italian logistics company synchronizes its PostgreSQL orders database to ClickHouse and to a search index with three Python scripts that run `WHERE updated_at > last_run` every two minutes. On Monday morning the scripts saturate the primary's CPU, never see the rows deleted with `DELETE` and stop for six hours when a team adds an unexpected column. It is a constructed scenario with sample numbers, and the cause lies neither in Python nor in the database: it lies in having replaced the reading of the transaction log with home-made polling queries, with no schema registry and no queue where wrong messages could be isolated.
+
+## Three polling scripts and six hours in the dark
+
+The company in the scenario handles 180,000 shipments a day on PostgreSQL and feeds two destinations, ClickHouse for operational dashboards and a search index for customer support. Mid-morning an operator fixes a billing error by deleting 420 duplicate rows with a direct `DELETE`. The script reads only the rows present in the table, so the 420 deletions are never detected: they stay alive in ClickHouse and inflate daily revenue by 420 rows × 152 euros = 63,840 euros.
+
+Two hours later an application release renames a secondary column. The consumer raises an exception on the first message, terminates without saving the read position and on restart re-downloads the last two days, saturating the database disk for the rest of the afternoon.
+
+> **Key idea:** reading the current state of a table loses the intermediate history and the deletions, while reading the transaction log captures every change; and without a schema and a discard queue, a single anomalous message stops the entire pipeline.
+
+Kafka Connect, the integration framework included in Apache Kafka ([official documentation](https://kafka.apache.org/documentation/#connect)), and Debezium ([documentation](https://debezium.io/documentation/)) answer both weaknesses with a declarative model: you describe in a configuration file what to move, and the framework handles parallelism, offsets, restarts and errors.
+
+## Worker, connector and task: the state lives in Kafka
+
+A Connect cluster in distributed mode is a set of **workers**, JVM processes with no local state. A **connector** is the logical configuration of an integration (for example "read these two PostgreSQL tables") and is divided into one or more **tasks**, the units that physically move the data. Tasks are distributed over the workers and are the level of parallelism.
+
+All state is inside Kafka, in three compacted internal topics. `connect-configs` contains the connector configurations, `connect-offsets` the read positions reached by the sources and `connect-status` the health state of connectors and tasks. If a worker dies, the cluster redistributes its tasks to the survivors in a few seconds, and the tasks restart from the last confirmed offset. For this reason the three topics must have `cleanup.policy=compact` and a `replication.factor` of at least 3: losing them means losing the memory of the cluster.
+
+```mermaid
+flowchart LR
+    DB["PostgreSQL (WAL)"] --> SRC["Debezium source (1 task)"]
+    SRC --> T1["Topic prod.public.orders (Avro)"]
+    T1 --> SNK["ClickHouse sink (4 tasks)"]
+    SNK --> CH["ClickHouse raw_cdc.orders"]
+    SNK -.->|"invalid records"| DLQ["Topic dlq.clickhouse.orders"]
+    SR["Schema Registry"] -.-> SRC
+    SR -.-> SNK
+```
+
+The parallelism of a sink is limited by the partitions of the topic read: a sink with `tasks.max=4` on a 4-partition topic uses one task per partition, while with 8 tasks it would use 4 and leave the others idle. A Debezium source for PostgreSQL always uses a single task, because the WAL is a single ordered stream.
+
+## CDC on the WAL: what changes compared with polling
+
+Log-based *Change Data Capture* exploits a piece of data the database writes anyway to guarantee durability: the `Write-Ahead Log` in PostgreSQL, the `binlog` in MySQL. Debezium opens a logical replication slot and reads the binary stream with the `pgoutput` plugin. Every `INSERT`, `UPDATE` and `DELETE` becomes an event with the previous state (`before`), the new one (`after`) and an operation code (`c`, `u`, `d`, `r` for the initial snapshot).
+
+There are three differences compared with polling on `updated_at`. Deletions are captured as `d` events, and do not disappear. The load on the database is almost nil, because no `SELECT` is run on the tables. Finally the ordering is that of the commit: polling on timestamps can lose rows when two concurrent transactions write the same millisecond into `updated_at` and commit in reverse order, whereas the log records events in commit order.
+
+For Debezium to work, the source database must have `wal_level = logical`, a user with the replication privilege and a *publication* listing the tables to capture.
+
+## Schema Registry, SMT and Dead Letter Queue
+
+Three components make the pipeline robust to errors and schema changes.
+
+The **Schema Registry** stores Avro or Protobuf schemas and applies compatibility rules (`BACKWARD`, `FORWARD`, `FULL`) before accepting a new version. The message does not carry the whole schema, but only a four-byte identifier plus the binary payload. A `JsonConverter` with `schemas.enable=true` instead repeats the schema tree in every message.
+
+**Single Message Transforms** (SMT) modify one message at a time as it passes through Connect: they rename a field, mask a piece of personal data, extract `after` from the Debezium event (`ExtractNewRecordState`) or route to another topic. They have no state and do not see other messages.
+
+The **Dead Letter Queue** is a feature of sink connectors. With `errors.tolerance=all` a record that cannot be converted or written is diverted to a quarantine topic, with the reason for the error in the headers, and the task continues. With `errors.tolerance=none` the task goes to `FAILED` at the first error and blocks the valid messages that follow.
+
+## Three errors in the Connect configuration
+
+The following file is the typical starting configuration, valid for a test with ten rows and fragile in production.
+
+```json
+{
+  "name": "orders-jdbc-source-fragile",
+  "config": {
+    "connector.class": "io.confluent.connect.jdbc.JdbcSourceConnector",
+    "connection.url": "jdbc:postgresql://db-prod:5432/ecommerce",
+    "mode": "timestamp",
+    "timestamp.column.name": "updated_at",
+    "poll.interval.ms": "1000",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
+    "errors.tolerance": "none"
+  }
+}
+```
+
+### JDBC polling on timestamp instead of CDC
+
+The symptom is a primary database under pressure and data that diverges from the source. The JDBC connector in `mode: "timestamp"` seems the simplest path because it asks for no replication permissions. With a one-second interval it runs 60 queries a minute on the table, never sees the `DELETE`s and loses rows with identical `updated_at`. The fix is to move to Debezium on the WAL; polling remains acceptable only for small tables, with no physical deletions and with a reliable version column.
+
+### JsonConverter with embedded schema
+
+The symptom is network traffic and broker disk much larger than expected. It happens because each 180-byte message carries the schema with it and reaches 1,400 bytes. With 180,000 orders a day the volume rises from 180,000 × 180 bytes = 32.4 MB to 180,000 × 1,400 bytes = 252 MB, about 7.8 times as much. It is solved with Avro or Protobuf and Schema Registry, or at least with `schemas.enable=false`.
+
+### errors.tolerance none without a Dead Letter Queue
+
+The symptom is a dashboard stopped in the middle of the day with a task in `FAILED`. The setting seems prudent because it does not want to lose data, but a single message out of ten million with a badly formatted date is enough to block all the valid ones that follow: it is the *poison pill* effect. You use `errors.tolerance=all` with DLQ and diagnostic headers, and you monitor the number of messages entering the quarantine topic every minute.
+
+## Configuring a Debezium source and a ClickHouse sink with DLQ
+
+The following pair of configurations applies four criteria: CDC on the WAL with an explicit publication and *heartbeat*, Avro serialization with Schema Registry, an SMT to flatten the event and mask the tax code, a sink with DLQ.
+
+```sql
+-- PostgreSQL: publication with only the necessary tables (wal_level must be logical)
+CREATE PUBLICATION dbz_orders_pub FOR TABLE public.orders, public.order_items;
+```
+
+```json
+{
+  "name": "pg-orders-cdc-source",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "db-prod",
+    "database.port": "5432",
+    "database.user": "cdc_reader",
+    "database.dbname": "ecommerce",
+    "topic.prefix": "prod",
+    "table.include.list": "public.orders,public.order_items",
+    "plugin.name": "pgoutput",
+    "slot.name": "debezium_orders_slot",
+    "publication.name": "dbz_orders_pub",
+    "heartbeat.interval.ms": "10000",
+    "key.converter": "io.confluent.connect.avro.AvroConverter",
+    "key.converter.schema.registry.url": "http://schema-registry:8081",
+    "value.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter.schema.registry.url": "http://schema-registry:8081",
+    "transforms": "unwrap,maskTax",
+    "transforms.unwrap.type": "io.debezium.transforms.ExtractNewRecordState",
+    "transforms.unwrap.drop.tombstones": "false",
+    "transforms.unwrap.delete.handling.mode": "rewrite",
+    "transforms.maskTax.type": "org.apache.kafka.connect.transforms.MaskField$Value",
+    "transforms.maskTax.fields": "billing_tax_code",
+    "transforms.maskTax.replacement": "***REDACTED***"
+  }
+}
+```
+
+```json
+{
+  "name": "clickhouse-orders-sink",
+  "config": {
+    "connector.class": "com.clickhouse.kafka.connect.ClickHouseSinkConnector",
+    "tasks.max": "4",
+    "topics": "prod.public.orders",
+    "hostname": "clickhouse-prod",
+    "port": "8123",
+    "database": "raw_cdc",
+    "key.converter": "io.confluent.connect.avro.AvroConverter",
+    "key.converter.schema.registry.url": "http://schema-registry:8081",
+    "value.converter": "io.confluent.connect.avro.AvroConverter",
+    "value.converter.schema.registry.url": "http://schema-registry:8081",
+    "errors.tolerance": "all",
+    "errors.deadletterqueue.topic.name": "dlq.clickhouse.orders",
+    "errors.deadletterqueue.topic.replication.factor": "3",
+    "errors.deadletterqueue.context.headers.enable": "true"
+  }
+}
+```
+
+The two connectors are registered and checked with the worker's REST API, without restarting the cluster:
+
+```bash
+# Register the Debezium source (the file contains the JSON above)
+curl -s -X POST -H "Content-Type: application/json" \
+  --data @pg-orders-cdc-source.json http://connect:8083/connectors
+
+# Connector and task status: look for "state": "RUNNING" for every task
+curl -s http://connect:8083/connectors/clickhouse-orders-sink/status
+
+# Restart only the failed tasks after fixing the cause
+curl -s -X POST "http://connect:8083/connectors/clickhouse-orders-sink/restart?includeTasks=true&onlyFailed=true"
+```
+
+The sink writes to a ClickHouse table that handles updates and deletions. With `delete.handling.mode=rewrite` Debezium adds the `__deleted` field as the string `"true"` or `"false"`, so the column is a string and the read filters on it:
+
+```sql
+-- ClickHouse: landing table, the latest version per order_id wins
+CREATE TABLE raw_cdc.orders
+(
+    order_id UInt64,
+    customer_id UInt64,
+    status LowCardinality(String),
+    amount_eur Decimal(12, 2),
+    updated_at DateTime64(3, 'UTC'),
+    __deleted LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY order_id;
+
+-- Current read: collapses the versions and excludes deleted orders
+SELECT order_id, status, amount_eur
+FROM raw_cdc.orders FINAL
+WHERE __deleted != 'true';
+```
+
+With this chain the latency between the commit on PostgreSQL and visibility in ClickHouse falls from minutes to a few seconds, and the 420 deletions of the example arrive as `d` events that zero out the 63,840 euros of phantom revenue.
+
+## The WAL slot: the risk no sink reports
+
+There is a risk that the Connect dashboards do not show, and it is a side effect of CDC. PostgreSQL does not free the WAL files until every replication slot has read them. If the connector stops, because of a task in `FAILED` or a forgotten pause, the slot stays still and the WAL accumulates on the production database disk.
+
+A calculation with sample numbers: the database generates 6 GB of WAL per hour, has 40 GB of free space on the WAL volume and the connector is left paused over a weekend.
+
+1. WAL accumulated after 8 hours: 6 GB/hour × 8 hours = 48 GB.
+2. Time to fill the free disk: 40 GB ÷ 6 GB/hour = 6.7 hours.
+3. Outcome: the disk fills after about 6.7 hours, before the end of the 8, and PostgreSQL stops.
+
+With `heartbeat.interval.ms=10000` Debezium advances the slot even when the monitored tables are idle, avoiding accumulation on a database with traffic concentrated on other tables. The heartbeat does not solve a connector that is truly stopped, however, which requires an alarm on the size of the lag:
+
+```sql
+-- PostgreSQL: WAL retained by each slot; alarm above 50% of free space
+SELECT slot_name,
+       active,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained_wal
+FROM pg_replication_slots;
+```
+
+## SMT or stream processing: where the transformation ends
+
+When messages must be modified before landing, the choice is between an SMT and an engine such as Kafka Streams or Apache Flink. The criterion is the absence of state. An SMT is fine for synchronous operations on a single message: renaming a field, masking a piece of data, extracting `after`, routing the topic. A join between two topics, a windowed aggregation or the querying of an external service require instead an engine with state.
+
+The typical error is writing custom SMTs that call an HTTP service to enrich every message. At 50 ms per call, a task processes 1,000 ms ÷ 50 ms = 20 messages per second against the 20,000 of a local transformation, and the source database's WAL accumulates as in the previous case. At the opposite extreme, starting a Flink cluster just to remove three sensitive columns wastes nodes and maintenance.
+
+This lesson does not cover mTLS authentication with ACLs on the brokers or the sizing of the JVM worker heap.
+
+## Check before activating a connector in production
+
+1. Are the three internal Connect topics compacted and replicated at least three times?
+
+<details>
+<summary>Show answer</summary>
+
+They must have `cleanup.policy=compact` and a `replication.factor` of at least 3, because they contain configurations, offsets and task state. Losing them is equivalent to losing the memory of the cluster.
+
+</details>
+
+2. The database generates 3 GB of WAL per hour and has 30 GB free: after how many hours of a stopped connector does the disk fill up?
+
+<details>
+<summary>Show answer</summary>
+
+30 GB ÷ 3 GB/hour = 10 hours. The alarm on slot lag must fire much earlier, for example when the retained WAL exceeds 50% of free space, that is, 15 GB after 5 hours.
+
+</details>
+
+3. A record with `weight_kg: "N/A"` arrives at a sink with `errors.tolerance=none`. What happens, and what happens with `all` and DLQ?
+
+<details>
+<summary>Show answer</summary>
+
+With `none` the task goes to `FAILED` and stops writing, blocking the valid records that follow too. With `all` and DLQ the record ends up in the quarantine topic with the error in the headers and the task continues.
+
+</details>
+
+4. A transformation must enrich every event with the customer name read from an external service. SMT or Kafka Streams?
+
+<details>
+<summary>Show answer</summary>
+
+Kafka Streams or Flink, keeping the customer name in a local table. An SMT with a 50 ms network call would limit the task to 20 messages per second.
+
+</details>

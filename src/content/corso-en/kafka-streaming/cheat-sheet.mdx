@@ -1,0 +1,203 @@
+---
+enSlug: cheat-sheet-kafka-and-stream-processing
+translationReviewed: true
+title: "Cheat sheet: Kafka and stream processing"
+description: "Map of the Kafka module and pre-release checklist: configuration profile for topic, producer and consumer, diagnostic commands, lag calculation in seconds and the choice between at-least-once and transactions."
+module: "Module 11: Kafka and event streaming"
+order: 8
+category: Operational summary
+headerImage: /course-headers/kafka-streaming-cheat-sheet-ginnytech-ad.webp
+headerImageAlt: "Cheat sheet: Kafka and stream processing - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: 30 min
+prerequisites:
+  - kafka-streaming/kafka-ops
+learningObjectives:
+  - Apply the pre-release checklist to topic, producer, consumer and metrics before a go-live
+  - Compute a consumer's delay in seconds and the time to clear the backlog by comparing production and consumption speed
+  - Choose between at-least-once with deduplication and exactly-once transactions based on the destination of the data
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A team releases the recurring subscriptions pipeline, `subscriptions.events.v1`, on a Friday afternoon, forgetting three parameters. The topic is born from auto-creation with one partition and `replication.factor=1`, the producer does not have idempotence enabled and the destination table has no queue for malformed messages. On Saturday, after a brief network problem, 800 events turn out lost, 2,300 duplicated by the effect of retries, and a single corrupted message blocks the consumer for twelve hours. It is a constructed scenario with sample numbers. None of the three failures is bad luck: they are three items of a checklist that nobody went through.
+
+## Three parameters forgotten on Friday
+
+The first error is in the broker. With `auto.create.topics.enable=true` a topic can be born from a wrong name or from a test application, with development values: one partition, no additional replica and `min.insync.replicas=1`. When the only broker hosting it restarts, the 800 events not yet written to disk are lost.
+
+The second error is in the producer. Without `enable.idempotence=true`, a timeout triggers a retry, but the broker may have already written the message: that is how 2,300 duplicates are born. The third is in the sink, where a table built without error handling stops on the corrupted offset and no longer advances.
+
+> **Key idea:** a Kafka pipeline is ready for production when four levels (broker and topic, producer, consumer or sink, monitoring) together respect a reference configuration, and a single missing item is enough to turn a network incident into a data loss.
+
+This lesson is an operational index. It gathers in one place the parameters and commands that the other lessons of the module explain at length, and says where to return for the deep dive on each.
+
+## Module map and which lesson to open for each problem
+
+The module follows the path of an event, from the moment it is born until a dashboard shows it. The table associates each symptom with the lesson that explains it.
+
+| Symptom or question | Lesson to open | Concept to recover |
+|---|---|---|
+| Why isn't a queue enough? | *Introduction to streaming with Kafka* | Append-only log, offset, consumer group |
+| Messages confirmed and then gone | *Kafka architecture: replication and delivery guarantees* | RF triad, `min.insync.replicas`, `acks` |
+| Duplicates, rebalances, commits | *Producers, consumers and serialization* | Idempotence, manual commit |
+| Schema changed and consumers broken | *Schema Registry and event governance* | Compatibility and schema versions |
+| Synchronizing a database | *Kafka Connect: source, sink, Debezium CDC and Schema Registry* | CDC on WAL, SMT, Dead Letter Queue |
+| Lag, disk, under-replicated partitions | *Kafka in production: monitoring and operations* and *Kafka Streams: processing events with Java* | Metrics and escalation thresholds |
+| Building it all together | *Project: end-to-end Kafka pipeline* | Co-partitioning, join, idempotent sink |
+
+```mermaid
+flowchart LR
+    A["Event is born (producer)"] --> B["Topic (RF=3, ISR=2)"]
+    B --> C["Consumer or Connect (commit after the write)"]
+    C --> D["Idempotent destination (event_id)"]
+    C -.->|"malformed message"| E["Dead Letter Queue"]
+    B --> F["Metrics and alarms"]
+    C --> F
+```
+
+The diagram also shows where the checks go. Each arrow is a point where a forgotten parameter can make an event be lost or duplicated, and for this reason the checklist that follows is organized by level and not by tool.
+
+## Reference configuration profile
+
+The following checklist applies to clusters with at least three brokers and flows feeding analytics or critical applications. Each row is a value to demand in code review, and each has a lesson that justifies it.
+
+| Level | Parameter | Reference value |
+|---|---|---|
+| Broker | `auto.create.topics.enable` | `false` |
+| Broker | `unclean.leader.election.enable` | `false` |
+| Topic | `replication.factor` and `min.insync.replicas` | 3 and 2 |
+| Topic | `retention.ms` | at least 604800000 (7 days), or `cleanup.policy=compact` for state |
+| Producer | `acks` and `enable.idempotence` | `all` and `true` |
+| Producer | `compression.type`, `linger.ms` | `zstd`, 20 |
+| Consumer | `enable.auto.commit` | `false`, commit after persistence |
+| Schema | compatibility | `BACKWARD_TRANSITIVE` with `default` on new fields |
+
+The topic is created with versioned code or script, never by hand and never by auto-creation. The following command applies the profile and then verifies that every partition really has three in-sync replicas, because a successful creation does not guarantee that the replicas are aligned:
+
+```bash
+# Production topic with the reference profile (RF=3, ISR=2, 7 days)
+kafka-topics.sh --bootstrap-server kafka-1:9092 --create \
+  --topic subscriptions.events.v1 --partitions 12 --replication-factor 3 \
+  --config min.insync.replicas=2 --config retention.ms=604800000 \
+  --config compression.type=producer
+
+# Check: every partition must list three replicas in Isr
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic subscriptions.events.v1
+```
+
+The application consumer applies the same discipline on the read side. The commit happens only after the data has been written to the destination, so a crash produces a reprocessing and not a loss:
+
+```python
+# Consumer with manual commit after the write (at-least-once)
+from confluent_kafka import Consumer
+
+consumer = Consumer({
+    "bootstrap.servers": "kafka-1:9092",
+    "group.id": "cg-subscriptions-sink-prod",
+    "enable.auto.commit": False,       # we decide the commit
+    "auto.offset.reset": "earliest",
+})
+consumer.subscribe(["subscriptions.events.v1"])
+
+while True:
+    msg = consumer.poll(1.0)
+    if msg is None or msg.error():
+        continue
+    write_to_destination(msg.key(), msg.value())     # idempotent on event_id
+    consumer.commit(message=msg, asynchronous=False) # only after the write
+```
+
+## Quick diagnosis with cluster commands
+
+Before changing any configuration it is worth looking at the real state of the cluster, because many data loss reports are really a lagging consumer or a replica outside the ISR. When something goes wrong, three commands answer almost all the first questions. The first shows a group's lag, the second the partitions that have lost a replica and the third those without a leader.
+
+```bash
+# Lag per partition of a group: LAG column = LOG-END-OFFSET - CURRENT-OFFSET
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 \
+  --describe --group cg-subscriptions-sink-prod
+
+# Under-replicated partitions: in healthy conditions it prints nothing
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --under-replicated-partitions
+
+# Partitions without a leader: every row is a P1 incident
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --unavailable-partitions
+```
+
+The lag indicates how much work has accumulated, under-replicated partitions indicate a durability risk and those without a leader indicate an impossible write: three different problems with different urgencies. For a replay, the group is stopped and only it is moved back, with `--reset-offsets --to-datetime` followed by the `--execute` option. The `--dry-run` option first shows where the offsets would land, and is the good habit before every reset.
+
+## From the number of queued events to seconds of delay
+
+The lag in events says little without the production speed. A backlog of 90,000 events is a serious problem on a 50-events-per-second flow and irrelevant on a 5,000 one. The delay is read in seconds, and the alarm threshold is set on that value.
+
+The calculation is done with sample numbers, step by step.
+
+Sample numbers: the topic receives 1,000 events per second, the group has a backlog of 90,000 events and the consumer processes 1,500 events per second. The `P2` alarm threshold is 120 seconds.
+
+The delay in seconds is 90,000 events ÷ 1,000 events/s = 90 seconds, below the threshold of 120. The net clearing speed is the difference between consumption and production, 1,500 − 1,000 = 500 events/s, so the time to zero the backlog is 90,000 ÷ 500 = 180 seconds, that is, 3 minutes. If the consumer slowed to 900 events/s, the net speed would become 900 − 1,000 = −100 events/s: the backlog would grow by 100 events per second and would never be cleared.
+
+This last case is the one to recognize: a consumer slower than the producer does not recover, and the alarm must fire on the trend as well as on the value. The escalation thresholds of the checklist are: `OfflinePartitionsCount > 0` as an immediate `P1`, `UnderReplicatedPartitions > 0` for more than 3 minutes as `P1`, delay above 120 seconds as `P2` and disk above 75% as `P2`. On a 2 TB broker 75% corresponds to 1.5 TB used.
+
+It should be noted that the delay in seconds depends on the production rate and not on the consumer's capacity: if production doubles to 2,000 events/s, the same backlog of 90,000 events is worth only 45 seconds of delay, while clearing slows because the net speed falls to 1,500 − 2,000 = −500 events/s. For this reason delay, trend and the ratio between the two speeds are monitored together, and not a single number.
+
+## Three configurations to block in review
+
+### Topic with auto-creation enabled
+
+The symptom is a topic with a name almost equal to the right one (`orders.cretead.v1`), one partition and no replica. It happens because a typo in the code is enough to create it, and nobody notices until the broker restarts. The fix is to disable `auto.create.topics.enable` and create topics only from versioned code.
+
+### Consumer without error handling
+
+The symptom is a consumer stuck on the same offset for hours. The default setting leaves two choices, both wrong: repeating the processing of the broken message forever, or discarding it without leaving a trace. The solution is a Dead Letter Queue, which in connectors is `errors.tolerance=all` with a quarantine topic and in ClickHouse's Kafka engine is `kafka_handle_error_mode = 'stream'` with a table for the errors.
+
+### Destination without a deduplication key
+
+The symptom shows up at the first replay: after a two-day `--reset-offsets`, the counts double. The final table keeps neither an `event_id` nor the `_partition` and `_offset` coordinates, and so cannot recognize messages already written. It is fixed by carrying the event identifier all the way to the destination and using an engine or a query that deduplicates on it.
+
+## At-least-once with deduplication or exactly-once transactions
+
+To obtain exact counts there are two paths. The first is *at-least-once* delivery, with an idempotent producer and commit after the write, combined with deduplication on `event_id` in the destination. The second is Kafka transactions (`exactly_once_v2` with `isolation.level=read_committed`).
+
+The criterion is clear-cut. For pipelines to data warehouses and data lakes you use at-least-once with deduplication, because a unique identifier in the payload makes a repeated insert equivalent to a single one on read. Transactions are reserved for topologies internal to Kafka, where a Kafka Streams or Flink application reads from one topic and writes to another. Coordinating a transaction between Kafka and an external system such as ClickHouse or S3 slows commits and introduces hanging transactions, without giving what deduplication offers at minimal cost.
+
+In local development with a single broker, remember to lower `replication.factor`, `min.insync.replicas` and `offsets.topic.replication.factor` to 1, otherwise the creation of the internal topics fails for lack of brokers.
+
+## Check before signing the release
+
+1. A topic has RF=3 and `min.insync.replicas=3` with `acks=all`. Why is it a configuration to reject?
+
+<details>
+<summary>Show answer</summary>
+
+A single broker stopped for maintenance brings the ISR to 2 and all producers receive `NotEnoughReplicasException`. The correct value is `min.insync.replicas=2`.
+
+</details>
+
+2. The topic receives 2,000 messages per second, the group has a backlog of 150,000 messages and the consumer processes 2,500 per second. How much delay do you have in seconds and how long until it is cleared?
+
+<details>
+<summary>Show answer</summary>
+
+Delay: 150,000 ÷ 2,000 = 75 seconds. Net speed: 2,500 − 2,000 = 500 messages/s, so 150,000 ÷ 500 = 300 seconds, that is, 5 minutes.
+
+</details>
+
+3. After a six-hour offset reset the counts turn out inflated. Which piece of the checklist is missing?
+
+<details>
+<summary>Show answer</summary>
+
+Deduplication in the destination: there is no `event_id` (or `_partition` and `_offset`) with an engine or a query that collapses the duplicates. The at-least-once consumer re-reads part of the messages by construction.
+
+</details>
+
+4. For a job that reads from Kafka and writes to another Kafka topic, do you use at-least-once with dedup or transactions?
+
+<details>
+<summary>Show answer</summary>
+
+Transactions (`exactly_once_v2`), because reading and writing both happen inside Kafka and the coordination is native. At-least-once with dedup is used for external destinations.
+
+</details>

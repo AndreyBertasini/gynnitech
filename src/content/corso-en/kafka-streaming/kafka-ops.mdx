@@ -1,0 +1,237 @@
+---
+enSlug: kafka-in-production-monitoring-and-operations
+translationReviewed: true
+title: "Kafka in production: monitoring and operations"
+description: >-
+  Size broker RAM and page cache, set alarm thresholds on JMX vital signs, measure consumer lag in seconds and plan retention, Tiered Storage and replication with MirrorMaker 2.
+module: "Module 11: Kafka and event streaming"
+order: 7
+category: Technical
+headerImage: /course-headers/kafka-streaming-kafka-ops-ginnytech-ad.webp
+headerImageAlt: >-
+  Kafka Operations - official lesson image on GinnyTech
+difficulty: advanced
+duration: 40 min
+prerequisites:
+  - kafka-streaming/kafka-operations
+learningObjectives:
+  - Compute how many minutes of traffic fit into a broker's page cache and how much they change with a reduced heap and zstd compression
+  - Set escalation thresholds on under-replicated partitions, offline partitions, active controllers and lag expressed in seconds
+  - Choose between local retention, Tiered Storage and MirrorMaker 2 replication based on volume, replay window and rebuild cost
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+## Fifty-six gigabytes of heap and a backfill at 10:30
+
+Consider a constructed scenario with sample numbers. A Kafka cluster has three brokers with 64 GB of RAM each and receives a constant flow of 80 MB/s. An administrator convinced that Java needs as much memory as possible sets `-Xms56g -Xmx56g` and leaves 8 GB to the operating system. For months nobody notices anything, because as long as all consumers read in real time the data just written is still in memory.
+
+At 10:30 the analytics team launches a backfill that re-reads the last 48 hours of the main topic. The old segments are no longer in the page cache, so every read goes to the physical disk and I/O utilization rises to 100%. The producers' writes, which share the same disks, slow down. Under pressure the 56 GB JVM starts a garbage collection pause of 14 seconds: in those 14 seconds the broker does not answer heartbeats, drops out of the ISR of all the partitions it leads and the leaders bounce from node to node. The cluster stays unstable for forty minutes.
+
+The hardware was sufficient and the failure was born from a configuration choice. The point of view here is that of whoever runs the cluster: broker memory, the signals that warn before an incident, lag measured in time and strategies for keeping and replicating data. The part dedicated to stream processing applications is in the previous lesson on Kafka Streams.
+
+## Why Kafka lives in the page cache and not in the heap
+
+A Kafka broker does not keep messages in Java structures. It writes each partition as a sequence of segment files, and leaves to the Linux kernel the task of keeping recently used blocks in RAM, the page cache. When a consumer reads, the broker asks the kernel to move the bytes from the cache directly to the network card with the `sendfile()` call, without copying them into user space and therefore without going through the heap.
+
+> **Key idea:** a Kafka broker's RAM yields more to the operating system than to the JVM, because every gigabyte left to the page cache lets a lagging consumer read from memory instead of from disk.
+
+The operational reasoning follows from this architecture. The heap serves only metadata, request buffers and control objects, and 6-8 GB are enough even on 128 GB machines. A larger heap accelerates nothing and lengthens garbage collector pauses, while every gigabyte taken from the kernel shortens the time window that lagging consumers can read from RAM.
+
+```mermaid
+flowchart LR
+    P["Producer"] --> B["Broker: append write to the segment"]
+    B --> C["Linux kernel page cache"]
+    C --> D["Disk (asynchronous flush)"]
+    C -- "sendfile, no copy into the heap" --> N["Network card"]
+    N --> K["Real-time consumer"]
+    D -- "cache miss: physical read" --> N2["Backfill consumer"]
+    H["JVM heap: 6-8 GB of metadata"] -.-> B
+```
+
+The diagram shows two paths to the consumer. The one that goes through the cache costs a few microseconds per block, the one that goes down to disk costs a physical access and competes with the producers' writes.
+
+## How much history fits in the page cache: the calculation
+
+The practical question is for how many minutes a consumer can lag and still read from RAM. The answer is obtained by dividing the available memory by the write rate. Take sample numbers: each broker receives 80 MB/s of uncompressed data.
+
+In the wrong configuration the kernel has about 6 GB of effective cache, because of the 8 GB left free a part is needed by the operating system itself. Convert 6 GB to 6,144 MB and divide: 6,144 MB / 80 MB/s = 77 seconds. A consumer that lags by more than a minute and a half reads from disk.
+
+With the heap at 6 GB, 58 GB remain free for the cache, that is, 59,392 MB. The calculation becomes 59,392 MB / 80 MB/s = 742 seconds, about 12 minutes. If producers compress with `zstd` and the topic uses `compression.type=producer`, the broker stores the compressed bytes without recompressing them. With a compression ratio of 3 to 1, the effective flow becomes 80 / 3 ≈ 26.7 MB/s and the window grows to 59,392 / 26.7 ≈ 2,227 seconds, that is, about 37 minutes.
+
+The move from 77 seconds to 37 minutes is a factor of about 29, obtained without buying hardware. The 3 to 1 ratio is a plausible order of magnitude for repetitive JSON, but it must be measured on your traffic, because already compressed data such as images or encrypted payloads gain almost nothing.
+
+## Broker configuration and check commands
+
+The first configuration concerns memory and the operating system. With the following block you set a fixed 6 GB heap with the G1 collector, lower the kernel's tendency to use swap and raise the limits on files and mapped areas, which grow with the number of open segments.
+
+```bash
+# Broker startup: reduced heap, the rest of the RAM stays with the page cache
+export KAFKA_HEAP_OPTS="-Xms6g -Xmx6g"
+export KAFKA_JVM_PERFORMANCE_OPTS="-XX:+UseG1GC -XX:MaxGCPauseMillis=20"
+
+# Linux kernel parameters (to be made persistent in /etc/sysctl.d)
+sudo sysctl -w vm.swappiness=1
+sudo sysctl -w vm.max_map_count=262144
+ulimit -n 100000   # open files: one descriptor per segment and per connection
+
+# Topic codec: keeps the producer's batches without recompressing them
+kafka-configs.sh --bootstrap-server kafka-1:9092 --alter \
+  --entity-type topics --entity-name orders.created.v1 \
+  --add-config compression.type=producer
+```
+
+The second group of commands serves the daily check. The two options of `kafka-topics.sh` return an empty list when the cluster is healthy, so they lend themselves to being run by a verification script or a scheduled job.
+
+```bash
+# Empty list = healthy cluster. Any row is a problem to investigate.
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --under-replicated-partitions
+kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --unavailable-partitions
+
+# State of a consumer group: LAG is in messages, not in time
+kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 \
+  --describe --group cg-billing
+```
+
+A topic with `compression.type=gzip` while producers send `zstd` instead forces the broker to decompress and recompress every batch. The CPU rises, the zero-copy path is lost and the cache advantage calculated above disappears.
+
+## Broker vital signs and alarm thresholds
+
+Monitoring a cluster rests on a few JMX indicators, each with a precise expected value. Each indicator answers a different question about the cluster's health, and none of the four substitutes for the others.
+
+| JMX metric | Healthy value | Meaning if abnormal | Action |
+| --- | --- | --- | --- |
+| `OfflinePartitionsCount` | 0 | A partition has no leader: it can be neither read nor written | Immediate alarm |
+| `ActiveControllerCount` (sum over the cluster) | 1 | 0 = cluster without controller, greater than 1 = duplicate controller | Immediate alarm |
+| `UnderReplicatedPartitions` | 0 | A follower is not keeping up or a broker is down | Alarm after 3 minutes |
+| `RequestHandlerAvgIdlePercent` | above 30% | Below 30% the request threads are saturated | Warning, then scale |
+
+Time thresholds matter as much as values. A partition can be under-replicated for a few seconds during a planned restart, so an instant alarm produces noise, while a tolerance time of 3 minutes separates normal restarts from failures. For offline partitions and for the controller there is no reason to wait. The following rules are written for Prometheus with the JMX exporter.
+
+```yaml
+# Prometheus alert rules for the Kafka cluster's vital signs
+groups:
+  - name: kafka-broker-vitals
+    rules:
+      - alert: KafkaOfflinePartitions
+        expr: sum(kafka_controller_kafkacontroller_offlinepartitionscount) > 0
+        for: 0m
+        labels: {severity: page}
+      - alert: KafkaControllerCount
+        expr: sum(kafka_controller_kafkacontroller_activecontrollercount) != 1
+        for: 1m
+        labels: {severity: page}
+      - alert: KafkaUnderReplicated
+        expr: sum(kafka_server_replicamanager_underreplicatedpartitions) > 0
+        for: 3m
+        labels: {severity: page}
+      - alert: KafkaDiskAlmostFull
+        expr: (1 - node_filesystem_avail_bytes{mountpoint="/data"} / node_filesystem_size_bytes{mountpoint="/data"}) > 0.75
+        for: 10m
+        labels: {severity: warn}
+```
+
+## Consumer lag in seconds, not in messages
+
+The lag reported by `kafka-consumer-groups.sh` is a number of messages, and a number of messages without the production rate does not say how serious the delay is. Take two topics. The first receives 50,000 messages per second and has a lag of 10,000 messages: 10,000 / 50,000 = 0.2 seconds, an irrelevant delay. The second receives 2 messages per second and has the same lag: 10,000 / 2 = 5,000 seconds, about 1.4 hours of backlog.
+
+The worst case concerns low-frequency topics. The topic `invoices.issued.v1` produces 20 invoices a minute and the invoicing consumer gets stuck after a release at 09:00. With a static threshold of 100,000 messages, the lag reaches it after 100,000 / 20 = 5,000 minutes, that is, 83.3 hours, almost three and a half days. For all that time invoicing is stopped and the monitoring stays green. With a threshold expressed in time, for example 120 seconds, the alarm fires after 2 minutes, when the lag is a mere 40 messages: 40 / 20 per minute = 2 minutes = 120 seconds.
+
+The lag in seconds is computed in two ways. The first divides the lag by the production rate, and is an estimate. The second, more reliable, reads the timestamp of the last message committed by the group and subtracts it from the current time. The following Python script implements the second method with the `confluent-kafka` library.
+
+```python
+# Time lag in seconds: current time minus timestamp of the last committed message
+import time
+from confluent_kafka import Consumer, TopicPartition
+
+def time_lag_seconds(bootstrap: str, group: str, topic: str, partition: int) -> float:
+    c = Consumer({"bootstrap.servers": bootstrap, "group.id": group,
+                  "enable.auto.commit": False})
+    tp = TopicPartition(topic, partition)
+    committed = c.committed([tp], timeout=10)[0].offset
+    low, high = c.get_watermark_offsets(tp, timeout=10)
+    if committed < 0 or committed >= high:
+        c.close()
+        return 0.0          # no message waiting on this partition
+    # Reads the message just before the committed offset to get its timestamp
+    c.assign([TopicPartition(topic, partition, max(committed - 1, low))])
+    msg = c.poll(5.0)
+    c.close()
+    if msg is None or msg.error():
+        return float("nan")
+    _, ts_ms = msg.timestamp()
+    return time.time() - ts_ms / 1000.0
+```
+
+The script uses a consumer with `enable.auto.commit` disabled and a group with the same name as the one monitored only to read the offsets: it must never call `commit()`, otherwise it would alter the group it is observing.
+
+## Retention, Tiered Storage and replication with MirrorMaker 2
+
+Retention decides how much history stays in the cluster, and the cost depends on where you keep it. Take again the compressed flow of 26.7 MB/s per broker. In one day it writes 26.7 MB/s × 86,400 s ≈ 2,307,000 MB, that is, about 2.3 TB. With 30 days of retention on local disks about 69 TB are needed per broker, and the CPU stays at 10% use: you pay for whole brokers to host disks.
+
+Tiered Storage, introduced with KIP-405, separates the two roles. Local disks keep only the hot segments, for example the last 12 hours, that is, 26.7 MB/s × 43,200 s ≈ 1,153,000 MB, about 1.15 TB. Older segments move to an object storage such as S3, and consumers doing a long replay read them from there, with higher latency but a much lower cost per gigabyte. It pays off when history is needed for audit and weekly reprocessing, whereas with a short retention of 3-7 days and a few terabytes per node local disks remain the simplest choice.
+
+For disaster recovery between regions or data centers MirrorMaker 2 is used, which replicates topics and configurations and, with `emit.checkpoints.enabled=true`, also writes the checkpoints that translate consumer group offsets from one cluster to the other. Failover therefore does not start from zero: the group resumes on the secondary cluster near the point where it had arrived. Near, because replication is asynchronous and the translated offsets can lag by a few seconds, so downstream consumers must tolerate some messages re-read, and it must be tested at least once a quarter with a real test.
+
+## Three errors that bring a cluster to its knees
+
+### A heap too large that takes RAM from the page cache
+
+The symptom is a backfill that sends I/O to 100% and garbage collection pauses of tens of seconds with brokers expelled from the ISR. It happens because it seems logical to give more memory to the most important process on the machine. It is fixed with a 6-8 GB heap, `vm.swappiness=1` and the rest of the RAM free for the kernel, then verifying in the cache window computed above that a typical backfill stays in memory.
+
+### Topic codec different from the producer's
+
+The symptom is a high broker CPU without a traffic increase, and a zero-copy path that disappears. It happens because `compression.type=gzip` on the topic looks like a conservative choice and instead forces the broker to decompress every batch and recompress it. It is fixed with `compression.type=producer` and a single codec chosen in the clients, such as `zstd` or `lz4`.
+
+### Alarm on lag in messages
+
+The symptom is a consumer stopped for hours or days on a low-frequency topic without any warning. It happens because a single threshold in messages looks uniform, but treats 20 messages a minute and 50,000 a second in the same way. It is fixed with a threshold in seconds for every critical group, computed with the timestamp of the last committed message, as in the Python script above.
+
+## Operational check of the cluster
+
+1. A 64 GB broker receives 80 MB/s and has a 6 GB heap. For how many minutes does a lagging consumer still read from the page cache?
+
+<details>
+<summary>Show answer</summary>
+
+About 58 GB remain for the cache, that is, 59,392 MB. Dividing by 80 MB/s gives 742 seconds, a little over 12 minutes. With 3 to 1 compression the flow falls to about 26.7 MB/s and the window rises to about 37 minutes.
+
+</details>
+
+2. A topic receives 2 messages per second and the lag is 10,000 messages. How far behind is the consumer in hours?
+
+<details>
+<summary>Show answer</summary>
+
+10,000 / 2 = 5,000 seconds, about 1.4 hours. The same lag on a 50,000-messages-per-second topic would be worth 0.2 seconds, which is why the alarm must be expressed in time.
+
+</details>
+
+3. What value must the sum of `ActiveControllerCount` over the cluster have, and what do 0 and 2 indicate?
+
+<details>
+<summary>Show answer</summary>
+
+It must be exactly 1. With 0 the cluster has no controller managing leaders and metadata, with 2 there are two controllers contending for decisions, a split-brain condition. In both cases the alarm is immediate.
+
+</details>
+
+4. Why does `UnderReplicatedPartitions > 0` have a 3-minute tolerance while `OfflinePartitionsCount > 0` does not?
+
+<details>
+<summary>Show answer</summary>
+
+During a planned restart a partition can stay under-replicated for a few seconds without losing availability, so an instant alarm would produce only noise. An offline partition instead has no leader, so at that moment nobody can read or write it and the impact is already under way.
+
+</details>
+
+5. With 26.7 MB/s compressed per broker, how much space is needed to keep 30 days on local disks, and why can Tiered Storage pay off?
+
+<details>
+<summary>Show answer</summary>
+
+About 2.3 TB are written in a day, so 30 days require about 69 TB per broker. With Tiered Storage local disks keep only the last 12 hours, about 1.15 TB, and the rest goes to a cheaper object storage, without adding brokers just for space.
+
+</details>
