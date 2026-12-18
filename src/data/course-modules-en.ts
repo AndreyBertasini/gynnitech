@@ -133,4 +133,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Measurement architecture, taxonomy, identity resolution, privacy, data contracts and QA for professional tracking systems.',
   },
+  'panoramica': {
+    title: 'Overview and study method',
+    description:
+      'Turns the course from a catalog into a cognitive system, with study method, technical memory and a plan of professional outputs.',
+    seoTitle: 'Overview and study method | GinnyTech',
+    seoDescription:
+      'GinnyTech introductory module on study method, first principles, reproducibility and learning plan for data work.',
+  },
 };
