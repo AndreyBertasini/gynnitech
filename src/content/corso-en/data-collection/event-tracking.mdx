@@ -1,0 +1,298 @@
+---
+enSlug: event-architecture-from-schema-to-pipeline
+translationReviewed: true
+title: "Event architecture: from schema to pipeline"
+description: >-
+  Design an event schema with envelope, context and properties, an idempotency key and a bridge between anonymous and authenticated identity, and measure the gap between the warehouse and the accounting database.
+module: "Module 2: Data collection and tracking systems"
+order: 2
+category: Technical
+headerImage: /course-headers/data-collection-event-tracking-ginnytech-ad.webp
+headerImageAlt: "Event architecture: from schema to pipeline - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "35 min"
+learningObjectives:
+  - Define name, trigger, semantic and context properties and idempotency key for each event
+  - Link the anonymous and authenticated journey without losing or duplicating pre-login sessions
+  - Calculate the gap between order_completed events in the warehouse and orders in the accounting database before and after deduplication on event_id
+prerequisites:
+  - data-collection/framework
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A European SaaS company with 40,000 active users decides to centralize the tracking of product actions and estimates two weeks of work (reconstructed case, with example numbers). After three months the catalog has 47 different names for the same purchase, some fields change type from string to number mid-month and the warehouse bill has tripled because of retransmissions that are not deduplicated.
+
+The flaw is not in the collection tool, nor in the browser. Events were treated as improvised application logs, when in reality they are contracts between whoever emits the data and whoever queries it months later, often without knowing each other.
+
+> **Key idea:** an event is reliable only if it is born with a unique identifier from the origin, separates envelope, context and business properties, and keeps the pairing between anonymous identity and authenticated identity.
+
+## Forty-seven names for the same purchase
+
+The reconstructed case involves three product teams that release every week on web, iOS app and Android app. The web team calls the payment event `checkout_success` and passes the price in euros with two decimals. The iOS team calls it `PurchaseCompleted` and sends the value in whole cents. The backend emits `order_paid` on every attempt to charge the card, even when the bank rejects it.
+
+When the mobile connection drops in a tunnel, the phone's SDK retries sending four times without any unique identifier. In a week of promotional campaign the accounting database records 18,400 real orders, while the events table in the warehouse counts 24,120. On top of this come 1,900 orphaned sessions, because the anonymous identifier assigned before login was never rejoined to the identifier of the authenticated user.
+
+None of these anomalies depends on a fault. They are the normal consequence of three choices not made: not separating what describes the fact from what describes the environment, not giving every event a key that survives retries, not keeping together the two identities of the same subject. The rest of the lesson builds a contract that solves them one by one, and then checks it with numbers.
+
+## Anatomy of an event: envelope, context and properties
+
+A well-designed payload divides into three levels with different responsibilities. The **envelope** (`envelope`) contains the metadata that exists on every event in the system and never changes meaning: `event_id`, `event_name`, `occurred_at`, `received_at`, `schema_version`, `anonymous_id` and `user_id`. The **context** (`context`) describes the technical environment in which the action took place: app version, operating system, page URL, UTM parameters. The **properties** (`properties`) carry only the attributes of the business fact, for example the order amount or the code of the subscribed plan.
+
+The separation serves whoever queries. A funnel query uses only the envelope. An attribution analysis adds the context. A revenue model reads the properties. If everything is mixed in a flat JSON string, every analyst has to rediscover which fields are stable and which are not.
+
+This is a complete `order_completed` event, in the form the collector receives it:
+
+```json
+{
+  "event_id": "018f1a00-0000-7000-8000-000000000003",
+  "event_name": "order_completed",
+  "occurred_at": "2026-10-12T10:14:05.500Z",
+  "anonymous_id": "anon_991",
+  "user_id": "usr_442",
+  "schema_version": 1,
+  "context": {
+    "app_version": "4.12.0",
+    "platform": "ios",
+    "page_path": "/confirmation"
+  },
+  "properties": {
+    "order_id": "ord_20261012_7781",
+    "amount_cents": 12050,
+    "currency": "EUR"
+  }
+}
+```
+
+Note that `received_at` doesn't appear: the server assigns it at the moment of arrival, because the device's clock can be off by minutes and is never a reliable source for ordering. The amount is an integer in cents with a separate currency, not a string like `"120.50 EUR"`: a stable numeric type avoids fragile casts downstream.
+
+| Level | Who writes it | Example fields | What happens if it changes |
+|---|---|---|---|
+| Envelope | SDK or emitting service | `event_id`, `occurred_at`, `anonymous_id` | Deduplication and funnels break |
+| Context | SDK automatically | `app_version`, `platform`, `page_path` | Comparison between versions is lost |
+| Properties | Product code | `order_id`, `amount_cents` | Business metrics break |
+
+The name follows the form `object_action` with the verb in the past tense, in `snake_case`: `order_completed`, `subscription_started`, `checkout_viewed`. The past tense is a choice of meaning, not of style: the event certifies a fact that has already happened and been confirmed, not an attempt.
+
+## The bridge between anonymous identity and authenticated user
+
+A visitor explores the catalog, adds a product to the cart and logs in only at payment time. For the entire earlier journey there is only a device or cookie identifier. If the system stores a single `user` column and overwrites it at login, the visitor becomes two people: one who browsed without ever buying, one who bought without ever browsing.
+
+The solution is to keep two separate columns. `anonymous_id` travels on every event, always. `user_id` stays null until authentication succeeds. At login an explicit event, `user_authenticated`, is emitted, carrying both identifiers and acting as the link. The warehouse derives from those events a map `anonymous_id → user_id` and uses it to attribute retroactively the pages viewed before login.
+
+```mermaid
+sequenceDiagram
+    participant B as "Browser (anon_991)"
+    participant C as "Collector"
+    participant W as "Warehouse"
+    B->>C: "checkout_viewed (user_id null)"
+    B->>C: "user_authenticated (anon_991 + usr_442)"
+    B->>C: "order_completed (anon_991 + usr_442)"
+    C->>W: "Validated events with event_id"
+    W->>W: "Identity map: anon_991 becomes usr_442"
+    W->>W: "Single funnel for usr_442"
+```
+
+The link has a practical consequence worth knowing. The same device shared by two people produces two mappings for the same `anonymous_id`. A good rule is to use the last observed link and keep the history of links in a separate table, so you can recalculate attribution if the rule changes.
+
+## Idempotency, network delays and event order
+
+The mobile network guarantees at most *at-least-once* delivery: if the phone doesn't receive the confirmation, it retries, and the server can receive the same message several times. The only way to tell a retry from a second purchase is a key generated at the origin, at the moment the fact happens. This is the idempotency key, and it coincides with `event_id`.
+
+The client accumulates events in a local queue and ships them in batches, with retries at growing intervals. Here is an essential JavaScript version:
+
+```javascript
+// Local queue with event_id generated at the event's birth, not at sending
+const QUEUE_KEY = "evt_queue_v1";
+
+function track(name, properties = {}) {
+  const event = {
+    event_id: crypto.randomUUID(),            // idempotency key
+    event_name: name,
+    occurred_at: new Date().toISOString(),    // device clock
+    anonymous_id: getAnonymousId(),
+    user_id: getUserId(),                     // null before login
+    schema_version: 1,
+    properties,
+  };
+  const queue = JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
+  queue.push(event);
+  localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
+  flush();
+}
+
+async function flush(attempt = 0) {
+  const queue = JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
+  if (queue.length === 0) return;
+  const batch = queue.slice(0, 20);
+  try {
+    const res = await fetch("https://collect.example.com/v1/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sent_at: new Date().toISOString(), events: batch }),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue.slice(batch.length)));
+  } catch (e) {
+    // Exponential backoff: 1 s, 2 s, 4 s ... up to 60 s; the same event_ids will be retransmitted
+    const delay = Math.min(60000, 1000 * 2 ** attempt);
+    setTimeout(() => flush(attempt + 1), delay);
+  }
+}
+```
+
+The `sent_at` field lets the server correct the device clock: the difference between `sent_at` and the arrival time measures the skew, and is applied to `occurred_at`. This way even a phone with the time wrong by three minutes places the event in the right window.
+
+The numerical worked example shows how much it costs not to have the key. In the campaign week the accounting database contains 18,400 orders, with an average value of 120.50 euros.
+
+1. The raw table contains 24,120 `order_completed` events, against 18,400 real orders.
+2. The excess events are 24,120 − 18,400 = 5,720 events.
+3. The percentage deviation is 5,720 / 18,400 = 31.1% above the real figure.
+4. The revenue attributed by the warehouse is 24,120 × 120.50 euros = 2,906,460 euros.
+5. The real revenue is 18,400 × 120.50 euros = 2,217,200 euros.
+6. The phantom revenue is 2,906,460 − 2,217,200 = 689,260 euros, equal to 31.1% of the real figure.
+
+After deduplication on `event_id` the events return to 18,400 and the gap drops to zero. Marketing, which had attributed 689,260 euros of revenue to campaigns that hadn't generated it, was adjusting the budget on data inflated by almost a third.
+
+The same network delay explains the second problem. A purchase made at 10:14:05.5 and received at 10:48:11 arrives 2,045 seconds, about 34 minutes, late. If the time window is calculated on `received_at`, the order ends up in the wrong hour. That is why the envelope carries both timestamps and time-based analyses use `occurred_at`, while `received_at` serves to monitor pipeline latency.
+
+## A table with a contract in ClickHouse
+
+The physical schema reflects the contract. The envelope becomes typed columns, the sort key includes `event_id` and the `ReplacingMergeTree` engine removes duplicates with the same key during merges, keeping the row with the latest `received_at`.
+
+```sql
+-- Events table with contract: typed envelope and deduplication on (event_name, occurred_at, event_id)
+CREATE TABLE contract_events
+(
+    event_id UUID,
+    event_name LowCardinality(String),
+    occurred_at DateTime64(3, 'UTC'),
+    received_at DateTime64(3, 'UTC'),
+    anonymous_id String,
+    user_id Nullable(String),
+    schema_version UInt16,
+    amount_cents UInt64,
+    currency FixedString(3),
+    page_path String
+)
+ENGINE = ReplacingMergeTree(received_at)
+PARTITION BY toYYYYMM(occurred_at)
+ORDER BY (event_name, occurred_at, event_id);
+
+-- Pre-login visit, login linking anon_991 to usr_442, purchase sent twice because of a retry
+INSERT INTO contract_events VALUES
+    ('018f1a00-0000-7000-8000-000000000001', 'checkout_viewed', '2026-10-12 10:14:02.100', '2026-10-12 10:14:02.350', 'anon_991', NULL, 1, 12050, 'EUR', '/cart'),
+    ('018f1a00-0000-7000-8000-000000000002', 'user_authenticated', '2026-10-12 10:14:04.000', '2026-10-12 10:14:04.200', 'anon_991', 'usr_442', 1, 0, 'EUR', '/login'),
+    ('018f1a00-0000-7000-8000-000000000003', 'order_completed', '2026-10-12 10:14:05.500', '2026-10-12 10:14:05.900', 'anon_991', 'usr_442', 1, 12050, 'EUR', '/confirmation'),
+    ('018f1a00-0000-7000-8000-000000000003', 'order_completed', '2026-10-12 10:14:05.500', '2026-10-12 10:48:11.000', 'anon_991', 'usr_442', 1, 12050, 'EUR', '/confirmation');
+
+-- Identity map and real count: a single 120.50 euro order linked to the same subject
+WITH identity_map AS (
+    SELECT anonymous_id, anyLast(user_id) AS resolved_user
+    FROM contract_events FINAL
+    WHERE user_id IS NOT NULL
+    GROUP BY anonymous_id
+)
+SELECT
+    coalesce(e.user_id, m.resolved_user, e.anonymous_id) AS final_identity,
+    countIf(e.event_name = 'checkout_viewed') AS cart_views,
+    countIf(e.event_name = 'order_completed') AS confirmed_orders,
+    sumIf(e.amount_cents, e.event_name = 'order_completed') / 100.0 AS revenue_eur
+FROM contract_events AS e FINAL
+LEFT JOIN identity_map AS m USING (anonymous_id)
+GROUP BY final_identity;
+```
+
+The `FINAL` modifier forces deduplication at read time, even if background merges haven't happened yet. On very large tables it has a cost, so in production it is used on limited time windows or a table that is already deduplicated is materialized. The result on the four example events is a single coherent journey for `usr_442`: one cart view, one confirmed order and 120.50 euros of revenue.
+
+## Client-side or server-side: who emits which event
+
+With a solid schema, what remains is to decide where each event starts from. The criterion is clear-cut. From the client you emit the interface interactions that don't change the state of the company database: scrolling, opening a filter, viewing a banner. From the server you emit everything that certifies an economic transaction, a contract change or an authentication.
+
+The reason is physical. A purchase tracked only from the thank-you page loses between 10% and 25% of volume because of ad blockers, tab closures after the bank redirect and blocked third-party scripts. On 1,000 real orders, with a loss of 18%, the browser records 820 and 180 are missing. The backend, which writes the event at the exact moment the database confirms the payment, doesn't have this problem.
+
+The server must however receive the client's `anonymous_id`, otherwise the order is counted correctly but isn't attributable to the acquisition channel. The browser attaches it to the purchase request and the backend re-proposes it in the event:
+
+```python
+# Server-side emission of order_completed after confirmation on the database
+import json
+import uuid
+from datetime import datetime, timezone
+
+def emit_order_completed(order, anonymous_id, producer):
+    event = {
+        # deterministic key: the same order always produces the same event_id
+        "event_id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"order_completed:{order['order_id']}")),
+        "event_name": "order_completed",
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "anonymous_id": anonymous_id,
+        "user_id": order["user_id"],
+        "schema_version": 1,
+        "properties": {
+            "order_id": order["order_id"],
+            "amount_cents": order["total_cents"],
+            "currency": "EUR",
+        },
+    }
+    producer.send("product_events", json.dumps(event).encode("utf-8"))
+```
+
+Using a deterministic UUID derived from `order_id` makes emission idempotent on the server side too: if a recovery job replays the same order, the `event_id` is identical and the warehouse discards the duplicate. The configuration of privacy consent and the masking of personal data before storage are covered in the dedicated lesson of the module.
+
+## Recurring mistakes in the event schema
+
+A table built without a contract shows all three mistakes together. A single order generates three rows: two different names and a network retry without a key. The count reads three orders instead of one and doesn't link `anon_991` to `usr_442`.
+
+### The name tied to the interface instead of the business fact
+
+Calling an event `Click Buy Button` or `submit_form_blue` seems natural to whoever develops the graphical component, because it describes the click handler in the code. The symptom appears at the first redesign: the button changes name or disappears, the historical series breaks in two, and the event fires even when payment fails because of an expired card, inflating conversions with rejected attempts. You fix it by naming the confirmed fact, `order_completed`, and emitting it after the backend's confirmation.
+
+### A single user field that overwrites the anonymous identity
+
+Putting `anon_991` and `usr_442` in the same column seems a clean way to always have a non-null key. The symptom is a funnel with a conversion rate of zero for the anonymous visitor and a hundred percent, with no traffic source, for the authenticated user. It happens because at login the identifier changes and the earlier history stays hanging on the old value. The fix is to keep `anonymous_id` and `user_id` in separate columns and emit the link event.
+
+### The absence of event_id and of a separation between occurred_at and received_at
+
+A single timestamp generated at insertion and no identifier created on the client seem sufficient as long as the test network answers in ten milliseconds. In production a user on a train buys at 10:14, the phone loses signal and resends the packet when it comes back online at 10:48. The symptom is an order counted twice and placed in the wrong time window. The fix is to generate `event_id` at birth and record both `occurred_at` and `received_at`. It is not retroactive: historical events without a key can no longer be told apart with certainty, so the cost of adding it after six months is much higher than doing it before launch.
+
+## Check on the event pipeline
+
+Two metrics say whether the pipeline is reliable. The first is the percentage gap between `order_completed` events in the warehouse and the rows of the accounting orders table. The second is the rate of events rejected by the schema validator, which must end up in an inspectable discard queue and not in the analytical table. With the first under 0.5% and the second close to zero, tracking is infrastructure you can trust.
+
+1. In a week the raw table counts 9,300 `order_completed` events and the accounting database 7,500 orders. What is the gap and what explains it?
+
+<details>
+<summary>Show answer</summary>
+
+The excess events are 9,300 − 7,500 = 1,800, that is 1,800 / 7,500 = 24% above the real figure. The most likely cause is network retries and double sends without `event_id`. After deduplication on `event_id` the count should return close to 7,500, with a gap under 0.5%.
+
+</details>
+
+2. A user browses as `anon_55`, logs in as `usr_9` and buys. Why does a single `user` column produce a wrong funnel and which event is needed to repair it?
+
+<details>
+<summary>Show answer</summary>
+
+With a single column the pages viewed before login remain assigned to `anon_55` and the purchase to `usr_9`, so the funnel sees two different subjects. You need two separate columns and a `user_authenticated` event carrying both identifiers, from which to derive the correspondence map used in queries.
+
+</details>
+
+3. Why shouldn't `received_at` be used to assign an event to an analysis time window?
+
+<details>
+<summary>Show answer</summary>
+
+Because it measures when the event arrived, not when it happened. A purchase at 10:14:05 received at 10:48:11 with a delay of 2,045 seconds would land in the wrong half hour. Time-based analyses use `occurred_at`, corrected with the skew between `sent_at` and the arrival time, while `received_at` serves to monitor latency.
+
+</details>
+
+4. Out of 1,000 real orders the browser records 820. Where do you emit `order_completed` from to get 1,000 events, and which piece of data must you carry to the server so you don't lose attribution?
+
+<details>
+<summary>Show answer</summary>
+
+You emit it from the backend, after the payment is confirmed on the database, so the 18% loss (180 orders) disappears. You carry the client's `anonymous_id` in the purchase request, so that the server-side event reports it and the order remains attributable to the channel it came from.
+
+</details>
