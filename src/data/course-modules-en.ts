@@ -125,4 +125,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'PDCA, OODA, HADI, decision memos, research ops, operating cadence and experimentation governance for data-driven organizations.',
   },
+  'data-collection': {
+    title: 'Data collection and tracking systems',
+    description:
+      'Moves from isolated tags and tools to reliable, governed and observable measurement systems.',
+    seoTitle: 'Data collection and tracking systems | GinnyTech',
+    seoDescription:
+      'Measurement architecture, taxonomy, identity resolution, privacy, data contracts and QA for professional tracking systems.',
+  },
 };

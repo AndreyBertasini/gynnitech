@@ -1,0 +1,280 @@
+---
+enSlug: integrations-connecting-tools-and-warehouse
+translationReviewed: true
+title: "Integrations: connecting tools and warehouse"
+description: >-
+  Choose between ELT connectors, CDC, webhooks and Python pipelines, fix the authoritative source and the join key for each metric, and monitor the freshness, volumes and errors of connectors.
+module: "Module 2: Data collection and tracking systems"
+order: 7
+category: Technical
+headerImage: /course-headers/data-collection-integrations-ginnytech-ad.webp
+headerImageAlt: "Integrations: connecting tools and warehouse - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "35 min"
+learningObjectives:
+  - Choose the integration pattern among managed, reverse ETL, webhook and scripts
+  - Define join keys, field mappings and authoritative source for each metric and measure the match rate between CRM and ERP
+  - Monitor connector volumes, delays and errors with alerts and owners
+prerequisites:
+  - data-collection/jtbd
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+A company has to bring into ClickHouse the spend of Google Ads and Meta Ads, Zendesk tickets, HubSpot contacts and invoices from a proprietary ERP (reconstructed case, with example numbers). An engineer writes five Python scripts scheduled with `cron` that query the REST APIs. Two months later Meta updates the Graph API version and the script fails for ten days without anyone receiving an alert. The HubSpot script skips pages during pagination when a contact changes mid-extraction. Stripe revenue doesn't match the ERP's, because nobody decided which of the two is authoritative.
+
+APIs are not unstable by nature. The scripts are handwritten for standard sources, there is no rule about who the authoritative source is and nobody checks data freshness.
+
+> **Key idea:** an integration scales only if it delegates standard SaaS to managed connectors, fixes a single authoritative source for each metric with explicit linking keys and makes every synchronization delay visible.
+
+## A script broken for ten days
+
+In the reconstructed case the company uses twelve SaaS tools for marketing, sales, support and administration. Building and maintaining handmade scripts, without an integration architecture, produces three operational blocks.
+
+The first is maintenance. The APIs of Google Ads, Meta, TikTok, HubSpot and Stripe change endpoints, rate limits (`HTTP 429 Too Many Requests`) and JSON fields every quarter. The team spends half its time chasing cursor pagination, expired OAuth2 tokens and retroactive attribution windows.
+
+The second is identity. The same entity, customer or order, arrives from website, CRM and ERP without a bridge key and without a rule for conflicts. In HubSpot a contract shows as closed-won for 10,000 euros, while in the ERP the invoice issued is for 8,500 euros after an administrative discount. Both numbers are correct in their own context, but a report that sums or compares them without rules is wrong.
+
+The third is silence. `cron` jobs fail quietly or import zero rows for three days, and no monitoring table alerts anyone responsible. The lesson tackles the three blocks in order: the transport pattern, the authoritative source with its keys, observability.
+
+## Four integration patterns
+
+The first decision is how data reaches the warehouse. The pattern depends on the nature of the source.
+
+| Pattern | When to use it | What it handles for you |
+|---|---|---|
+| Standard ELT connector (Airbyte, Fivetran, Meltano) | Widespread SaaS: Ads, HubSpot, Salesforce, Stripe, Zendesk | OAuth, pagination, retries on 429, schema evolution, advertising lookback |
+| Change Data Capture (Debezium, ClickPipes, PeerDB) | Internal PostgreSQL, MySQL, SQL Server databases | Reading the replication log without loading production tables |
+| Event-driven webhook | The SaaS pushes an event on every state change | Real time, but signature and deduplication remain your job |
+| Structured Python pipeline (`dlt`) | Proprietary or vertical APIs with no connector on the market | Incremental state, schema evolution and retries inside a framework |
+
+The starting rule is to choose a managed connector for every SaaS that has one. The cost of chasing API changes almost always exceeds the tool's fee. Custom code is reserved for the last stretch, typically local management systems and supplier portals, and even there a loading framework is better than `requests` and handwritten loops, because incremental state, table creation and retries with growing wait are already solved problems.
+
+Webhooks are the most insidious pattern. They seem the ideal choice because they give real time, but every webhook system applies *at-least-once* delivery and retries many times if your server answers slowly. An endpoint that inserts the JSON without checks also accepts fake events, and produces duplicates at every network slowdown.
+
+## Authoritative source and linking keys
+
+The second decision is which system is in charge, for each domain and metric. An authoritative-source matrix (*System of Record*) lists for each quantity the system that prevails in case of conflict and the key that identifies it.
+
+| Domain | Authoritative source | Key |
+|---|---|---|
+| Sales pipeline and purchase intent | HubSpot | `deal_id` |
+| Recognized revenue and net collection | ERP | `invoice_id` |
+| Advertising cost | Ads platforms | `campaign_id` and date |
+
+The link between the worlds happens by propagating the foreign key from the origin: saving `erp_customer_id` inside HubSpot and `stripe_charge_id` inside the ERP, or using the normalized VAT number for Italian B2B customer records. Guessing the link downstream with text strings fails in the Italian reality. In HubSpot the salesperson writes `"Rossi Mechanical"`, in the ERP the same company is `"ROSSI MECHANICAL LTD"`.
+
+The worked example measures what the key is worth. The CRM contains 400 B2B accounts and the ERP has them all.
+
+1. A join on the text company name matches 260 of 400 customers: 260 / 400 = 0.65, that is 65 percent.
+2. A join on the normalized VAT number matches 392 of 400 customers: 392 / 400 = 0.98, that is 98 percent.
+3. The accounts lost by the text join are 400 − 260 = 140 customers, equal to 35 percent of the total.
+4. For an account with a deal closed at 10,000 euros and an ERP invoice of 8,500 euros, the difference is 10,000 − 8,500 = 1,500 euros, that is 15 percent of the signed value.
+
+The missing 35% produces no visible error: unmatched customers simply disappear from the revenue-per-customer report. The 1,500 euro difference is not an error in turn, it is the administrative discount. If you declare the ERP the authoritative source for revenue, the report uses 8,500 euros and the difference becomes a sales-closing indicator to check, not a conflict to resolve by hand.
+
+The model that applies the hierarchy joins the two sources on the clean key. In the code that follows, the ERP wins on recognized revenue and HubSpot wins on the deal stage.
+
+```sql
+-- CRM + ERP reconciliation on a solid key (normalized VAT number) with authoritative-source hierarchy
+WITH crm_deals AS (
+    SELECT
+        replaceRegexpAll(upper(trim(vat_number)), '[^A-Z0-9]', '') AS vat_clean,
+        argMax(deal_stage, _ingested_at) AS crm_pipeline_stage,
+        sumIf(deal_amount_eur, deal_stage = 'closedwon') AS crm_booked_amount_eur
+    FROM raw_hubspot.deals FINAL
+    WHERE vat_number != ''
+    GROUP BY vat_clean
+),
+erp_invoices AS (
+    SELECT
+        replaceRegexpAll(upper(trim(vat_number)), '[^A-Z0-9]', '') AS vat_clean,
+        count() AS erp_invoices_count,
+        sum(net_invoiced_eur) AS erp_recognized_revenue_eur
+    FROM raw_erp.invoices FINAL
+    WHERE invoice_status IN ('issued', 'paid')
+    GROUP BY vat_clean
+)
+SELECT
+    coalesce(e.vat_clean, c.vat_clean) AS account_vat_key,
+    -- authoritative source for the sales stage before the invoice: HubSpot
+    c.crm_pipeline_stage AS authoritative_sales_stage,
+    c.crm_booked_amount_eur AS crm_contracted_value_eur,
+    -- authoritative source for official revenue: ERP
+    coalesce(e.erp_recognized_revenue_eur, 0.00) AS authoritative_net_revenue_eur,
+    -- gap between what sales signed and what administration invoiced
+    coalesce(e.erp_recognized_revenue_eur, 0.00) - coalesce(c.crm_booked_amount_eur, 0.00) AS billing_vs_crm_variance_eur
+FROM erp_invoices AS e
+FULL OUTER JOIN crm_deals AS c ON e.vat_clean = c.vat_clean;
+```
+
+## Lookback window and idempotency on advertising platforms
+
+Advertising platforms continuously recalculate the data of the last few days. They refund invalid clicks and attribute conversions that happen days after the click, so yesterday's cost that you read today doesn't match what you will read in a week. A script that every night downloads only `date = yesterday()` and never updates those rows again stays out of line with the console.
+
+The remedy is a rolling lookback window, of at least 7 days and better 14, which at every run rereads the last days and overwrites them idempotently. A numerical example: the cost for 10 October read on the night of the 11th is 1,000 euros. In the following days the platform refunds fraudulent clicks and the correct value becomes 1,150 euros because of late-attributed conversions and billing adjustments. With only yesterday's extraction the warehouse shows 1,000 euros, that is 150 euros less, a gap of 13% of the final value (150 / 1,150). With a 14-day lookback the row is rewritten in the following nights and converges to 1,150 euros.
+
+Overwriting works if the uniqueness key is stable. Here the key is `campaign_id` plus `date`, and the loading engine uses a *merge* disposition.
+
+```python
+# Ads extraction with 14-day lookback and idempotent loading (merge on campaign_id + date)
+import dlt
+import requests
+from datetime import date, timedelta
+
+LOOKBACK_DAYS = 14
+
+@dlt.resource(name="ads_daily_costs", write_disposition="merge", primary_key=("campaign_id", "date"))
+def ads_costs(api_token: str = dlt.secrets.value):
+    start = date.today() - timedelta(days=LOOKBACK_DAYS)
+    cursor = None
+    while True:
+        # cursor pagination: the cursor is returned by the previous response
+        r = requests.get(
+            "https://api.example-ads.test/v1/costs",
+            params={"from": start.isoformat(), "to": date.today().isoformat(), "cursor": cursor},
+            headers={"Authorization": f"Bearer {api_token}"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        body = r.json()
+        yield body["rows"]
+        cursor = body.get("next_cursor")
+        if not cursor:
+            break
+
+pipeline = dlt.pipeline(pipeline_name="ads", destination="clickhouse", dataset_name="raw_ads")
+pipeline.run(ads_costs())
+```
+
+The API address is a placeholder: the point of the code is the structure, reread window, merge key and cursor. With `dlt` the state and table creation are handled by the framework, and you write only the extraction logic.
+
+## Webhooks with signature and deduplication
+
+An endpoint for Stripe, Shopify or HubSpot webhooks exposes two risks together. Anyone on the internet can send fake payment events if you don't verify the signature. And, since delivery is at least once, every network slowdown produces duplicates. The endpoint must therefore verify the cryptographic signature of the header and deduplicate on the event identifier.
+
+```python
+# Webhook reception: HMAC-SHA256 signature check, quick response and deduplication by delivery id
+import hmac
+import hashlib
+import json
+
+def signature_valid(payload: bytes, header: str, secret: str) -> bool:
+    # format: "t=timestamp,v1=hex_signature"
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    signed = f"{parts['t']}.".encode() + payload
+    expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts["v1"])
+
+def handle(request, secret, already_seen, queue):
+    if not signature_valid(request.body, request.headers["Stripe-Signature"], secret):
+        return 400
+    event = json.loads(request.body)
+    if event["id"] in already_seen:    # sender's retry: already processed
+        return 200
+    queue.put(event)                   # asynchronous processing, the response must be fast
+    already_seen.add(event["id"])
+    return 200
+```
+
+The response must arrive within a couple of seconds, because a sender that receives no confirmation retries. That is why the endpoint queues the event and processes it elsewhere. Deduplication keeps the already-seen identifiers for a time at least equal to the vendor's retry horizon.
+
+## Monitoring freshness, volumes and errors
+
+A connector can fail in three ways that need different checks. It can return an explicit error, for example an expired OAuth token. It can be late, that is the last successful synchronization is older than the service agreement. It can show green but import zero rows, because a filter changed, and this is the most subtle case.
+
+Every run writes a row in a monitoring table, with a declared owner and a freshness SLA. A query flags the anomalous states with a priority.
+
+```sql
+-- Connector health: error, delay beyond SLA, green sync with zero rows
+CREATE TABLE monitoring.connector_sync_health
+(
+    connector_name LowCardinality(String),
+    source_system LowCardinality(String),
+    owner_team LowCardinality(String),
+    sla_max_lag_minutes UInt32,
+    last_sync_finished_at DateTime('UTC'),
+    last_sync_status LowCardinality(String), -- SUCCESS, FAILED_AUTH, RATE_LIMITED
+    rows_synced_last_run UInt64,
+    avg_rows_7d Float64,
+    error_message String
+)
+ENGINE = ReplacingMergeTree(last_sync_finished_at)
+ORDER BY connector_name;
+
+SELECT
+    connector_name,
+    owner_team,
+    last_sync_status,
+    dateDiff('minute', last_sync_finished_at, now()) AS current_lag_minutes,
+    sla_max_lag_minutes,
+    rows_synced_last_run,
+    round(avg_rows_7d, 0) AS baseline_rows_7d,
+    multiIf(
+        last_sync_status != 'SUCCESS', concat('P1 [', owner_team, '] Connector failed: ', error_message),
+        current_lag_minutes > sla_max_lag_minutes, concat('P1 [', owner_team, '] SLA delay exceeded (', toString(current_lag_minutes), 'm of ', toString(sla_max_lag_minutes), 'm)'),
+        rows_synced_last_run = 0 AND avg_rows_7d > 100, concat('P2 [', owner_team, '] Green sync but zero rows versus the 7-day average'),
+        'HEALTHY'
+    ) AS connector_alert
+FROM monitoring.connector_sync_health FINAL
+WHERE connector_alert != 'HEALTHY'
+ORDER BY current_lag_minutes DESC;
+```
+
+The two metrics that summarize the state of the integration layer are the percentage of sources updated within the window promised to the business, with a target above 99.5%, and the key match rate between systems, above 98% of CRM customers matched with certainty to the ERP. In the case of the 400 accounts, 98% corresponds to the 392 matched, and the remaining 8 are a work list for whoever maintains the customer records.
+
+## Recurring mistakes in integration
+
+### Joining systems using non-normalized names or strings
+
+The symptom is a revenue-per-customer report that loses a third of the accounts, with no error. It seems reasonable because the company name is the field everybody knows. It happens because the forms `S.r.l.`, `SRL` and upper and lower case differ between systems. The fix is to impose a shared key at the source, a normalized VAT number or an internal identifier written in the external field of each tool, and to measure the match rate.
+
+### Extracting advertising costs only for yesterday
+
+The symptom is a cost in the warehouse that stays below or above the console by up to 15%. It seems reasonable because yesterday's data looks final. It happens because platforms rewrite the last 7-28 days. The fix is a rolling lookback window of 7-14 days with idempotent overwriting on a stable key.
+
+### Accepting webhooks with no signature or deduplication
+
+The symptom is an order counted twice, or a payment event that no system ever generated. It happens because the endpoint trusts any request and because delivery happens at least once. The fix is HMAC signature verification, a quick response with asynchronous processing and deduplication on the event identifier.
+
+## Check on integrations
+
+Before activating a new integration, the final check is procedural: does a standard connector already exist, is the authoritative source of each metric clear, is the join key deterministic and does every connector have an SLA and an owner.
+
+1. The CRM has 500 accounts and a join on the name matches 310. How many do you lose and how do you fix it?
+
+<details>
+<summary>Show answer</summary>
+
+You lose 500 − 310 = 190, that is 38%, and the match rate is 310 / 500 = 62%. You fix it by introducing a deterministic key, such as the normalized VAT number, and checking that the rate exceeds 98%, that is at least 490 accounts out of 500.
+
+</details>
+
+2. A date's cost read on the first night is 2,000 euros and the final value will be 2,300 euros. What gap does extracting only yesterday produce and which window avoids it?
+
+<details>
+<summary>Show answer</summary>
+
+The gap is 2,300 − 2,000 = 300 euros, equal to 300 / 2,300 = 13% of the final value. A rolling 14-day lookback window, with overwriting on `campaign_id` and date, rewrites the row in the following nights and makes it converge to 2,300 euros.
+
+</details>
+
+3. A connector shows a SUCCESS status but imported 0 rows against an average of 4,000 over the last 7 days. Which alert fires and why is it the hardest fault to see?
+
+<details>
+<summary>Show answer</summary>
+
+The P2 alert for a green sync with zero rows fires, because the 7-day average exceeds 100. It is the hardest to see because there is no error to record: the job ends normally, and without comparison with the average no status check flags it.
+
+</details>
+
+4. In HubSpot a contract is worth 10,000 euros and the ERP has an invoice of 8,500 euros. Which figure do you use for recognized revenue and what do you do with the difference?
+
+<details>
+<summary>Show answer</summary>
+
+You use 8,500 euros, because the ERP is the authoritative source for revenue. The difference of 1,500 euros, equal to 15% of the signed value, stays visible as an indicator of the gap between sales and administration, to be checked when it exceeds an agreed threshold, and is not added to revenue.
+
+</details>

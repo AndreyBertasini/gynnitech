@@ -1,0 +1,249 @@
+---
+enSlug: privacy-and-gdpr-in-data-collection
+translationReviewed: true
+title: "Privacy and GDPR in data collection"
+description: "Design collection so that consent, URL scrubbing, HMAC pseudonymization and an Identity Vault make Art. 17 erasure possible without rewriting billions of rows."
+module: "Module 2: Data collection and tracking systems"
+order: 4
+category: Decision
+headerImage: /course-headers/data-collection-privacy-ginnytech-ad.webp
+headerImageAlt: "Privacy and GDPR in data collection - official lesson image on GinnyTech, created by AD"
+difficulty: avanzato
+duration: "45 min"
+learningObjectives:
+  - Assign to every tracking plan field a data class, a legal basis, an owner and a retention period
+  - Implement URL scrubbing and pseudonymization with a secret HMAC before the event reaches analytical storage
+  - Run and verify an Art. 17 erasure through an Identity Vault without altering historical revenue totals
+prerequisites:
+  - data-collection/framework
+binario: "ml-tabellare"
+draft: false
+dateModified: 2026-11-17
+formato: "didattica-v2"
+---
+
+An Italian B2C portal sends the customer's data in clear in the URL of the confirmation page, for example `?email=mario.rossi@example.com&tax_id=RSSMRA80A01H501U`. The tracking script automatically captures `page_url` and `referrer`, and so email and tax code spread into the clickstream tables, the Kafka logs and the advertising pixel servers, even when the user had pressed "Reject all" on the banner. This is a reconstructed case with example numbers, but the mechanism is real: privacy is decided at the point where the event is born, not in the banner.
+
+## Emails in URLs and two billion rows impossible to clean
+
+In the constructed scenario the company collects 60 million web events a month in ClickHouse and on S3, with a clickstream retention of 5 years, that is about 3.6 billion rows at steady state (60 million × 60 months). During an audit by the Data Protection Officer three violations of Regulation (EU) 2016/679 emerge.
+
+The first concerns consent: the banner appears, but marketing tags fire at page load before the choice, or server-side calls ignore `consent_marketing = 0`. The second concerns URLs: the signup flow passes the email in the query string and the collector saves the full URL in the immutable events table, with no legal basis for keeping direct identifiers in a behavioral log. The third concerns rights: when 40 users request access (Art. 15) and erasure (Art. 17), the regulation requires responding without undue delay and in any case within one month, but the company discovers that PII is copied into 18 different tables and that no catalog says where.
+
+The sanction risk is high (the most serious violations reach 20 million euros or 4% of worldwide annual turnover, if higher), but the root is technical: direct identifiers were not separated from behavioral data at the entry point. What follows is an engineering method, not legal advice: decisions on legal basis belong to the DPO and the company's counsel.
+
+## A legal basis for every field of the tracking plan
+
+> **Key idea:** collection complies with GDPR without losing analytical precision when every field has a declared legal basis, consent is enforced at the source and identifying data live in a single place, separate from events.
+
+The tracking plan becomes the compliance tool if every property is classified as `PII_DIRECT`, `PII_INDIRECT` or `NON_PII` and paired with an Art. 6 legal basis. Three are the ones you meet most often in data collection. Performance of a contract or legal obligation (Art. 6.1.b and 6.1.c) cover the paid order and the invoice, which tax law requires keeping for ten years. Legitimate interest (Art. 6.1.f) can cover technical measures and aggregate counts without persistent identifiers, always within the limits indicated by the Italian data protection authority. Consent (Art. 6.1.a) is needed for individual profiling and for sending to advertising platforms: every event carries in the payload the vector `consent_analytics` and `consent_marketing`, and the collector discards at the source the fields for which it is missing.
+
+| Field | Class | Legal basis | Retention | Where it lives |
+|---|---|---|---|---|
+| `email_clean` | PII_DIRECT | Contract (Art. 6.1.b) | Duration of the relationship | Identity Vault only |
+| `user_surrogate_id` | PII_INDIRECT | Consent or contract | 13 months in the clickstream | Event tables |
+| `page_path_scrubbed` | NON_PII after scrubbing | Legitimate interest | 13 months | Event tables |
+| `revenue_eur` | NON_PII (accounting fact) | Legal obligation (Art. 6.1.c) | 10 years | Order tables |
+
+The table shows the rule that holds up the whole architecture: a column containing personal data has a single home. Everything else uses an opaque surrogate key and a retention time written on the table, not in a document.
+
+```mermaid
+flowchart LR
+    A["Browser or app"] --> B["First-party collector"]
+    B --> C{"Consent present?"}
+    C -->|"yes"| D["URL scrubbing and IP removal"]
+    C -->|"no"| E["Aggregated cookieless ping"]
+    D --> F["HMAC pseudonymization"]
+    F --> G["Events with user_surrogate_id"]
+    F --> H["Identity Vault (isolated PII)"]
+    E --> G
+```
+
+## Clean the event before it touches the disk
+
+The first control point is the collector, before Kafka and ClickHouse. Here you apply an allowlist of the parameters allowed in URLs and discard the IP address after deriving country and region. The allowlist is safer than a blacklist because it also catches the parameters nobody had anticipated: the developer who tomorrow adds `?token=` to the URL can't break compliance.
+
+```javascript
+// Inbound scrubbing: keeps only allowlisted parameters, everything else becomes [REDACTED]
+const ALLOWED_PARAMS = new Set(["utm_source", "utm_medium", "utm_campaign", "page"]);
+
+function scrubUrl(rawUrl) {
+  const url = new URL(rawUrl);
+  for (const key of [...url.searchParams.keys()]) {
+    if (!ALLOWED_PARAMS.has(key)) {
+      url.searchParams.set(key, "[REDACTED]");
+    }
+  }
+  // The path value may contain an email: last safety net with a regular expression
+  const path = url.pathname.replace(/[\w.%+-]+@[\w.-]+\.[a-zA-Z]{2,}/g, "[EMAIL_REDACTED]");
+  return path + url.search;
+}
+
+// scrubUrl("https://example.com/welcome?email=a@b.com&utm_source=newsletter")
+// -> "/welcome?email=%5BREDACTED%5D&utm_source=newsletter"
+```
+
+After scrubbing, the event entering the system has this form: no IP, no direct identifier, declared consent and identity replaced by an opaque key.
+
+```json
+{
+  "_comment": "Event after the collector: no direct PII, explicit consent, surrogate key",
+  "event_id": "evt_7c1a",
+  "event": "page_viewed",
+  "occurred_at": "2026-11-12T08:31:07.000Z",
+  "user_surrogate_id": "u_3f9c21ab",
+  "consent": { "analytics": 1, "marketing": 0 },
+  "context": { "page_path_scrubbed": "/welcome", "utm_source": "newsletter", "country_code": "IT" }
+}
+```
+
+## Pseudonymize with a secret key, not with a bare hash
+
+To generate `user_surrogate_id` from an identifier like the email you use an HMAC with a secret key kept outside the database, not a simple SHA-256. The SHA-256 algorithm is deterministic and public: anyone with a list of known emails computes the hashes and compares them to trace back the identity in a few milliseconds. With HMAC and a secret key, an attacker without the key can't redo the calculation.
+
+```python
+import hmac, hashlib, os
+
+# Secret key (pepper) read from a secret manager, never stored in the analytical database
+PEPPER = os.environ["TRACKING_PEPPER"].encode("utf-8")
+
+def surrogate_id(email: str) -> str:
+    # Normalize before computing, otherwise Mario@x.com and mario@x.com produce two users
+    clean = email.strip().lower().encode("utf-8")
+    digest = hmac.new(PEPPER, clean, hashlib.sha256).hexdigest()
+    return "u_" + digest[:16]
+
+print(surrogate_id("Mario.Rossi@example.com"))  # same output on every run, not reproducible without PEPPER
+```
+
+Remember that pseudonymized data remains personal data: recital 26 of the GDPR makes it clear. HMAC reduces the risk of re-identification, it doesn't take the data outside the regulation. That is why the Identity Vault is also needed, which lets you truly delete the link between person and key.
+
+## Erase a user without touching fifty tables
+
+The Identity Vault pattern concentrates email, name and phone in a single restricted-access table, while the event tables contain only `user_surrogate_id`. An erasure request modifies one row of the vault. From that moment the billions of historical events can no longer be traced back to any natural person through the collector, while the aggregate counts of visits and revenue stay identical.
+
+The numerical comparison, with example numbers, makes the advantage evident. If 40 users ask for erasure and the PII is spread across 18 tables, you need 40 × 18 = 720 erasure operations to plan, run and verify, each on tables of hundreds of millions of rows. With the vault the operations are 40, one per user. The cost of verification falls in the same proportion: from 720 to 40 operations is a reduction of 680 operations, equal to 680 / 720 = 94.4%.
+
+The same reasoning applies to retention. With a 13-month TTL on the event tables, the steady-state volume is 60 million × 13 months = 780 million rows, against 3.6 billion for a 5-year retention: a reduction of 2.82 billion rows, that is 78.3%. Less personal data kept means less surface to protect and to delete.
+
+The implementation in ClickHouse separates vault and events, applies the TTL and verifies the erasure.
+
+```sql
+-- 1. Identity Vault: the only place with direct PII, restricted access
+CREATE TABLE privacy_vault.user_pii_lookup
+(
+    user_surrogate_id String,
+    email_clean String,
+    full_name String,
+    phone_number String,
+    consent_analytics UInt8,
+    consent_marketing UInt8,
+    gdpr_status LowCardinality(String), -- 'active' or 'erased_art17'
+    updated_at DateTime64(3, 'UTC') DEFAULT now64(3)
+)
+ENGINE = ReplacingMergeTree(updated_at)
+ORDER BY user_surrogate_id;
+
+-- 2. Events table without direct PII and with automatic expiry at 13 months
+CREATE TABLE analytics_prod.fct_web_events_gdpr_safe
+(
+    event_date Date,
+    occurred_at DateTime64(3, 'UTC'),
+    event_id String,
+    user_surrogate_id String,
+    event_name LowCardinality(String),
+    page_path_scrubbed String,
+    utm_source LowCardinality(String),
+    country_code LowCardinality(String),
+    revenue_eur Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_date, event_name, user_surrogate_id)
+TTL event_date + INTERVAL 13 MONTH DELETE;
+
+-- 3. Art. 17 erasure: new row with empty PII and erased_art17 status (the latest version wins)
+INSERT INTO privacy_vault.user_pii_lookup
+    (user_surrogate_id, email_clean, full_name, phone_number, consent_analytics, consent_marketing, gdpr_status)
+VALUES ('u_3f9c21ab', '', '', '', 0, 0, 'erased_art17');
+
+-- 4. Audit: no residual PII for erased users, no emails in URLs, revenue intact
+SELECT
+    (SELECT countIf(gdpr_status = 'erased_art17' AND (email_clean != '' OR full_name != ''))
+       FROM privacy_vault.user_pii_lookup FINAL) AS incomplete_erasures,
+    (SELECT countIf(match(page_path_scrubbed, '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}'))
+       FROM analytics_prod.fct_web_events_gdpr_safe
+      WHERE event_date >= today() - 30) AS email_residue_in_urls,
+    (SELECT sum(revenue_eur)
+       FROM analytics_prod.fct_web_events_gdpr_safe
+      WHERE event_date >= today() - 30) AS revenue_30d_eur;
+```
+
+The expected outcome is `incomplete_erasures = 0` and `email_residue_in_urls = 0`, while `revenue_30d_eur` matches the value calculated before the erasure. If instead PII had remained in other tables as well, the vault wouldn't be enough: the catalog of PII fields and the record of processing activities (Art. 30) exist precisely to know that this is not the case.
+
+## Users who refuse consent: total darkness or aggregate measurement
+
+On many European sites a sizable share of visitors refuses profiling cookies. With example numbers, 40% of the 60 million monthly events comes from users without consent: that is 24 million events without consent and 36 million with consent, and 24 + 36 = 60 million. Switching off all telemetry for that 40% would mean losing two events out of five even in anonymous counts.
+
+The technical choice is to separate two things. Persistent individual tracking requires consent and doesn't start without it. Aggregate first-party statistical counting, without persistent identifiers, can continue within the limits of the ePrivacy rules and the indications of the Italian data protection authority: a ping with only `timestamp`, `page_path_scrubbed`, `utm_source` and `country_code`, with `user_surrogate_id = 'ANONYMOUS_NO_CONSENT'`. Alongside real conversions come orders recorded server-side on the basis of the contract. The exact perimeter of what is allowed without consent depends on the case and the jurisdiction, so the configuration must be agreed with the DPO.
+
+## Three mistakes that expose the warehouse
+
+### URLs and IP addresses stored in clear
+
+The symptom is a page-views table containing emails, tokens and names in GET parameters and full IP addresses kept for years. It happens because `window.location.href` is the most convenient choice and because developers use the query string to pass data between pages. If the allowlist is missing, personal data also end up in the S3 backups, where cleaning them is much harder. The fix is the inbound scrubbing shown above, with the IP discarded after geolocation.
+
+### SHA-256 of the email mistaken for anonymization
+
+The symptom is the statement "the data is hashed, so it's outside GDPR". It seems reasonable because the hash is unreadable to the eye, but a join with any list of emails reconstructs the identity of every row. From the regulation's point of view the data is pseudonymized and remains subject to the rules. The fix is an HMAC with a secret key, or a random identifier mapped in the vault, together with the acknowledgment that the data remains personal.
+
+### DELETE on accounting facts to answer an erasure request
+
+The symptom is a `DELETE FROM fct_orders WHERE customer_id = 12345` run to answer the customer. It seems the literal answer to the request, but it removes records that tax law obliges you to keep (Art. 17.3.b provides exactly this exception) and alters the revenue of months already closed in the financial statements. The fix is to anonymize the link to the person in the vault and leave the aggregate facts intact.
+
+## Check before passing a collection audit
+
+1. A confirmation URL contains `?email=...` and the collector saves `page_url` in full. Which control prevents it and where is it applied?
+
+<details>
+<summary>Show answer</summary>
+
+An allowlist of allowed parameters applied in the collector, before Kafka and ClickHouse, which replaces everything else with `[REDACTED]`. Applying it later, in the warehouse, would leave the emails already copied into logs and backups.
+
+</details>
+
+2. A colleague proposes replacing the email with `SHA256(email)` and treating the data as anonymous. What do you answer and what alternative do you propose?
+
+<details>
+<summary>Show answer</summary>
+
+The unkeyed hash is reversed with a join on lists of known emails, and in any case the data remains pseudonymized and therefore personal. The alternative is an HMAC with a secret key kept in a secret manager, or a random identifier stored in the vault, together with deleting the link when the user requests it.
+
+</details>
+
+3. With 40 erasure requests and PII in 18 tables, how many operations are needed without a vault and with a vault?
+
+<details>
+<summary>Show answer</summary>
+
+Without a vault 40 × 18 = 720 operations; with the vault 40, one per user. The difference is 680 operations, 94.4% fewer.
+
+</details>
+
+4. An erased user has orders worth 1,200 euros in closed months. What happens to the 1,200 euros after the Art. 17 erasure and why?
+
+<details>
+<summary>Show answer</summary>
+
+They remain in historical revenue. Erasure zeroes the identifying data in the vault but doesn't remove the accounting fact, which must be kept by legal obligation. The order rows contain only the surrogate key, so the total doesn't change and the user is no longer identifiable through analytical systems.
+
+</details>
+
+5. 40% of the 60 million monthly events comes from users who refused consent. How many events is that and what can you still collect?
+
+<details>
+<summary>Show answer</summary>
+
+It is 60 million × 0.40 = 24 million events. You can keep collecting aggregate first-party pings without persistent identifiers, with only the clean page, campaign source and country, plus completed orders recorded server-side. No persistent cookie and no sending to third parties, within the limits confirmed by the DPO.
+
+</details>

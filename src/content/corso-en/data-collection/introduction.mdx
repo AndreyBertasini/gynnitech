@@ -1,0 +1,275 @@
+---
+enSlug: data-collection-fundamentals-and-strategy
+translationReviewed: true
+title: "Data collection: fundamentals and strategy"
+description: >-
+  Assign each event to the right channel (client, server, CDC), write a versioned tracking plan with JSON Schema, and validate and deduplicate at the source, measuring the gap against the orders database.
+module: "Module 2: Data collection and tracking systems"
+order: 1
+category: Technical
+headerImage: /course-headers/data-collection-introduction-ginnytech-ad.webp
+headerImageAlt: "Data collection: fundamentals and strategy - official lesson image on GinnyTech, created by AD"
+difficulty: advanced
+duration: "35 min"
+learningObjectives:
+  - Design a tracking plan with events, required properties and owners
+  - Choose the client, server or database channel for each event based on who can truly see the fact
+  - Calculate the gap between tracked events and orders in the transactional database and apply validation and deduplication at the source
+prerequisites: []
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2026-11-17
+---
+
+An Italian e-commerce store measures purchases with a JavaScript snippet in the browser, fired on the thank-you page, and lets each team choose its own event names (constructed scenario, with example numbers). On iOS the event is called `Purchase_Done`, on Android `order_completed`, on the web `checkoutSuccess`. The ERP database records 10,000 orders a month, but in the marketing and product analytics systems the numbers never add up.
+
+The problem is not Google Analytics. Transactional facts are entrusted to the browser instead of the server, and nobody has written a contract that says which events exist, with which fields and with which deduplication key.
+
+> **Key idea:** the browser sees the interface, the server sees the money. Data collection holds up only if every signal starts from the layer that can observe it with certainty, has a contract written before the code, and is validated and deduplicated as soon as it comes in.
+
+## The twenty-eight percent of orders that never arrive
+
+In the constructed scenario an audit compares the analytics events table with the ERP's PostgreSQL database and finds three structural gaps.
+
+The first: the purchase event fires only from the browser, when `/thank-you` loads. 18% of users use ad blockers or browsers with anti-tracking protection, and another 10% pay by instant bank transfer or banking app and close the window before returning to the site. Together they are 28% of real revenue that never reaches the analysis.
+
+The second: anyone who leaves `/thank-you` open on a smartphone reloads it the next day when reopening the browser. The event contains no unique identifier, so the same order is recorded two or three times.
+
+The third: to know how many carts were created you have to join seven different names (`add_to_cart`, `AddToCart`, `cart_add`, `item_added`), and the price is sometimes a string like `"€49.90"` and sometimes an integer in cents, `4990`.
+
+The calculation, with the scenario's numbers, shows how two opposite errors mask each other.
+
+1. Real orders in the ERP: 10,000 orders.
+2. Orders lost by the browser: 10,000 × 28% = 2,800 orders, so 7,200 remain.
+3. Duplicates from refreshes on 6% of tracked orders: 7,200 × 6% = 432 events.
+4. `order_completed` events in the warehouse: 7,200 + 432 = 7,632 events.
+5. Net gap: (7,632 − 10,000) / 10,000 = −23.7%.
+
+A dashboard that looks only at the total sees a 23.7% drop and thinks of a coverage problem. In reality it has two distinct ones, 2,800 missing orders and 432 ghost events, which need different remedies: a server-side channel for the first, an idempotency key for the second.
+
+## Three collection channels, three levels of certainty
+
+A modern strategy doesn't choose a single channel. It assigns each category of signal to the architectural layer that guarantees its observability.
+
+The **client** (browser or mobile SDK) is the only point that sees the device context, the UTM parameters of the landing page, scrolling, impressions and micro-interactions before login. But it is unreliable for business facts, because the user or the browser can block it.
+
+The **server** (backend API, or a server-side tag manager container) is the authoritative point for transactional and state events. The backend writes the event at the moment the transaction succeeds, indifferent to ad blockers and browser closures. To avoid losing attribution it receives the `anonymous_id` from the client in the request.
+
+**Change Data Capture** (CDC) replicates into the warehouse the full state of the application tables, such as `orders`, `users`, `invoices`, by reading the database log. It serves accounting reconciliation and also captures what no event ever described, like a refund made by hand.
+
+```mermaid
+flowchart LR
+    A["Browser / App (client)"] -->|"page_viewed, product_clicked"| C["Collector with validation"]
+    B["Backend (server)"] -->|"order_completed, user_registered"| C
+    D["ERP database (CDC)"] -->|"state of orders, invoices"| E["Warehouse"]
+    C -->|"valid events"| E
+    C -->|"non-conforming payloads"| Q["Quarantine (DLQ)"]
+```
+
+| Signal category | Correct channel | Why |
+|---|---|---|
+| Page view, click, impression | Client | Exists only on the device |
+| Registration, order, renewal | Server | Certifies a transaction, immune to blocking |
+| State of orders, invoices, returns | CDC | Accounting reconciliation to the cent |
+
+## The tracking plan as a versioned contract
+
+The tracking plan is the document that says, for each event, what it means, when it fires, which properties it carries and who answers for it. It is written before development and lives in the repository next to the code, so every change goes through a review.
+
+The convention is `object_action` with the verb in the past tense, in `snake_case`: `product_viewed`, `cart_updated`, `order_completed`. For each event the plan lists the required properties with their type, the emission channel and the `owner` team. Without an owner, a broken event has nobody to report it to.
+
+```yaml
+# tracking-plan.yaml: contract of the order_completed event
+event: order_completed
+description: "Order paid and confirmed by the payment gateway"
+channel: server
+owner: team-checkout
+schema_version: 2
+required:
+  - event_id
+  - occurred_at
+  - anonymous_id
+  - order_id
+  - revenue_eur
+  - currency
+properties:
+  event_id: { type: string, format: uuid }
+  occurred_at: { type: string, format: date-time }
+  anonymous_id: { type: string }
+  user_id: { type: [string, "null"] }
+  order_id: { type: string }
+  revenue_eur: { type: number, minimum: 0 }
+  currency: { type: string, enum: [EUR] }
+```
+
+The file is the single source: from it you generate the JSON Schema used by the collector, the documentation for developers and the checks in automated tests. When a team wants to add a field it opens a change to the plan, it doesn't ship anything hidden.
+
+## Validation and deduplication at the source
+
+The tracking plan is useful only if someone enforces it. The ingestion collector validates each payload against the schema: conforming ones enter the main table, non-conforming ones end up in a **Dead Letter Queue**, a quarantine table that keeps the raw event with the reason for rejection. Discarding with an HTTP error without saving anything hides release bugs and loses data.
+
+```python
+# Validation at the source: non-conforming payloads go to quarantine with the reason
+from jsonschema import Draft202012Validator
+
+ORDER_SCHEMA = {
+    "type": "object",
+    "required": ["event_id", "occurred_at", "anonymous_id", "order_id", "revenue_eur", "currency"],
+    "properties": {
+        "event_id": {"type": "string"},
+        "revenue_eur": {"type": "number", "minimum": 0},
+        "currency": {"type": "string", "enum": ["EUR"]},
+    },
+}
+validator = Draft202012Validator(ORDER_SCHEMA)
+
+def route(payload, write_valid, write_quarantine):
+    errors = [e.message for e in validator.iter_errors(payload)]
+    if errors:
+        # the raw payload is not lost: it is needed to replay it after the fix
+        write_quarantine({"violation_reason": "; ".join(errors), "raw_payload": payload})
+    else:
+        write_valid(payload)
+```
+
+Deduplication relies on `event_id`, which can be a UUID or a deterministic key derived from the data, for example a hash of `'order_completed:' || order_id`. The second form has an advantage: the same order emitted twice by two components produces the same identifier. The same `event_id` should also be sent to the advertising platforms' conversion APIs, so the browser pixel and the server-side call deduplicate against each other.
+
+In ClickHouse the main table uses `ReplacingMergeTree` ordered on `event_id` and a second table collects the violations.
+
+```sql
+-- Main table: validated events, deduplicated on event_id during merges
+CREATE TABLE raw_tracking.events_valid
+(
+    event_date Date,
+    event_name LowCardinality(String),
+    event_id String,
+    occurred_at DateTime64(3, 'UTC'),
+    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3),
+    channel_source LowCardinality(String), -- client_web, client_app, server_backend
+    anonymous_id String,
+    user_id String,
+    order_id String,
+    revenue_eur Decimal(12, 2),
+    currency LowCardinality(String)
+)
+ENGINE = ReplacingMergeTree(ingested_at)
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_name, event_date, event_id);
+
+-- Quarantine: payloads that violate the tracking plan, with reason and raw text
+CREATE TABLE raw_tracking.events_quarantine
+(
+    quarantined_at DateTime DEFAULT now(),
+    platform LowCardinality(String),
+    event_name String,
+    violation_reason String,
+    raw_payload_json String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(quarantined_at)
+ORDER BY (quarantined_at, platform, event_name);
+```
+
+With a new Android release that sends `revenue_eur` as the string `"29.90"` instead of the number `29.90`, the quarantine table captures the event, an alert notifies the mobile team and the recovered events are replayed into the main table as soon as the type is corrected.
+
+## Daily reconciliation against the ERP
+
+The proof that the architecture works is an automatic comparison, every day, between tracked orders and those in the transactional database. The acceptable gap is under 1%, and close to zero on events emitted by the server. The same query also measures how much the client alone would have lost, its blind spot.
+
+```sql
+-- Daily reconciliation: tracking vs ERP, client blind spot and schema violations
+WITH tracking_orders AS (
+    SELECT
+        event_date,
+        uniqExact(order_id) AS tracked_unique_orders,
+        uniqExactIf(order_id, channel_source LIKE 'client_%') AS client_only_orders
+    FROM raw_tracking.events_valid FINAL
+    WHERE event_name = 'order_completed'
+      AND event_date = today() - 1
+    GROUP BY event_date
+),
+erp_orders AS (
+    SELECT
+        toDate(created_at) AS order_date,
+        uniqExact(order_id) AS erp_true_orders
+    FROM raw_erp.orders_cdc FINAL
+    WHERE toDate(created_at) = today() - 1
+      AND status = 'paid'
+    GROUP BY order_date
+)
+SELECT
+    e.order_date,
+    e.erp_true_orders,
+    t.tracked_unique_orders,
+    round((t.tracked_unique_orders - e.erp_true_orders) * 100.0 / e.erp_true_orders, 2) AS discrepancy_pct,
+    round((e.erp_true_orders - t.client_only_orders) * 100.0 / e.erp_true_orders, 1) AS client_blind_spot_pct,
+    (SELECT count() FROM raw_tracking.events_quarantine
+      WHERE quarantined_at >= now() - INTERVAL 24 HOUR) AS violations_24h
+FROM erp_orders AS e
+LEFT JOIN tracking_orders AS t ON e.order_date = t.event_date;
+```
+
+With the scenario's numbers, the typical day has 10,000 orders in the ERP. With server-side emission and deduplication on `event_id`, tracked orders are 10,000, so the gap is (10,000 − 10,000) / 10,000 = 0.00%. Orders seen by the client alone are 7,200, so the blind spot is (10,000 − 7,200) / 10,000 = 28.0%. The comparison makes the economic value of the server channel visible in a single column.
+
+## How to choose the channel for a new event
+
+For every event entering the tracking plan the decision is one question: who can observe this fact with certainty? If it exists only on the device, like a page view, a banner or an applied filter, it starts from the client. If it is a step of the transactional or authenticated funnel, like `user_registered`, `lead_submitted`, `checkout_started`, `order_completed`, `subscription_renewed`, it starts from the server. If it is the current state of a business entity, or a later refund, CDC carries it.
+
+The typical mistake in the move to the server is forgetting to forward from the browser to the backend the `anonymous_id` and the campaign parameters. If the server emits `order_completed` with `user_id = 42` but without the anonymous identifier that user had five minutes earlier, while clicking on the ad, 100% of orders are counted correctly and 0% are attributable to a campaign. The browser collects anonymous identity and traffic source, the server reads the same identity from the HTTP request and certifies the transaction.
+
+## Mistakes that make data unusable at the source
+
+Collection with no tracking plan, entrusted to the client alone and without validation, shows all the symptoms at once: three names for the same event, prices in different formats and counts that diverge from the database. Whoever tries to repair them downstream writes queries full of `OR` and cleanup functions, and redoes them with every new app version.
+
+### Tracking orders and payments only with a pixel in the browser
+
+The symptom is a constant loss between 15% and 35% of real revenue. It seems reasonable because the pixel is easy to install and marketing knows it. It happens because modern payments (3D Secure, wallets, bank transfer, buy-now-pay-later) often take the user to an external app: if the payment succeeds but the user doesn't return to the site, that purchase never existed for the client. Automatic subscription renewals happen with the computer off and are 100% invisible to the browser. The fix is to emit every business conversion from the backend.
+
+### Letting each developer choose names and types without a schema
+
+The symptom is a field called `orderId` on the web, `order_id` on iOS and `order_number` on Android, with different types. It happens because saying to track an event when the user buys, without delivering the payload specification, leaves interpretation to each person. Patching with `coalesce()` and regular expressions in dbt slows down queries and breaks with every version. The fix is a tracking plan with JSON Schema, used both by developers and by the collector.
+
+### Silently discarding invalid events instead of quarantining them
+
+The symptom is a volume drop after a release, with no visible error. It happens because the collector answers with a rejection and the message disappears: it looks like cleaning, but it hides the bug and loses the data. The fix is the quarantine table with the reason for the violation, an alert on the number of rows and a procedure to replay recovered events.
+
+## Check on the collection strategy
+
+The metric that certifies reliability is the reconciliation of transactions between tracking and the accounting database: daily gap under 1% on orders and revenue, close to zero on server-side events, and no event without a schema in the warehouse.
+
+1. A site records 6,000 orders in the ERP and its pixel counts 4,320. What is the client's blind spot and which channel covers it?
+
+<details>
+<summary>Show answer</summary>
+
+The blind spot is (6,000 − 4,320) / 6,000 = 1,680 / 6,000 = 28%. It is covered by server-side emission from the backend, which writes the event at the moment of payment confirmation. The ERP's CDC then serves as an independent accounting check.
+
+</details>
+
+2. Why must `event_id` be generated at the origin and not assigned by the collector on arrival?
+
+<details>
+<summary>Show answer</summary>
+
+Because a network retry or a refresh produces a second message with identical content: if the key were born on arrival, every copy would receive a different identifier and would be indistinguishable from a second purchase. With a key created at the event's birth, or derived from `order_id`, copies coincide and `ReplacingMergeTree` keeps one.
+
+</details>
+
+3. An Android release sends `revenue_eur` as a string. What must happen to those payloads and who is informed?
+
+<details>
+<summary>Show answer</summary>
+
+The validator rejects them from the main table and writes them to `events_quarantine` with the reason for the violation and the raw text. An alert on the number of violations notifies the mobile team named as owner in the tracking plan. Once the type is corrected, the events are replayed into the main table without losing data.
+
+</details>
+
+4. The server emits `order_completed` with `user_id` but without `anonymous_id`. The order count is correct. What breaks?
+
+<details>
+<summary>Show answer</summary>
+
+Attribution breaks: without the anonymous identifier you can't link the order to the pages viewed and to the click on the ad, so no campaign gets credit for the sale. The fix is to have the browser send the `anonymous_id` in the purchase request and carry it into the server-side event.
+
+</details>
