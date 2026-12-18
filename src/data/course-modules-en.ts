@@ -117,4 +117,12 @@ export const EN_COURSE_MODULES: Record<string, EnCourseModule> = {
     seoDescription:
       'Streaming mental model, topics, partitions, Schema Registry, CDC, stream processing and failure handling in Kafka.',
   },
+  'gestione-data-driven': {
+    title: 'Data-driven management and decision processes',
+    description:
+      'Brings data into the everyday way of deciding, with cadence, governance, decision memos and alignment across functions.',
+    seoTitle: 'Data-driven management and decisions | GinnyTech',
+    seoDescription:
+      'PDCA, OODA, HADI, decision memos, research ops, operating cadence and experimentation governance for data-driven organizations.',
+  },
 };
