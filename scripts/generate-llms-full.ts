@@ -35,7 +35,9 @@ async function main() {
 
     // Course lessons (Italian)
     const corsoFiles = (await glob("src/content/corso/**/*.mdx")).map(toPosix).sort();
-    sections.push(`## Course lessons (${corsoFiles.length})`);
+    // The top-level overview page (learning-path.mdx) is listed too but is not a lesson.
+    const lessonCount = corsoFiles.filter((f) => f.replace(/^src\/content\/corso\//, "").includes("/")).length;
+    sections.push(`## Course lessons (${lessonCount})`);
     sections.push("");
     for (const file of corsoFiles) {
         const raw = await fs.readFile(file, "utf-8");
