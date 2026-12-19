@@ -42,9 +42,9 @@ export const CH_LANDING_EN: ChPage = {
   label: 'ClickHouse consulting',
   title: 'ClickHouse consulting in Italy | GinnyTech',
   description:
-    'ClickHouse consulting in Italy with Andrii Dyshkantiuk, ClickHouse Certified Developer: assessment, implementation, migration and tuning. First 15-minute call.',
+    'ClickHouse consulting in Italy from a ClickHouse Certified Developer: assessment, implementation, migration and tuning. First 15-minute call.',
   h1: 'ClickHouse consulting in Italy: ClickHouse Certified Developer',
-  dateModified: '2026-12-15',
+  dateModified: '2026-12-19',
   kind: 'landing',
   faq: faqLandingEn,
 };
