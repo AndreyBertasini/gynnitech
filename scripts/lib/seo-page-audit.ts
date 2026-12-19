@@ -30,8 +30,20 @@ export type PageAudit = {
   proseText: string;
   /** Tutto il <body> (nav, footer, banner inclusi) senza script e codice. */
   bodyProse: string;
+  /**
+   * Un blocco per paragrafo, voce di elenco, cella, titolo o citazione del contenuto principale
+   * (senza codice e senza testi marcati con un'altra lingua): un solo paragrafo italiano in una
+   * pagina inglese si perde nel testo intero, ma non nel suo blocco.
+   */
+  blocks: PageBlock[];
+  /** Testi del JSON-LD (nomi, descrizioni, parole chiave), senza URL, date e codici lingua. */
+  jsonLdText: string[];
+  /** Testi negli attributi alt, aria-label, title, placeholder e nei meta og:/twitter:. */
+  attrText: string[];
   jsonLdTypes: string[];
 };
+
+export type PageBlock = { tag: string; text: string };
 
 const textOf = (node: Root | RootContent | Element): string => {
   if (node.type === 'text') return node.value;
@@ -65,6 +77,78 @@ const collectJsonLdTypes = (value: unknown, out: Set<string>) => {
   }
 };
 
+const LD_SKIP_KEYS = new Set(['@context', '@type', '@id', 'inLanguage']);
+
+/** Una stringa da leggere come testo: ha lettere e non è un URL, un percorso, un'ancora o una data. */
+const isTextual = (value: string) =>
+  /\p{L}/u.test(value) && !/^(?:[a-z][a-z0-9+.-]*:|\/|#|\d{4}-\d{2}-\d{2})/i.test(value.trim());
+
+const collectJsonLdText = (value: unknown, key: string | undefined, out: string[]) => {
+  if (typeof value === 'string') {
+    if (!(key && LD_SKIP_KEYS.has(key)) && isTextual(value)) out.push(strip(value));
+  } else if (Array.isArray(value)) {
+    value.forEach((item) => collectJsonLdText(item, key, out));
+  } else if (value && typeof value === 'object') {
+    Object.entries(value).forEach(([k, v]) => collectJsonLdText(v, k, out));
+  }
+};
+
+// Elementi che stanno dentro una riga di testo; ogni altro elemento è un blocco.
+const INLINE =
+  'a, abbr, b, bdi, bdo, br, cite, code, data, del, dfn, em, i, img, ins, kbd, label, mark, q, s, samp, small, span, strong, sub, sup, time, u, var, wbr';
+const isInline = (el: Element): boolean =>
+  matches(INLINE, el) && el.children.every((child) => child.type !== 'element' || isInline(child));
+
+/** Un elemento marcato con un'altra lingua (una citazione italiana in una pagina inglese) non fa testo. */
+const isForeign = (el: Element, pageLang: string) => {
+  const lang = attr(el, 'lang').toLowerCase();
+  return lang !== '' && !lang.startsWith(pageLang);
+};
+
+/** Il testo di ogni blocco: solo il suo, senza i blocchi annidati, che hanno il proprio. */
+const blocksOf = (root: Element, pageLang: string): PageBlock[] => {
+  const out: PageBlock[] = [];
+  const inlineText = (el: Element): string =>
+    el.children
+      .map((child) => (child.type === 'text' ? child.value : child.type === 'element' && !isForeign(child, pageLang) ? inlineText(child) : ''))
+      .join(' ');
+  const ownText = (el: Element) =>
+    el.children
+      .map((child) => {
+        if (child.type === 'text') return child.value;
+        return child.type === 'element' && isInline(child) && !isForeign(child, pageLang) ? inlineText(child) : '';
+      })
+      .join(' ');
+  const visit = (el: Element) => {
+    if (isForeign(el, pageLang)) return;
+    if (!isInline(el)) {
+      const text = strip(ownText(el));
+      if (text) out.push({ tag: el.tagName, text });
+    }
+    for (const child of el.children) if (child.type === 'element') visit(child);
+  };
+  visit(root);
+  return out;
+};
+
+/** alt, aria-label, title, placeholder e meta social: testo che nessun controllo sul corpo vede. */
+const attributeText = (tree: Root, pageLang: string): string[] => {
+  const out: string[] = [];
+  const push = (value: string) => {
+    if (isTextual(value)) out.push(strip(value));
+  };
+  const visit = (node: Root | Element) => {
+    for (const child of node.children) {
+      if (child.type !== 'element' || isForeign(child, pageLang)) continue;
+      for (const name of ['alt', 'ariaLabel', 'title', 'placeholder']) push(attr(child, name));
+      if (child.tagName === 'meta' && /^(?:og:|twitter:)/.test(attr(child, 'property') || attr(child, 'name'))) push(attr(child, 'content'));
+      visit(child);
+    }
+  };
+  visit(tree);
+  return out;
+};
+
 export const filePathToUrlPath = (relativeHtmlPath: string) => {
   const normalized = relativeHtmlPath.split(path.sep).join('/');
   if (normalized === 'index.html') return '/';
@@ -86,9 +170,13 @@ export const auditHtml = (html: string, relativeHtmlPath: string): PageAudit => 
   }
 
   const mainEl = (select('[data-pagefind-body]', tree) ?? select('main', tree) ?? select('body', tree)) as Element | undefined;
+  const pageLang = attr(htmlEl, 'lang').toLowerCase().split('-')[0];
   let mainText = '';
   let proseText = '';
-  const CODE = 'script, style, noscript, template, svg, pre, code, kbd, samp, .expressive-code, .katex, [translate="no"], .notranslate';
+  let blocks: PageBlock[] = [];
+  // Un elemento marcato con un'altra lingua (lang="it" in una pagina inglese) non fa testo della pagina.
+  const FOREIGN = pageLang ? `, [lang]:not([lang^="${pageLang}"])` : '';
+  const CODE = `script, style, noscript, template, svg, pre, code, kbd, samp, .expressive-code, .katex, [translate="no"], .notranslate${FOREIGN}`;
   const pruneSel = (node: Element, selector: string) => {
     node.children = node.children.filter((child) => {
       if (child.type !== 'element') return true;
@@ -120,19 +208,23 @@ export const auditHtml = (html: string, relativeHtmlPath: string): PageAudit => 
     const pruneCode = (node: Element) => {
       node.children = node.children.filter((child) => {
         if (child.type !== 'element') return true;
-        if (matches('pre, code, kbd, samp, .expressive-code, .katex', child)) return false;
+        if (matches(`pre, code, kbd, samp, .expressive-code, .katex${FOREIGN}`, child)) return false;
         pruneCode(child);
         return true;
       });
     };
     pruneCode(prose);
     proseText = strip(textOf(prose));
+    blocks = blocksOf(prose, pageLang);
   }
 
   const jsonLdTypes = new Set<string>();
+  const jsonLdText: string[] = [];
   for (const script of selectAll('script[type="application/ld+json"]', tree)) {
     try {
-      collectJsonLdTypes(JSON.parse(textOf(script)), jsonLdTypes);
+      const data: unknown = JSON.parse(textOf(script));
+      collectJsonLdTypes(data, jsonLdTypes);
+      collectJsonLdText(data, undefined, jsonLdText);
     } catch {
       jsonLdTypes.add('INVALID_JSON');
     }
@@ -156,6 +248,9 @@ export const auditHtml = (html: string, relativeHtmlPath: string): PageAudit => 
     mainText,
     proseText,
     bodyProse,
+    blocks,
+    jsonLdText,
+    attrText: attributeText(tree, pageLang),
     jsonLdTypes: [...jsonLdTypes].sort(),
   };
 };

@@ -7,7 +7,9 @@
  *  3. hreflang: se dichiarati, sono it-IT + en-US + x-default(=it), puntano a pagine buildate,
  *     indicizzabili, e la pagina di destinazione dichiara lo stesso gruppo (reciprocità);
  *     ogni pagina /en/ indicizzabile deve dichiararli;
- *  4. nessun testo italiano nelle pagine /en/ (title, description, H1, corpo senza codice);
+ *  4. nessun testo italiano nelle pagine /en/: title, description, H1, corpo senza codice, ogni
+ *     titolo e paragrafo preso da solo, JSON-LD, alt/aria-label/title. Una citazione italiana
+ *     legittima si marca con lang="it" e il gate la salta;
  * Sitemap: ogni <loc> esiste, è indicizzabile e ha canonical self; ogni pagina indicizzabile
  * è in una sitemap; lastmod, se presente, è una data valida non futura.
  * _redirects: nessuna regola copre una pagina reale; i target interni esistono.
@@ -15,7 +17,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { auditDist } from './lib/seo-page-audit';
-import { italianSignals } from './lib/italian-detector';
+import { isItalianBlock, italianSignals } from './lib/italian-detector';
 
 const distDir = path.resolve(process.env.DIST_DIR ?? 'dist');
 const errors: string[] = [];
@@ -68,6 +70,19 @@ for (const page of content) {
     // Interfaccia (nav, footer, banner): qui basta una parola italiana per fallire.
     const chrome = italianSignals(page.bodyProse.replace(page.proseText, ' '));
     if (chrome.strong.length > 0) fail(page.path, `testo italiano nell'interfaccia: ${chrome.strong.slice(0, 8).join(', ')}`);
+
+    // Italiano che il conteggio sull'intera pagina non vede: un titolo, un paragrafo, il JSON-LD
+    // che i motori leggono, gli alt e le aria-label. Una riga di errore per tipo e per pagina.
+    const sample = (items: string[]) => items.slice(0, 2).map((t) => `«${t.length > 80 ? `${t.slice(0, 80)}…` : t}»`).join(' · ');
+    const italian = (items: string[]) => items.filter((t) => italianSignals(t).strong.length > 0);
+    const jsonLd = italian(page.jsonLdText);
+    if (jsonLd.length > 0) fail(page.path, `testo italiano nel JSON-LD (${jsonLd.length}): ${sample(jsonLd)}`);
+    const attrs = italian(page.attrText);
+    if (attrs.length > 0) fail(page.path, `testo italiano in alt/aria-label/title/meta social (${attrs.length}): ${sample(attrs)}`);
+    const headings = italian(page.blocks.filter((b) => /^h[1-6]$/.test(b.tag)).map((b) => b.text));
+    if (headings.length > 0) fail(page.path, `titolo italiano nel corpo (${headings.length}): ${sample(headings)}`);
+    const paragraphs = page.blocks.map((b) => b.text).filter(isItalianBlock);
+    if (paragraphs.length > 0) fail(page.path, `paragrafo italiano nel corpo (${paragraphs.length}): ${sample(paragraphs)}`);
   }
 }
 
