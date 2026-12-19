@@ -353,7 +353,7 @@ export const chForm = {
     smallBefore: 'The button opens your email client with the text already filled in: this page sends no data to third-party servers. If you prefer,',
     smallBook: 'book 15 minutes directly',
     smallAfter: 'Data processing:',
-    privacy: 'privacy policy (Italian)',
+    privacy: 'privacy policy',
     mail: {
       subject: 'ClickHouse consulting request',
       greeting: 'Hi Andrii,',
