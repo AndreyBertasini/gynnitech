@@ -86,9 +86,9 @@ export const CH_PAGES: ChPage[] = [
     label: 'Consulenza ClickHouse',
     title: 'Consulenza ClickHouse in Italia | GinnyTech',
     description:
-      'Consulenza ClickHouse in Italia con Andrii Dyshkantiuk, ClickHouse Certified Developer: valutazione, implementazione, migrazione e ottimizzazione. Prima call di 15 minuti.',
+      'Consulenza ClickHouse in Italia da un ClickHouse Certified Developer: valutazione, implementazione, migrazione e ottimizzazione. Prima call di 15 minuti.',
     h1: 'Consulenza ClickHouse in Italia — ClickHouse Certified Developer',
-    dateModified: '2026-12-15',
+    dateModified: '2026-12-19',
     kind: 'landing',
     faq: faqLanding,
   },
