@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
-import { GITHUB_PROFILE_URL, LINKEDIN_URL } from '../consts';
+import { italianSignals } from '../../scripts/lib/italian-detector';
+import { GITHUB_PROFILE_URL, LINKEDIN_URL, SITE_DESCRIPTION, SITE_DESCRIPTION_EN } from '../consts';
 import { COURSE_MODULES } from '../data/course-modules';
 import {
   ORGANIZATION_ID,
@@ -97,5 +98,47 @@ describe('organizationNode', () => {
   test('type can be switched to EducationalOrganization', () => {
     expect(organizationNode('EducationalOrganization')['@type']).toBe('EducationalOrganization');
     expect(organizationNode()['@type']).toBe('Organization');
+  });
+});
+
+// Le pagine /en/ portano questi nodi nel JSON-LD: una sola stringa italiana lì è testo italiano
+// che Google legge in una pagina inglese.
+const stringsOf = (value: unknown, key = ''): string[] => {
+  if (typeof value === 'string') return key === '@id' || key === '@type' || /^(https?:|\d{4}-)/.test(value) ? [] : [value];
+  if (Array.isArray(value)) return value.flatMap((v) => stringsOf(v, key));
+  if (value && typeof value === 'object') return Object.entries(value).flatMap(([k, v]) => stringsOf(v, k));
+  return [];
+};
+
+describe('lingua EN dei nodi JSON-LD', () => {
+  test('personNode("en") è tutto in inglese e non espone descriptionEn', () => {
+    const node = personNode('en');
+    expect(node.description).toMatch(/^Andrii Dyshkantiuk is an Analytics Engineer/);
+    expect(node.knowsAbout).toContain('Agentic AI for data analysis');
+    expect(node.knowsAbout).not.toContain("Agentic AI per l'analisi dati");
+    expect(JSON.stringify(node)).not.toContain('descriptionEn');
+    for (const text of stringsOf(node)) expect(italianSignals(text).strong, text).toEqual([]);
+  });
+
+  test('organizationNode(…, "en") usa la descrizione inglese', () => {
+    for (const type of ['Organization', 'EducationalOrganization'] as const) {
+      const org = organizationNode(type, 'en');
+      expect(org.description).toBe(SITE_DESCRIPTION_EN);
+      for (const text of stringsOf(org)) expect(italianSignals(text).strong, text).toEqual([]);
+    }
+  });
+
+  test('senza lingua restano italiani, senza descriptionEn né apostrofi al posto delle accentate', () => {
+    expect(personNode('it')).toEqual(personNode());
+    expect(organizationNode().description).toBe(SITE_DESCRIPTION);
+    expect(SITE_DESCRIPTION).toContain('GinnyTech è la piattaforma');
+    expect(JSON.stringify(personNode())).not.toContain('descriptionEn');
+    expect((personNode().hasCredential as { description: string }[])[0].description).toMatch(/^Certificazione tecnica ufficiale/);
+  });
+
+  test('ogni credenziale ha la descrizione inglese', () => {
+    const credentials = personNode('en').hasCredential as { description: string }[];
+    expect(credentials).toHaveLength(3);
+    for (const cred of credentials) expect(cred.description).not.toMatch(/Certificazione|Accreditamento/);
   });
 });
