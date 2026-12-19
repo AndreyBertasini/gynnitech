@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { countCompletedLessons, LESSON_COMPLETED_EVENT } from '../utils/progress';
+import { PROGRESS_DASHBOARD_COPY, type ProgressLanguage } from '../utils/progress-copy';
 
 interface ModuleInfo {
   id: string;
@@ -7,13 +8,17 @@ interface ModuleInfo {
   icon: string;
   color: string;
   totalLessons: number;
+  /** Pagina del modulo; senza, il modulo italiano. */
+  href?: string;
 }
 
 interface Props {
   modules: ModuleInfo[];
+  lang?: ProgressLanguage;
 }
 
-export function ProgressDashboard({ modules }: Props) {
+export function ProgressDashboard({ modules, lang = 'it' }: Props) {
+  const copy = PROGRESS_DASHBOARD_COPY[lang];
   const [, setTick] = useState(0);
 
   const refresh = () => setTick((t) => t + 1);
@@ -53,7 +58,7 @@ export function ProgressDashboard({ modules }: Props) {
           }}
         >
           <span style={{ color: 'white', fontWeight: 700, fontSize: '1rem' }}>
-            Progresso totale
+            {copy.overall}
           </span>
           <span style={{ color: 'var(--color-accent)', fontWeight: 700, fontSize: '1.1rem' }}>
             {totalCompleted}/{totalLessons} ({overallPct}%)
@@ -86,13 +91,13 @@ export function ProgressDashboard({ modules }: Props) {
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <span style={{ width: 10, height: 10, borderRadius: '50%', background: '#22c55e' }} />
             <span style={{ color: '#64748b', fontSize: '0.78rem' }}>
-              {totalCompleted} completate
+              {totalCompleted} {copy.completed}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <span style={{ width: 10, height: 10, borderRadius: '50%', background: 'rgba(255,255,255,0.15)' }} />
             <span style={{ color: '#64748b', fontSize: '0.78rem' }}>
-              {totalLessons - totalCompleted} rimanenti
+              {totalLessons - totalCompleted} {copy.remaining}
             </span>
           </div>
         </div>
@@ -103,7 +108,7 @@ export function ProgressDashboard({ modules }: Props) {
         {moduleData.map((mod) => (
           <a
             key={mod.id}
-            href={`/course/${mod.id}`}
+            href={mod.href ?? `/course/${mod.id}`}
             style={{
               textDecoration: 'none',
               color: 'inherit',
