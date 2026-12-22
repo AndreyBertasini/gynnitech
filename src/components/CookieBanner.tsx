@@ -24,7 +24,7 @@ const copy = {
   it: {
     label: 'Privacy e cookie:',
     intro: 'usiamo dati tecnici necessari per far funzionare il sito. Google Analytics viene caricato solo se dai consenso.',
-    policyHref: '/cookie-policy',
+    policyHref: '/cookie-policy/',
     policyLink: 'Leggi la Cookie Policy.',
     reject: 'Rifiuta analytics',
     manage: 'Gestisci',
@@ -34,7 +34,7 @@ const copy = {
     techBadge: 'Sempre attivi',
     analyticsTitle: 'Analytics aggregati',
     analyticsText: 'Aiutano a capire quali contenuti funzionano. Restano disattivati finché non li abiliti.',
-    privacyHref: '/privacy',
+    privacyHref: '/privacy/',
     privacyLink: 'Privacy Policy',
     rejectAll: 'Rifiuta tutto',
     save: 'Salva preferenze',
