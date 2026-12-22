@@ -13,6 +13,8 @@ interface CourseCardProps {
   imageWidth?: number;
   imageHeight?: number;
   imageAlt?: string;
+  /** h2 quando la griglia sta subito sotto l'h1, h3 (predefinito) sotto un h2. */
+  headingLevel?: 2 | 3;
 }
 
 const IconMap: Record<string, LucideIcon> = {
@@ -30,8 +32,10 @@ export const CourseCard = ({
   imageWidth,
   imageHeight,
   imageAlt,
+  headingLevel = 3,
 }: CourseCardProps) => {
   const Icon = IconMap[iconName] || BookOpen;
+  const Heading = headingLevel === 2 ? 'h2' : 'h3';
   const moduleImageSrcSet = imageSrc?.startsWith('/course-module-images/')
     ? [450, 720, 900]
         .map((width) => {
@@ -73,9 +77,9 @@ export const CourseCard = ({
           </span>
         </div>
 
-        <h3 className="text-lg font-bold text-text-primary leading-tight mb-2 font-heading group-hover:text-accent transition-colors">
+        <Heading className="text-lg font-bold text-text-primary leading-tight mb-2 font-heading group-hover:text-accent transition-colors">
           {title}
-        </h3>
+        </Heading>
 
         <p className="text-sm leading-relaxed text-text-secondary mb-4 line-clamp-3">
           {description}

@@ -12,6 +12,8 @@ interface LessonCardProps {
   href: string;
   imageSrc?: string;
   imageAlt?: string;
+  /** h2 quando la griglia sta subito sotto l'h1, h3 (predefinito) sotto un h2. */
+  headingLevel?: 2 | 3;
 }
 
 export const LessonCard = ({
@@ -24,7 +26,9 @@ export const LessonCard = ({
   href,
   imageSrc,
   imageAlt,
+  headingLevel = 3,
 }: LessonCardProps) => {
+  const Heading = headingLevel === 2 ? 'h2' : 'h3';
   return (
     <a
       href={href}
@@ -70,9 +74,9 @@ export const LessonCard = ({
         </div>
       </div>
 
-      <h3 className="text-xl font-bold text-white mb-3 leading-snug group-hover:text-accent transition-colors font-audiowide tracking-wide">
+      <Heading className="text-xl font-bold text-white mb-3 leading-snug group-hover:text-accent transition-colors font-audiowide tracking-wide">
         {title}
-      </h3>
+      </Heading>
 
       <p
         className="text-sm text-slate-400 mb-6 flex-grow leading-relaxed font-sans"
