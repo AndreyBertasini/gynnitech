@@ -83,6 +83,9 @@ for (const page of content) {
     if (headings.length > 0) fail(page.path, `titolo italiano nel corpo (${headings.length}): ${sample(headings)}`);
     const paragraphs = page.blocks.map((b) => b.text).filter(isItalianBlock);
     if (paragraphs.length > 0) fail(page.path, `paragrafo italiano nel corpo (${paragraphs.length}): ${sample(paragraphs)}`);
+    // Grassetto Markdown non interpretato ("** testo:**") che resta a schermo.
+    const rawBold = page.blocks.map((b) => b.text).filter((text) => text.includes('**'));
+    if (rawBold.length > 0) fail(page.path, `asterischi Markdown visibili (${rawBold.length}): ${sample(rawBold)}`);
   }
 }
 
