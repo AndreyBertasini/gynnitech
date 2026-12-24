@@ -12,7 +12,7 @@ faqSchema:
   - question: "Why learn SQL for marketing?"
     answer: "Because marketing data lives in relational databases. SQL is the language to query them directly, without intermediaries. Those who know SQL do not depend on developers to answer data questions."
   - question: "What are the most useful SQL queries for marketing?"
-    answer: "The queries that matter: funnel conversion (from page view to order), cohort analysis (users by first-purchase date), and segmentation (by channel, device, and behavior). These three cover 80% of marketing questions."
+    answer: "Three families cover most daily work: the conversion funnel (from visit to order), cohort analysis by first purchase date and segmentation by channel, device and behaviour."
   - question: "SQL vs Excel: what is the difference?"
     answer: "Excel is fine for analysis on static data. SQL is necessary when data changes continuously, is large, or requires joins between tables. For e-commerce, SQL is often the only way."
   - question: "Which marketing roles require SQL in 2026?"
@@ -20,106 +20,532 @@ faqSchema:
 ---
 {/* geo-imprint: contesto:modello, contesto:piattaforma */}
 
-Waiting days for the data team to learn how many new customers came from Google this month, or what the real ROAS of the Black Friday campaign is, slows every decision. Many marketing teams lose dozens of hours a week on exactly these waits.
+Waiting for the data team to learn what a customer cost or which campaign pays for itself slows every budget decision. Here are 15 queries for a marketing team's recurring questions: revenue, acquisition cost, retention, funnel, attribution and segmentation.
 
-You can remove this bottleneck by querying the database directly. Here you find 15 ready-to-use queries covering about 90% of a marketing team's recurring questions. I wrote them for BigQuery, but you can easily adapt them to PostgreSQL, Snowflake or Redshift working on the typical tables of an e-commerce or SaaS business, such as `orders`, `sessions`, `marketing_spend` and `email_campaigns`.
+They are written in ClickHouse SQL and I ran them on a synthetic dataset with the schema below (ClickHouse 26). On other databases the logic holds, but functions such as `windowFunnel`, `argMin` and `lagInFrame` need rewriting.
 
-## Remove the waiting between marketing and data
+## The starting tables
 
-As early as 2012 Jonathan Rosenberg, former SVP of Products at Google, predicted that business decisions would pass to those able to read data directly, including marketers, product managers and sales directors. Today almost three quarters of CMOs name data literacy as the weakest skill in their teams, and the biggest difficulty concerns SQL.
-{/* GEO: claim senza fonte */}
+Five tables cover all the queries. Adapt names to your schema before running them: missing data, such as the channel on the order, has to be rebuilt upstream.
 
-When you depend on others for every extraction, reacting to the market becomes slow and costly. Every extra question needs a new ticket, lengthens campaign checks and stops you correcting budget while ad spend is still running.
+```sql
+CREATE TABLE orders
+(
+    order_id UInt64,
+    customer_id UInt64,
+    order_time DateTime,
+    revenue Decimal(12, 2),
+    channel LowCardinality(String),
+    campaign String
+)
+ENGINE = MergeTree ORDER BY (customer_id, order_time);
 
-## How to turn raw tables into decision metrics
+CREATE TABLE order_items
+(
+    order_id UInt64,
+    product_id UInt32,
+    quantity UInt16,
+    unit_price Decimal(12, 2)
+)
+ENGINE = MergeTree ORDER BY (order_id, product_id);
 
-Writing effective SQL lets you turn rows of events and orders into metrics for immediate decisions. Now to the technical tools that make these analyses possible.
+CREATE TABLE events
+(
+    event_time DateTime,
+    customer_id UInt64,
+    session_id UInt64,
+    event_name LowCardinality(String),
+    page String,
+    channel LowCardinality(String),
+    device LowCardinality(String)
+)
+ENGINE = MergeTree ORDER BY (customer_id, event_time);
 
-Marketing queries rest on three fundamental blocks: aggregations to sum revenue and cost, segmentations to split traffic by channel or device, and window functions such as `LAG()`, `LEAD()` and `ROW_NUMBER()` to compare periods. With these you calculate directly in SQL metrics such as revenue, CAC, retention, ROAS, conversion funnel and churn.
+CREATE TABLE marketing_spend
+(
+    day Date,
+    channel LowCardinality(String),
+    campaign String,
+    spend Decimal(12, 2)
+)
+ENGINE = MergeTree ORDER BY (day, channel, campaign);
 
-## Structure readable queries with CTEs and analytic functions
+CREATE TABLE email_campaigns
+(
+    campaign String,
+    sent_date Date,
+    delivered UInt32,
+    opens UInt32,
+    clicks UInt32,
+    revenue Decimal(12, 2)
+)
+ENGINE = MergeTree ORDER BY sent_date;
+```
 
-To avoid long queries that are hard to change, the 15 templates use Common Table Expressions (CTEs). Each CTE isolates a logical step, so you can read and correct data preparation separately from the final calculation.
+## Revenue and acquisition cost
 
-For example, the revenue by channel query uses `LAG()` to put current month revenue next to the previous one and calculate the percentage change at once. Likewise, the churn scoring query combines recency, frequency and monetary value into a single score flagging customers close to leaving.
+### Query 1: Revenue by channel and monthly change
 
-## Analyse funnel and customer value on real data
+`lagInFrame` reads the previous month of the same channel. The first month stays `NULL`.
 
-Looking at practical use cases, Query 7 on the conversion funnel follows the user from page view to completed purchase. Calculating drop-offs between one step and the next, you see at once where most traffic is lost and know where to act with UX tests.
+```sql
+WITH monthly AS
+(
+    SELECT
+        channel,
+        toStartOfMonth(order_time) AS month,
+        sum(revenue) AS rev
+    FROM orders
+    GROUP BY channel, month
+)
+SELECT
+    channel,
+    month,
+    rev,
+    lagInFrame(toNullable(rev)) OVER (
+        PARTITION BY channel ORDER BY month
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS prev_rev,
+    round(toFloat64(rev) / nullIf(toFloat64(prev_rev), 0) - 1, 3) AS growth
+FROM monthly
+ORDER BY channel, month;
+```
 
-A second useful example is Query 11 on historical CLV. Measuring average and median value by acquisition cohort, you check whether the quality of acquired customers is improving or worsening over time, validating choices on paid channels and retention.
+### Query 2: CAC by channel
 
-## Put the queries into practice on your dataset
+A customer is new in the month of their first order and is assigned to that order's channel. The `FULL JOIN` also keeps channels with spend and no customers.
 
-To start working on your numbers you need an e-commerce or SaaS dataset with tables for orders, sessions, marketing spend and GA4 events, plus the official BigQuery documentation. Proceed gradually according to your coding familiarity:
+```sql
+WITH first_orders AS
+(
+    SELECT
+        customer_id,
+        argMin(channel, order_time) AS channel,
+        toStartOfMonth(min(order_time)) AS month
+    FROM orders
+    GROUP BY customer_id
+),
+new_customers AS
+(
+    SELECT month, channel, count() AS customers
+    FROM first_orders
+    GROUP BY month, channel
+),
+spend AS
+(
+    SELECT toStartOfMonth(day) AS month, channel, sum(spend) AS cost
+    FROM marketing_spend
+    GROUP BY month, channel
+)
+SELECT
+    month,
+    channel,
+    cost,
+    customers,
+    round(toFloat64(cost) / nullIf(customers, 0), 2) AS cac
+FROM spend
+FULL JOIN new_customers USING (month, channel)
+ORDER BY month, channel;
+```
 
-- **Basic level**: activate the GA4 export to BigQuery and run Query 7 on the conversion funnel, then try changing the date range to see how step rates vary.
-- **Intermediate level**: adapt Query 1 (Revenue by Channel) and Query 4 (ROAS by Campaign) to your advertising table names, then save them as Scheduled Queries to update automatically.
-- **Advanced level**: set up a multi-touch attribution model with Query 12 and compare credit distribution with linear or time-decay models.
+### Query 4: ROAS by campaign
 
-## Avoid depending on prepackaged reports
+Spend and revenue are aggregated separately before the join: joining raw rows would multiply spend by the number of orders.
 
-The main obstacle is often believing SQL belongs only to developers. It is in fact a declarative language accessible to anyone who has to read numbers to take budget decisions.
+```sql
+WITH spend AS
+(
+    SELECT campaign, sum(spend) AS cost
+    FROM marketing_spend
+    WHERE day >= today() - 30
+    GROUP BY campaign
+),
+sales AS
+(
+    SELECT campaign, sum(revenue) AS rev
+    FROM orders
+    WHERE order_time >= today() - 30
+    GROUP BY campaign
+)
+SELECT
+    campaign,
+    cost,
+    rev,
+    round(toFloat64(rev) / nullIf(toFloat64(cost), 0), 2) AS roas
+FROM spend
+LEFT JOIN sales USING (campaign)
+ORDER BY roas DESC;
+```
 
-That said, there is a second frequent mistake: stopping at standard dashboards without ever exploring raw data. Prepackaged reports answer only the questions foreseen when they were created, making you miss anomalies and opportunities hidden in single segments.
+### Query 6: Average order value trend
 
-## Check your understanding before starting
+The four-week moving average smooths weekly noise.
 
-Before copying the templates into your editor, make sure these three key points are clear:
+```sql
+WITH weekly AS
+(
+    SELECT
+        toMonday(order_time) AS week,
+        count() AS orders_count,
+        avg(toFloat64(revenue)) AS aov
+    FROM orders
+    GROUP BY week
+)
+SELECT
+    week,
+    orders_count,
+    round(aov, 2) AS aov,
+    round(avg(weekly.aov) OVER (ORDER BY week ROWS BETWEEN 3 PRECEDING AND CURRENT ROW), 2) AS aov_4w
+FROM weekly
+ORDER BY week;
+```
 
-- Which SQL function compares values of consecutive rows? The answer is `LAG()` (or `LEAD()` for the next row).
-- Why automate reporting queries? Because data updates at a fixed cadence and repetitive manual extractions disappear.
-- How do you read a high churn score? It indicates a customer with high probability of leaving, on whom to start retention campaigns at once.
+### Query 9: Best and worst sellers
 
-## The 15 essential queries and when to run them
+Returns the top and bottom ten by revenue. Products with no sales do not appear.
 
-The table below summarises the 15 queries, main metric calculated, recommended frequency and operating context.
+```sql
+WITH products AS
+(
+    SELECT
+        product_id,
+        sum(quantity) AS units,
+        sum(quantity * unit_price) AS rev
+    FROM order_items
+    GROUP BY product_id
+),
+ranked AS
+(
+    SELECT
+        *,
+        row_number() OVER (ORDER BY rev DESC, product_id) AS best_rank,
+        row_number() OVER (ORDER BY rev ASC, product_id) AS worst_rank
+    FROM products
+)
+SELECT product_id, units, rev, best_rank, worst_rank
+FROM ranked
+WHERE best_rank <= 10 OR worst_rank <= 10
+ORDER BY best_rank;
+```
 
-| # | Query | Main metric | Ideal frequency | Use case |
-|---|---|---|---|---|
-| 1 | Revenue by Channel | Revenue YoY | Weekly | Budget allocation |
-| 2 | CAC by Channel | Customer Acquisition Cost | Monthly | Channel efficiency analysis |
-| 3 | Cohort Retention | Retention Rate | Weekly | Product monitoring |
-| 4 | ROAS by Campaign | Return on Ad Spend | Daily | Campaign optimisation |
-| 5 | Top Landing Pages | Conversion Rate | Weekly | A/B test prioritisation |
-| 6 | AOV Trend | Average Order Value | Weekly | Pricing strategy |
-| 7 | Funnel Analysis | Drop-off Identification | Weekly | UX optimisation |
-| 8 | Churn Scoring | Churn Risk | Weekly | Retention targeting |
-| 9 | Best/Worst Sellers | Product Revenue | Monthly | Inventory management |
-| 10 | Email Performance | Revenue per Email | Weekly | Email marketing strategy |
-| 11 | Historical CLV | Customer Lifetime Value | Monthly | Acquisition validation |
-| 12 | Multi-Touch Attribution | Channel Credit Allocation | Monthly | Marketing mix optimisation |
-| 13 | RFM Segmentation | Segment Health | Monthly | Customer targeting |
-| 14 | Device Funnel | Device-Specific Conversion | Weekly | Mobile optimisation priority |
-| 15 | Repeat Purchase | Repeat Rate | Monthly | Product-market fit signal |
+## Funnel, pages and email
 
-## Configure BigQuery with GA4 and automate reports
+### Query 5: Top landing pages by conversion rate
 
-The quickest way to start is unlocking access to raw data. Activate the link between GA4 and BigQuery, run the conversion funnel query on a seven-day range and check the totals match what you see in the platform.
+The landing page is the first page of the session. The `HAVING` filter drops low-traffic pages.
 
-Once familiar with the syntax, replace column names with those of your schema, schedule automatic execution and connect the resulting tables to your dashboard. In short, you turn scattered manual extractions into a reporting flow that updates itself.
+```sql
+WITH sessions AS
+(
+    SELECT
+        session_id,
+        argMinIf(page, event_time, event_name = 'page_view') AS landing_page,
+        max(event_name = 'purchase') AS converted
+    FROM events
+    WHERE event_time >= today() - 30
+    GROUP BY session_id
+)
+SELECT
+    landing_page,
+    count() AS visits,
+    round(avg(converted), 4) AS conversion_rate
+FROM sessions
+WHERE landing_page != ''
+GROUP BY landing_page
+HAVING visits >= 100
+ORDER BY conversion_rate DESC
+LIMIT 20;
+```
 
-## Compare periods and rank with window functions
+### Query 7: Conversion funnel
 
-The `OVER` and `PARTITION BY` clauses, with functions such as `LAG()`, `LEAD()`, `ROW_NUMBER()` and `RANK()`, handle the most complex analyses without weighing the query down with multiple self joins.
+`windowFunnel` counts how far each customer gets, in order, within 24 hours.
 
-With these commands you calculate seven or thirty day moving averages, compare this week's performance with the previous one and build rankings of best-selling products by category. So you overcome the structural limits of spreadsheets when working on millions of rows.
+```sql
+WITH funnel AS
+(
+    SELECT
+        customer_id,
+        windowFunnel(86400)(
+            event_time,
+            event_name = 'page_view',
+            event_name = 'add_to_cart',
+            event_name = 'begin_checkout',
+            event_name = 'purchase'
+        ) AS step
+    FROM events
+    WHERE event_time >= today() - 7
+    GROUP BY customer_id
+)
+SELECT
+    countIf(step >= 1) AS viewed,
+    countIf(step >= 2) AS added_to_cart,
+    countIf(step >= 3) AS checkout,
+    countIf(step >= 4) AS purchased,
+    round(purchased / nullIf(viewed, 0), 4) AS overall_rate
+FROM funnel;
+```
 
-## Work autonomously in growth and performance teams
+### Query 14: Funnel by device
 
-In 2023 SQL entered the top 10 skills requested in digital marketing, associated with a salary premium between 15% and 25%. Beyond pay, the operating advantage is immediate: a marketing manager who writes their own queries verifies hypotheses in minutes and moves budget more precisely than one who must wait for technical support.
+The same funnel split by device. A customer who starts on mobile and buys on desktop counts as lost on mobile.
 
-## Start today with the first query
+```sql
+WITH funnel AS
+(
+    SELECT
+        device,
+        customer_id,
+        windowFunnel(86400)(
+            event_time,
+            event_name = 'page_view',
+            event_name = 'add_to_cart',
+            event_name = 'begin_checkout',
+            event_name = 'purchase'
+        ) AS step
+    FROM events
+    WHERE event_time >= today() - 7
+    GROUP BY device, customer_id
+)
+SELECT
+    device,
+    countIf(step >= 1) AS viewed,
+    countIf(step >= 4) AS purchased,
+    round(purchased / nullIf(viewed, 0), 4) AS conversion_rate
+FROM funnel
+GROUP BY device
+ORDER BY conversion_rate DESC;
+```
 
-Open the GA4 export on BigQuery now, copy Query 7 on the conversion funnel and run it on last week's data. In a few minutes you will see at which step of the site users stop and have the first figure to act on completely on your own.
+### Query 10: Email performance
+
+Revenue per delivered email, with opens and clicks. Mail client privacy protections inflate opens, so decide on clicks and revenue.
+
+```sql
+SELECT
+    campaign,
+    sum(delivered) AS delivered_total,
+    round(sum(opens) / nullIf(delivered_total, 0), 4) AS open_rate,
+    round(sum(clicks) / nullIf(delivered_total, 0), 4) AS click_rate,
+    round(toFloat64(sum(revenue)) / nullIf(delivered_total, 0), 4) AS revenue_per_email
+FROM email_campaigns
+GROUP BY campaign
+ORDER BY revenue_per_email DESC;
+```
+
+## Customers: retention, value and risk
+
+### Query 3: Cohort retention
+
+Share of each cohort that orders again N months after the first purchase.
+
+```sql
+WITH cohorts AS
+(
+    SELECT customer_id, toStartOfMonth(min(order_time)) AS cohort
+    FROM orders
+    GROUP BY customer_id
+),
+activity AS
+(
+    SELECT DISTINCT customer_id, toStartOfMonth(order_time) AS month
+    FROM orders
+),
+retained AS
+(
+    SELECT
+        cohort,
+        dateDiff('month', cohort, month) AS month_n,
+        count() AS customers
+    FROM activity
+    INNER JOIN cohorts USING (customer_id)
+    GROUP BY cohort, month_n
+)
+SELECT
+    cohort,
+    month_n,
+    customers,
+    round(customers / max(customers) OVER (PARTITION BY cohort), 3) AS retention
+FROM retained
+ORDER BY cohort, month_n;
+```
+
+### Query 8: Churn scoring
+
+A rule-based score, not a predictive model: tune the thresholds to your repurchase cycle.
+
+```sql
+WITH customers AS
+(
+    SELECT
+        customer_id,
+        dateDiff('day', max(order_time), now()) AS recency_days,
+        count() AS frequency,
+        sum(revenue) AS monetary
+    FROM orders
+    GROUP BY customer_id
+)
+SELECT
+    customer_id,
+    recency_days,
+    frequency,
+    monetary,
+    multiIf(recency_days > 180, 3, recency_days > 90, 2, recency_days > 45, 1, 0)
+        + if(frequency = 1, 1, 0) AS churn_score
+FROM customers
+ORDER BY churn_score DESC, monetary DESC
+LIMIT 500;
+```
+
+### Query 11: Historical CLV by cohort
+
+Value already spent, not a forecast. Recent cohorts had less time, so compare them at equal age.
+
+```sql
+WITH customers AS
+(
+    SELECT
+        customer_id,
+        toStartOfMonth(min(order_time)) AS cohort,
+        sum(toFloat64(revenue)) AS value
+    FROM orders
+    GROUP BY customer_id
+)
+SELECT
+    cohort,
+    count() AS customers_count,
+    round(avg(value), 2) AS avg_clv,
+    round(quantileExact(0.5)(value), 2) AS median_clv
+FROM customers
+GROUP BY cohort
+ORDER BY cohort;
+```
+
+### Query 13: RFM segmentation
+
+`ntile(5)` splits customers into fifths by recency, frequency and monetary. 5 is always best.
+
+```sql
+WITH customers AS
+(
+    SELECT
+        customer_id,
+        max(order_time) AS last_order,
+        count() AS frequency,
+        sum(revenue) AS monetary
+    FROM orders
+    GROUP BY customer_id
+),
+scored AS
+(
+    SELECT
+        customer_id,
+        ntile(5) OVER (ORDER BY last_order ASC) AS r,
+        ntile(5) OVER (ORDER BY frequency ASC) AS f,
+        ntile(5) OVER (ORDER BY monetary ASC) AS m
+    FROM customers
+)
+SELECT
+    multiIf(r >= 4 AND f >= 4, 'champions',
+            r >= 4, 'recent',
+            f >= 4, 'at_risk_loyal',
+            r <= 2, 'dormant',
+            'middle') AS segment,
+    count() AS customers_count,
+    round(avg(m), 2) AS avg_monetary_score
+FROM scored
+GROUP BY segment
+ORDER BY customers_count DESC;
+```
+
+### Query 15: Repeat purchase rate
+
+Share of each cohort placing a second order within 90 days. Reads only cohorts that have had the full 90 days.
+
+```sql
+WITH customers AS
+(
+    SELECT
+        customer_id,
+        arraySort(groupArray(order_time)) AS order_times
+    FROM orders
+    GROUP BY customer_id
+)
+SELECT
+    toStartOfMonth(order_times[1]) AS cohort,
+    count() AS customers_count,
+    round(avg(length(order_times) >= 2
+              AND order_times[2] <= order_times[1] + INTERVAL 90 DAY), 3) AS repeat_rate_90d
+FROM customers
+WHERE toLastDayOfMonth(order_times[1]) <= today() - 90
+GROUP BY cohort
+ORDER BY cohort;
+```
+
+## Attribution
+
+### Query 12: Multi-touch attribution: linear and time decay
+
+Uses sessions from the 30 days before each order. In time decay the weight halves every 7 days. Orders with no tracked session are left out.
+
+```sql
+WITH touches AS
+(
+    SELECT customer_id, session_id, any(channel) AS channel, min(event_time) AS touch_time
+    FROM events
+    GROUP BY customer_id, session_id
+),
+paths AS
+(
+    SELECT
+        o.order_id AS order_id,
+        toFloat64(o.revenue) AS revenue,
+        t.channel AS channel,
+        pow(0.5, dateDiff('second', t.touch_time, o.order_time) / (7 * 86400)) AS decay
+    FROM orders AS o
+    INNER JOIN touches AS t ON t.customer_id = o.customer_id
+    WHERE t.touch_time <= o.order_time
+      AND t.touch_time >= o.order_time - INTERVAL 30 DAY
+),
+weighted AS
+(
+    SELECT
+        channel,
+        revenue / count() OVER (PARTITION BY order_id) AS linear_credit,
+        revenue * decay / sum(decay) OVER (PARTITION BY order_id) AS decay_credit
+    FROM paths
+)
+SELECT
+    channel,
+    round(sum(linear_credit), 2) AS linear_revenue,
+    round(sum(decay_credit), 2) AS time_decay_revenue
+FROM weighted
+GROUP BY channel
+ORDER BY linear_revenue DESC;
+```
+
+## When to run them
+
+| Frequency | Queries |
+|---|---|
+| Daily | 4 |
+| Weekly | 1, 5, 6, 7, 8, 10, 14 |
+| Monthly | 2, 3, 9, 11, 12, 13, 15 |
+
+## Checks before trusting the numbers
+
+- **Totals**: compare revenue and order count with your back office over the same period.
+- **Joins**: aggregate before joining, otherwise spend and revenue multiply.
+- **Time zones**: `today()` and `toStartOfMonth` follow the server time zone, not the ad account's.
+- **Current month**: it is partial, do not compare it with a closed one.
+- **Attribution**: it splits credit among touchpoints, it does not measure the causal effect of spend. That needs an [incrementality test](/en/blog/marketing-incrementality/).
 
 ## Frequently asked questions
-
 1. **Why learn SQL for marketing?**
 Marketing data lives in relational databases and SQL lets you query it directly. Knowing it, you answer operating questions yourself without waiting for the technical team.
 
 2. **Which SQL queries are most useful for marketing?**
-Three families cover about 80% of daily needs: conversion funnel analysis (from visit to order), cohort analysis by first purchase date and segmentation by channel, device and behaviour.
+Three families cover most daily work: the conversion funnel (from visit to order), cohort analysis by first purchase date and segmentation by channel, device and behaviour.
 
 3. **What is the difference between using SQL and Excel?**
 Excel works well on static extracts and small files. SQL becomes essential when data updates continuously, exceeds spreadsheet row limits or requires joining several tables, as often happens in e-commerce.
