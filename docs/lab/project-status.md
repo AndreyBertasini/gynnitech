@@ -2,7 +2,8 @@
 
 | Voce | Stato |
 |---|---|
-| 06: ambiente, esperimenti, risultati grezzi | completato ed eseguito |
+| 06: ambiente, esperimenti, risultati grezzi | completato ed eseguito; recupero provato |
+| 06: crash con `deduplicate_blocks_in_dependent_materialized_views` | non misurabile con lo strumento attuale |
 | 06: articolo IT ed EN | scritto; non riletto dall'autore |
 | Pagina /lab/ e /en/lab/ | completata |
 | 05: 500 casi, riferimenti SQL e Python | completato, 0 discordanze |

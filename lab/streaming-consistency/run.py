@@ -275,24 +275,38 @@ def scenario_restart(t):
     return {"segnale": "SIGTERM (stop ordinato)", "prove": [crash_once(t, "TERM", i) for i in range(5)]}
 
 
+def scenario_dedup_mv(t):
+    """Stesso consumo senza guasti, con deduplicate_blocks_in_dependent_materialized_views=1 nel profilo."""
+    profile = "/etc/clickhouse-server/users.d/lab_dedup_mv.xml"
+    xml = ("<clickhouse><profiles><default><deduplicate_blocks_in_dependent_materialized_views>1"
+           "</deduplicate_blocks_in_dependent_materialized_views></default></profiles></clickhouse>")
+    errors = ("SELECT ifNull(sum(value), 0) FROM system.errors WHERE name='LOGICAL_ERROR'")
+    compose("exec", "-T", "clickhouse", "sh", "-c", f"echo '{xml}' > {profile}")
+    try:
+        q("SYSTEM RELOAD CONFIG")
+        before = int(q(errors))
+        db, _, group, sent = start("dedupmv", payloads())
+        for table in ("raw", "dedup", "daily"):
+            q(f"ALTER TABLE {db}.{table} MODIFY SETTING non_replicated_deduplication_window = 1000")
+        attach_views(db)
+        time.sleep(180)
+        out = {"inviati": sent, "secondi_osservati": 180, "righe_raw": int(q(f"SELECT count() FROM {db}.raw")),
+               "lag": lag(group), "logical_error": int(q(errors)) - before}
+        q(f"DROP DATABASE {db} SYNC")
+        return out
+    finally:
+        compose("exec", "-T", "clickhouse", "rm", "-f", profile)
+        q("SYSTEM RELOAD CONFIG")
+
+
 def scenario_crash_window(t):
     """Allarga di proposito la finestra tra scrittura e commit con una view lenta, poi SIGKILL.
 
-    Tre bracci: default; finestra di deduplica dei blocchi sulle tabelle; finestra più
-    deduplicate_blocks_in_dependent_materialized_views nel profilo del server.
+    Due bracci: default; finestra di deduplica dei blocchi sulle tabelle.
     """
     out = {"segnale": "SIGKILL", "nota": "guasto provocato: una view con sleep(2.5) per blocco ritarda il commit", "bracci": {}}
-    profile = "/etc/clickhouse-server/users.d/lab_dedup_mv.xml"
-    for arm in ("finestra_piu_mv", "default", "solo_finestra"):
+    for arm in ("default", "solo_finestra"):
         trials = []
-        if arm == "finestra_piu_mv":
-            xml = ("<clickhouse><profiles><default><deduplicate_blocks_in_dependent_materialized_views>1"
-                   "</deduplicate_blocks_in_dependent_materialized_views></default></profiles></clickhouse>")
-            compose("exec", "-T", "clickhouse", "sh", "-c", f"echo '{xml}' > {profile}")
-            q("SYSTEM RELOAD CONFIG")
-        else:
-            compose("exec", "-T", "clickhouse", "rm", "-f", profile)
-            q("SYSTEM RELOAD CONFIG")
         for i in range(4):
             db, _, group, _ = start(f"win_{arm}{i}", payloads())
             if arm != "default":
@@ -314,8 +328,6 @@ def scenario_crash_window(t):
             trials.append({"scritto_al_guasto": snap, "viste": measure(db, t), "offset": offsets_report(db)})
             q(f"DROP DATABASE {db} SYNC")
         out["bracci"][arm] = trials
-    compose("exec", "-T", "clickhouse", "rm", "-f", profile)
-    q("SYSTEM RELOAD CONFIG")
     return out
 
 
@@ -396,7 +408,7 @@ def scenario_final_cost(_):
 
 SCENARIOS = {f.__name__[len("scenario_"):]: f for f in (
     scenario_baseline, scenario_producer_duplicates, scenario_replay, scenario_crash,
-    scenario_restart, scenario_crash_window, scenario_schema_drift, scenario_final_cost)}
+    scenario_restart, scenario_dedup_mv, scenario_crash_window, scenario_schema_drift, scenario_final_cost)}
 
 
 def environment():
