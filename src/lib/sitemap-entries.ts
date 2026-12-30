@@ -24,6 +24,7 @@ export type SitemapEntry = { path: string; lastmod?: Date };
 const STATIC_IT_PAGES: Array<{ path: string; source: string }> = [
   { path: '/', source: 'src/pages/index.astro' },
   { path: '/about/', source: 'src/pages/about.astro' },
+  { path: '/lab/', source: 'src/components/lab/LabPage.astro' },
   { path: '/contact/', source: 'src/pages/contact.astro' },
   { path: '/newsletter/', source: 'src/pages/newsletter.astro' },
   { path: '/perche-questo-corso/', source: 'src/pages/perche-questo-corso.astro' },

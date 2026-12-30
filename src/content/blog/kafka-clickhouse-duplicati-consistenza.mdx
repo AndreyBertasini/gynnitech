@@ -1,0 +1,155 @@
+---
+title: "Kafka e ClickHouse non sono d'accordo: duplicati, riavvii e campi rinominati"
+seoTitle: "Kafka e ClickHouse: duplicati e consistenza dei dati"
+description: "Un milione di eventi, guasti provocati e verità nota: dove Kafka e ClickHouse divergono, cosa risolve FINAL e come ricostruire un aggregato sbagliato."
+category: "Data Engineering"
+date: "2026-12-30"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Il Kafka engine di ClickHouse garantisce exactly-once?"
+    answer: "No. La documentazione lo descrive come at-least-once: in alcune circostanze un blocco già inserito viene letto di nuovo."
+  - question: "ReplacingMergeTree basta a eliminare i duplicati?"
+    answer: "Solo sulla tabella che lo usa, e solo in lettura con FINAL o dopo i merge. Gli aggregati costruiti con materialized view sul flusso di ingresso non vengono corretti."
+  - question: "Come si corregge un aggregato gonfiato dai duplicati?"
+    answer: "Si ricostruisce in una tabella nuova a partire dai dati deduplicati e la si scambia con EXCHANGE TABLES, dopo aver fermato il consumo."
+---
+
+Il fatturato in dashboard non torna con il gestionale, la tabella dei dettagli sembra corretta e nessun log segnala errori. Ho costruito un banco di prova Kafka → ClickHouse per vedere quali guasti producono questa situazione, con un milione di ordini sintetici di cui il totale esatto è noto in anticipo.
+
+## In sintesi
+
+| Guasto provocato | Tabella grezza | ReplacingMergeTree + FINAL | Aggregato da materialized view |
+|---|---|---|---|
+| Il produttore invia 19.883 doppioni (2%) | +1,99% ricavi | esatto | +1,99% ricavi |
+| Offset riavvolto del 10% | +10,01% | esatto | +10,01% |
+| SIGKILL durante il consumo, con il commit degli offset rallentato apposta | doppioni in 4 prove su 5 | esatto | esatto |
+| Campo `amount` rinominato nell'1% dei messaggi | −0,99% | −0,99% | −0,99% |
+
+`FINAL` protegge una tabella, non ciò che è stato calcolato a fianco. E contro un campo rinominato la deduplica non serve a nulla.
+
+## L'architettura di prova
+
+Un broker Kafka 4.1 con 4 partizioni, un nodo ClickHouse 25.8 e un topic letto dal Kafka engine. Tre materialized view scrivono lo stesso flusso in tre tabelle:
+
+- `raw`, un MergeTree che conserva partizione e offset di ogni riga;
+- `dedup`, un ReplacingMergeTree con chiave `(event_time, event_id)`;
+- `daily`, un SummingMergeTree con ordini e ricavi per giorno, cioè la tabella che una dashboard interrogherebbe.
+
+```mermaid
+flowchart LR
+  P[Produttore] --> K[(Kafka)]
+  K --> Q[Kafka engine]
+  Q --> R[raw]
+  Q --> D[dedup]
+  Q --> A[daily]
+```
+
+La verità di riferimento è calcolata dal generatore, non dal database sotto prova. Senza guasti le quattro letture (`raw`, `dedup`, `dedup FINAL`, `daily`) danno esattamente 1.000.000 di ordini e gli stessi ricavi al centesimo.
+
+## Doppioni dal produttore
+
+Ho rispedito il 2% dei messaggi, con un ritardo casuale fino a metà flusso. È il caso di un'applicazione che ritenta un invio di cui non ha ricevuto conferma: per Kafka sono messaggi nuovi, con offset nuovi.
+
+Con i merge fermati (`SYSTEM STOP MERGES`, per osservare lo stato non unito), `dedup` letta senza `FINAL` sovrastima i ricavi dell'1,56%: elimina subito solo i doppioni che capitano nello stesso blocco di inserimento. Dopo `OPTIMIZE FINAL` è esatta. `daily` resta a +1,99% anche dopo l'ottimizzazione, perché il SummingMergeTree somma ciò che riceve e non sa che due righe erano lo stesso ordine.
+
+## Rilettura dello stesso intervallo
+
+Ho staccato la tabella Kafka, riportato indietro il consumer group di 25.000 offset per partizione e riattaccato. Succede in modo involontario dopo un ripristino o un reset sbagliato.
+
+Qui le posizioni Kafka salvate in `raw` permettono di distinguere i due problemi:
+
+```sql
+SELECT
+    count() - uniqExact(k_partition, k_offset) AS riconsegnate,
+    uniqExact(k_partition, k_offset) - uniqExact(event_id) AS doppi_dal_produttore
+FROM raw;
+```
+
+Dopo il riavvolgimento la prima colonna vale 100.000 e la seconda 0. Con i doppioni del produttore era il contrario: 0 e 19.883. La prima indica un problema del consumatore, la seconda uno a monte. Senza `_partition` e `_offset` salvati non si distinguono.
+
+## Crash e riavvii: cosa è successo davvero
+
+SEGNAPOSTO_CRASH
+
+## Il campo rinominato
+
+L'1% dei messaggi arriva con `amount_eur` al posto di `amount`, come dopo un rilascio non coordinato. Con le impostazioni predefinite (`input_format_skip_unknown_fields = 1`) ClickHouse ignora il campo sconosciuto e scrive `0` in `amount`. Il conteggio degli ordini resta perfetto, 10.000 righe hanno importo zero, i ricavi scendono dello 0,99% e non compare alcun errore.
+
+La contromisura provata è rifiutare i campi sconosciuti e mandare i messaggi errati in una tabella di scarto:
+
+```sql
+CREATE TABLE queue (...) ENGINE = Kafka
+SETTINGS kafka_format = 'JSONEachRow',
+         kafka_handle_error_mode = 'stream',
+         input_format_skip_unknown_fields = 0;
+
+CREATE MATERIALIZED VIEW mv_dead TO dead AS
+SELECT _partition, _offset, _error, _raw_message
+FROM queue WHERE length(_error) > 0;
+```
+
+Risultato: 990.000 righe valide, 10.000 nello scarto con il messaggio originale, nessuna persa. Ogni view di destinazione deve filtrare `length(_error) = 0`. Il prezzo: ogni campo nuovo, anche innocuo, finisce nello scarto finché lo schema non viene aggiornato. Serve un allarme sul numero di righe scartate.
+
+## Recupero
+
+Per un aggregato gonfiato la procedura è ricostruire e scambiare:
+
+```sql
+DETACH TABLE queue PERMANENTLY;          -- resta staccata anche dopo un riavvio
+CREATE TABLE daily_new AS daily;
+INSERT INTO daily_new
+SELECT toDate(event_time), count(), sum(amount) FROM dedup FINAL GROUP BY 1;
+EXCHANGE TABLES daily AND daily_new;
+ATTACH TABLE queue;
+```
+
+Dopo lo scambio la materialized view scrive nella tabella che ora si chiama `daily`. Nella prova, con il consumo di nuovo attivo, i nuovi eventi arrivano nella tabella scambiata. Su un milione di righe creazione, inserimento e scambio hanno impiegato SEGNAPOSTO_REBUILD secondi: un valore che non si può estrapolare a volumi di produzione. Il passaggio si basa su `dedup`: se anche quella è incompleta, si riparte da Kafka finché la retention lo consente.
+
+## Quanto costa leggere senza duplicati
+
+Somma giornaliera su una tabella con il 2% di doppioni, cache calda, 30 misure dopo 3 di riscaldamento, tempo lato server:
+
+| Righe uniche | Stato | Senza deduplica (errato se non unito) | `FINAL` | `LIMIT 1 BY event_id` |
+|---|---|---|---|---|
+| 1 milione | non unito | 12 ms | 27 ms | 325 ms |
+| 1 milione | dopo OPTIMIZE | 12 ms | 11 ms | 320 ms |
+| 10 milioni | non unito | 41 ms | 158 ms | 4.064 ms |
+| 10 milioni | dopo OPTIMIZE | 40 ms | 41 ms | 3.936 ms |
+
+Sono mediane. A 10 milioni di righe non unite il p95 è 203 ms per `FINAL` contro 51 ms senza, e il picco di memoria 59 MiB contro 9. La deduplica con `LIMIT 1 BY` scritta in query in questa prova è da circa 27 (1 milione) a 100 volte (10 milioni) più lenta di una lettura semplice. Con dieci parti e una sola partizione mensile, `FINAL` è un costo accettabile; con molte parti e partizioni il risultato può essere diverso, e va misurato sui propri dati.
+
+## Cosa cambierei in produzione
+
+1. Salvare sempre `_partition` e `_offset`: costano due colonne e permettono di distinguere una riconsegna da un doppio invio.
+2. Non alimentare aggregati additivi direttamente dal flusso se un doppione ha conseguenze economiche. Calcolarli dalla tabella deduplicata con un refresh periodico, accettando il ritardo.
+3. Rifiutare i campi sconosciuti e monitorare la tabella di scarto.
+4. Riconciliare ogni giorno conteggi e importi con la fonte, non solo controllare che il consumo sia senza lag.
+
+## Quando questa architettura non serve
+
+Se i dati arrivano a lotti ogni ora, un caricamento idempotente per intervallo è più semplice del Kafka engine e la maggior parte dei problemi qui sopra non nasce. Se serve exactly-once verso ClickHouse, va valutato il connettore Kafka Connect ufficiale: in questa prova non è stato testato.
+
+## Limiti
+
+- Un solo nodo, un solo broker, nessuna replica: niente qui riguarda failover, rebalance tra più consumatori o rete inaffidabile.
+- Le proporzioni dei guasti (2%, 10%, 1%) sono scelte per il test. Dicono come reagisce il sistema, non quanto spesso succede.
+- `kill` di un container non equivale a togliere corrente a un server.
+- Eventi in ritardo ed evoluzione dello schema compatibile non sono stati provati.
+- La chiave di deduplica contiene `event_time`: un doppione con orario diverso non verrebbe riconosciuto.
+- Macchina di prova: 4 vCPU, 15 GiB di RAM, ambiente virtualizzato. I tempi contano come rapporti, non come valori assoluti.
+
+## Riprodurre
+
+```bash
+cd lab/streaming-consistency
+docker compose up -d
+pip install -r requirements.txt
+python3 run.py all
+```
+
+I risultati grezzi, con ambiente e data di esecuzione, sono nella cartella [`results`](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/streaming-consistency/results). Codice e testo sono stati preparati con un assistente AI. Per le basi di Kafka c'è il [modulo del corso](/course/kafka-streaming/), e l'altro studio del laboratorio è descritto in [GinnyTech Data & AI Lab](/lab/).
+
+## Riferimenti
+
+- [ClickHouse: Kafka table engine](https://clickhouse.com/docs/integrations/kafka/kafka-table-engine)
+- [ClickHouse: deduplica degli insert](https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries)

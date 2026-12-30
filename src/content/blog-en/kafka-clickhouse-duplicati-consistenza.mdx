@@ -1,0 +1,157 @@
+---
+enSlug: "kafka-clickhouse-consistency-duplicates"
+translationReviewed: true
+title: "When Kafka and ClickHouse disagree: duplicates, restarts and renamed fields"
+seoTitle: "Kafka and ClickHouse: duplicates and data consistency"
+description: "One million events, injected faults and a known truth: where Kafka and ClickHouse diverge, what FINAL fixes and how to rebuild a wrong aggregate."
+category: "Data Engineering"
+date: "2026-12-30"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Does the ClickHouse Kafka engine guarantee exactly-once?"
+    answer: "No. The documentation describes it as at-least-once: in some circumstances a block that was already inserted is read again."
+  - question: "Is ReplacingMergeTree enough to remove duplicates?"
+    answer: "Only on the table that uses it, and only when read with FINAL or after merges. Aggregates built by materialized views on the incoming stream are not corrected."
+  - question: "How do you fix an aggregate inflated by duplicates?"
+    answer: "Rebuild it into a new table from deduplicated data and swap it with EXCHANGE TABLES, after stopping consumption."
+---
+
+Revenue on the dashboard does not match the source system, the detail table looks right and no log reports an error. I built a Kafka → ClickHouse test bench to see which faults produce this, with one million synthetic orders whose exact total is known in advance.
+
+## Summary
+
+| Injected fault | Raw table | ReplacingMergeTree + FINAL | Materialized view aggregate |
+|---|---|---|---|
+| Producer sends 19,883 duplicates (2%) | +1.99% revenue | exact | +1.99% revenue |
+| Offset rewound by 10% | +10.01% | exact | +10.01% |
+| SIGKILL during consumption, with offset commit deliberately slowed | duplicates in 4 of 5 trials | exact | exact |
+| `amount` field renamed in 1% of messages | −0.99% | −0.99% | −0.99% |
+
+`FINAL` protects one table, not what was computed next to it. And deduplication does nothing against a renamed field.
+
+## Test architecture
+
+One Kafka 4.1 broker with 4 partitions, one ClickHouse 25.8 node and one topic read by the Kafka engine. Three materialized views write the same stream into three tables:
+
+- `raw`, a MergeTree that keeps the partition and offset of every row;
+- `dedup`, a ReplacingMergeTree keyed on `(event_time, event_id)`;
+- `daily`, a SummingMergeTree with orders and revenue per day, the table a dashboard would query.
+
+```mermaid
+flowchart LR
+  P[Producer] --> K[(Kafka)]
+  K --> Q[Kafka engine]
+  Q --> R[raw]
+  Q --> D[dedup]
+  Q --> A[daily]
+```
+
+The reference truth is computed by the generator, not by the database under test. With no faults all four reads (`raw`, `dedup`, `dedup FINAL`, `daily`) return exactly 1,000,000 orders and the same revenue to the cent.
+
+## Duplicates from the producer
+
+I resent 2% of messages, with a random delay of up to half the stream. This is an application retrying a send it got no acknowledgement for: to Kafka these are new messages with new offsets.
+
+With merges stopped (`SYSTEM STOP MERGES`, to observe the unmerged state), `dedup` read without `FINAL` overstates revenue by 1.56%: it only removes at once the duplicates that land in the same insert block. After `OPTIMIZE FINAL` it is exact. `daily` stays at +1.99% even after optimizing, because SummingMergeTree adds up what it receives and does not know two rows were the same order.
+
+## Reading the same range again
+
+I detached the Kafka table, moved the consumer group back by 25,000 offsets per partition and attached it again. This happens by accident after a restore or a wrong reset.
+
+Here the Kafka positions stored in `raw` tell the two problems apart:
+
+```sql
+SELECT
+    count() - uniqExact(k_partition, k_offset) AS redelivered,
+    uniqExact(k_partition, k_offset) - uniqExact(event_id) AS producer_duplicates
+FROM raw;
+```
+
+After the rewind the first column is 100,000 and the second 0. With producer duplicates it was the opposite: 0 and 19,883. The first points to the consumer, the second to something upstream. Without stored `_partition` and `_offset` you cannot tell them apart.
+
+## Crashes and restarts: what actually happened
+
+PLACEHOLDER_CRASH
+
+## The renamed field
+
+1% of messages arrive with `amount_eur` instead of `amount`, as after an uncoordinated release. With default settings (`input_format_skip_unknown_fields = 1`) ClickHouse ignores the unknown field and writes `0` into `amount`. The order count stays perfect, 10,000 rows have a zero amount, revenue drops by 0.99% and no error appears.
+
+The countermeasure tested is to reject unknown fields and send bad messages to a dead-letter table:
+
+```sql
+CREATE TABLE queue (...) ENGINE = Kafka
+SETTINGS kafka_format = 'JSONEachRow',
+         kafka_handle_error_mode = 'stream',
+         input_format_skip_unknown_fields = 0;
+
+CREATE MATERIALIZED VIEW mv_dead TO dead AS
+SELECT _partition, _offset, _error, _raw_message
+FROM queue WHERE length(_error) > 0;
+```
+
+Result: 990,000 valid rows, 10,000 in the dead-letter table with the original message, none lost. Every destination view must filter on `length(_error) = 0`. The price: every new field, even a harmless one, goes to the dead-letter table until the schema is updated. You need an alert on the number of rejected rows.
+
+## Recovery
+
+For an inflated aggregate the procedure is rebuild and swap:
+
+```sql
+DETACH TABLE queue PERMANENTLY;          -- stays detached after a restart
+CREATE TABLE daily_new AS daily;
+INSERT INTO daily_new
+SELECT toDate(event_time), count(), sum(amount) FROM dedup FINAL GROUP BY 1;
+EXCHANGE TABLES daily AND daily_new;
+ATTACH TABLE queue;
+```
+
+After the swap the materialized view writes into the table now named `daily`. In the test, after consumption resumed, new events landed in the swapped table. On one million rows create, insert and swap took PLACEHOLDER_REBUILD seconds, a figure that cannot be extrapolated to production volumes. The step relies on `dedup`: if that one is incomplete too, you replay from Kafka as long as retention allows.
+
+## The cost of reading without duplicates
+
+Daily sum on a table with 2% duplicates, warm cache, 30 measurements after 3 warm-ups, server-side time:
+
+| Unique rows | State | No deduplication (wrong if unmerged) | `FINAL` | `LIMIT 1 BY event_id` |
+|---|---|---|---|---|
+| 1 million | unmerged | 12 ms | 27 ms | 325 ms |
+| 1 million | after OPTIMIZE | 12 ms | 11 ms | 320 ms |
+| 10 million | unmerged | 41 ms | 158 ms | 4,064 ms |
+| 10 million | after OPTIMIZE | 40 ms | 41 ms | 3,936 ms |
+
+These are medians. At 10 million unmerged rows p95 is 203 ms with `FINAL` against 51 ms without, and peak memory 59 MiB against 9. Deduplicating in the query with `LIMIT 1 BY` was roughly 27 times (1 million) to 100 times (10 million) slower than a plain read in this test. With ten parts and a single monthly partition `FINAL` is an acceptable cost; with many parts and partitions the result may differ, so measure on your own data.
+
+## What I would change in production
+
+1. Always store `_partition` and `_offset`: two columns that tell a redelivery apart from a double send.
+2. Do not feed additive aggregates straight from the stream if a duplicate has financial consequences. Compute them from the deduplicated table with a periodic refresh, and accept the delay.
+3. Reject unknown fields and monitor the dead-letter table.
+4. Reconcile counts and amounts with the source every day, not just check that consumer lag is zero.
+
+## When you do not need this architecture
+
+If data arrives in hourly batches, an idempotent load per interval is simpler than the Kafka engine and most problems above never arise. If you need exactly-once into ClickHouse, evaluate the official Kafka Connect sink: it was not tested here.
+
+## Limitations
+
+- One node, one broker, no replication: nothing here covers failover, rebalancing across consumers or an unreliable network.
+- The fault proportions (2%, 10%, 1%) were chosen for the test. They show how the system reacts, not how often this happens.
+- Killing a container is not the same as cutting power to a server.
+- Late events and compatible schema evolution were not tested.
+- The deduplication key includes `event_time`: a duplicate with a different timestamp would not be recognised.
+- Test machine: 4 vCPU, 15 GiB RAM, virtualised. Read the timings as ratios, not absolute values.
+
+## Reproduce
+
+```bash
+cd lab/streaming-consistency
+docker compose up -d
+pip install -r requirements.txt
+python3 run.py all
+```
+
+Raw results, with environment and run date, are in the [`results`](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/streaming-consistency/results) folder. Code and text were prepared with an AI assistant. The other study of the lab is described in [GinnyTech Data & AI Lab](/en/lab/).
+
+## References
+
+- [ClickHouse: Kafka table engine](https://clickhouse.com/docs/integrations/kafka/kafka-table-engine)
+- [ClickHouse: deduplicating inserts](https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries)
