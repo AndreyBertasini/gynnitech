@@ -283,12 +283,15 @@ def scenario_crash_window(t):
     """
     out = {"segnale": "SIGKILL", "nota": "guasto provocato: una view con sleep(2.5) per blocco ritarda il commit", "bracci": {}}
     profile = "/etc/clickhouse-server/users.d/lab_dedup_mv.xml"
-    for arm in ("default", "solo_finestra", "finestra_piu_mv"):
+    for arm in ("finestra_piu_mv", "default", "solo_finestra"):
         trials = []
         if arm == "finestra_piu_mv":
             xml = ("<clickhouse><profiles><default><deduplicate_blocks_in_dependent_materialized_views>1"
                    "</deduplicate_blocks_in_dependent_materialized_views></default></profiles></clickhouse>")
             compose("exec", "-T", "clickhouse", "sh", "-c", f"echo '{xml}' > {profile}")
+            q("SYSTEM RELOAD CONFIG")
+        else:
+            compose("exec", "-T", "clickhouse", "rm", "-f", profile)
             q("SYSTEM RELOAD CONFIG")
         for i in range(4):
             db, _, group, _ = start(f"win_{arm}{i}", payloads())
@@ -297,7 +300,7 @@ def scenario_crash_window(t):
                     q(f"ALTER TABLE {db}.{table} MODIFY SETTING non_replicated_deduplication_window = 1000")
             q(f"CREATE TABLE {db}.sink (x UInt8) ENGINE = Null")
             attach_views(db)
-            q(f"CREATE MATERIALIZED VIEW {db}.mv_zz_slow TO {db}.sink AS SELECT sleep(2.5) AS x FROM {db}.queue LIMIT 1")
+            q(f"CREATE MATERIALIZED VIEW {db}.mv_zz_slow TO {db}.sink AS SELECT sleep(2.5) AS x FROM (SELECT count() AS c FROM {db}.queue)")
             target = int(N * random.Random(200 + i).uniform(0.1, 0.5))
             while int(q(f"SELECT count() FROM {db}.raw")) < target:
                 time.sleep(0.05)
