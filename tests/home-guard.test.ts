@@ -3,16 +3,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const INDEX = 'src/pages/index.astro';
-const BUSINESS = 'src/components/home/BusinessSection.astro';
 
 const read = (file: string) => (existsSync(path.resolve(file)) ? readFileSync(path.resolve(file), 'utf8') : '');
-
-const SERVICE_PATHS = [
-  '/clickhouse/implementazione/',
-  '/clickhouse/ottimizzazione/',
-  '/clickhouse/migrazione/',
-  '/clickhouse/cloud/',
-];
 
 const FORBIDDEN = ['verificabile', 'il migliore', 'unico', 'numero uno', 'clicca qui', 'leggi di più'];
 
@@ -59,50 +51,19 @@ describe('home a doppio percorso', () => {
     );
   });
 
-  it('la sezione aziende è dentro <main>, tra hero e #corsi', () => {
+  it('dopo la hero vengono subito i corsi, senza la sezione «Per le aziende»', () => {
     const index = read(INDEX);
     const main = index.indexOf('<main id="main-content"');
-    const mainEnd = index.indexOf('</main>');
     const hero = index.indexOf('data-track-location="home-hero"');
     const landingCta = index.indexOf('href={CH_LANDING_PATH}');
-    const business = index.indexOf('<BusinessSection');
     const corsi = index.indexOf('id="corsi"');
     expect(main).toBeGreaterThan(-1);
-    expect(landingCta).toBeGreaterThan(main);
-    expect(landingCta).toBeLessThan(mainEnd);
     expect(hero).toBeGreaterThan(main);
-    expect(business).toBeGreaterThan(hero);
-    expect(business).toBeLessThan(corsi);
-  });
-
-  it('BusinessSection usa il registro per i cinque servizi e linka la landing', () => {
-    const business = read(BUSINESS);
-    for (const p of SERVICE_PATHS) {
-      expect(business).toContain(`chPage('${p}')`);
-    }
-    expect(business).toMatch(/CH_LANDING_PATH|\/consulenza\/clickhouse\//);
-    expect(business).toContain('data-track-location="home-aziende"');
-    expect(business).toMatch(/<section[^>]*aria-labelledby="home-aziende-title"/);
-    expect(business.match(/<h2[\s>]/g)).toHaveLength(1);
-    expect(business).toContain('id="home-aziende-title"');
-  });
-
-  it('BusinessSection: ogni link ha home_path_click/azienda e il proprio target', () => {
-    const business = read(BUSINESS);
-    const anchors = business.match(/<a\b[^>]*>/g) ?? [];
-    expect(anchors.length).toBeGreaterThan(0);
-    for (const a of anchors) {
-      expect(a).toContain('data-track-event="home_path_click"');
-      expect(a).toContain('data-track-path="azienda"');
-      expect(a).toMatch(/data-track-target=/);
-    }
-  });
-
-  it('le righe dei servizi hanno al massimo 90 caratteri', () => {
-    const business = read(BUSINESS);
-    const lines = [...business.matchAll(/line:\s*'([^']*)'/g)].map((m) => m[1]);
-    expect(lines).toHaveLength(4);
-    for (const line of lines) expect(line.length).toBeLessThanOrEqual(90);
+    expect(landingCta).toBeGreaterThan(hero);
+    expect(landingCta).toBeLessThan(corsi);
+    expect(corsi).toBeLessThan(index.indexOf('</main>'));
+    expect(index).not.toContain('BusinessSection');
+    expect(index).not.toContain('Per le aziende');
   });
 
   it('credenziali: sotto i 768 px le voci vanno in colonna e il separatore «·» è nascosto', () => {
@@ -117,10 +78,8 @@ describe('home a doppio percorso', () => {
   });
 
   it('nessun superlativo o testo vago nei link, nessun evento su prenotazione o email', () => {
-    for (const file of [INDEX, BUSINESS]) {
-      const text = read(file).toLowerCase();
-      for (const word of FORBIDDEN) expect(text, `${file}: ${word}`).not.toMatch(new RegExp(`\\b${word}\\b`));
-      expect(text).not.toMatch(/booking_url[^>]*data-track-event|mailto:[^>]*data-track-event/);
-    }
+    const text = read(INDEX).toLowerCase();
+    for (const word of FORBIDDEN) expect(text, word).not.toMatch(new RegExp(`\\b${word}\\b`));
+    expect(text).not.toMatch(/booking_url[^>]*data-track-event|mailto:[^>]*data-track-event/);
   });
 });

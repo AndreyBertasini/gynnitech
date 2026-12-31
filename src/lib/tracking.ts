@@ -25,7 +25,6 @@ export type TrackEventName = (typeof TRACK_EVENTS)[number];
 
 export const TRACK_LOCATIONS = [
   'home-hero',
-  'home-aziende',
   'lezione',
   'landing',
   'servizio',

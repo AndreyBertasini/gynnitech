@@ -12,7 +12,7 @@ Aggiornato il 15 dicembre 2026. Il codice è la fonte di verità: `src/lib/track
 
 | Evento | Quando scatta | Parametri (esatti) | Dove |
 |---|---|---|---|
-| `home_path_click` | Click su uno degli 11 link della home con `data-track-event`: 2 CTA dell'hero, 5 card dei servizi, 3 strumenti, link finale alla landing. Le due credenziali non sono tracciate. | `path`: `studio` o `azienda`; `target`: percorso interno (`/#corsi`, `/consulenza/clickhouse/`, `/clickhouse/<pagina>/`) | `src/pages/index.astro`, `src/components/home/BusinessSection.astro` |
+| `home_path_click` | Click su una delle 2 CTA dell'hero della home. Le due credenziali non sono tracciate. | `path`: `studio` o `azienda`; `target`: percorso interno (`/#corsi`, `/consulenza/clickhouse/`) | `src/pages/index.astro` |
 | `course_to_service_click` | Click su un link del blocco in fondo a una lezione mappata | `lesson` (`<modulo>/<slug>`), `module`, `kind`: `strumento` o `servizio`, `target`: percorso interno | `src/components/CommercialBlock.astro` |
 | `booking_clicked` | Click su qualunque link che inizia con `BOOKING_URL` | `location` (valori sotto) e `transport_type: 'beacon'`, anche se l'evento passa dalla coda prima che GA parta | listener, nessun attributo necessario |
 | `email_prepared` | Click su un link `mailto:` oppure invio del form della landing | `location`; per il form è `form` | listener; `src/components/clickhouse/ChContactForm.astro` |
@@ -21,7 +21,7 @@ Aggiornato il 15 dicembre 2026. Il codice è la fonte di verità: `src/lib/track
 | `cost_calculator_completed` | Primo input dopo cui tutti i campi sono validi; una volta per visita. Il calcolo iniziale al caricamento non conta. | nessuno | `src/pages/clickhouse/costi.astro` |
 | `report_downloaded` | Clic sul download dello script `.sql`, o copia riuscita del report in Markdown | `file`: `health-check-sql` o `health-check-md` | `src/pages/clickhouse/health-check.astro` |
 
-Valori di `location`: `home-hero`, `home-aziende`, `lezione`, `landing`, `servizio`, `strumento`, `form`, `footer`, `altro`. Come si assegnano: dalla sezione `data-track-location` più vicina al link; `landing` per `/consulenza/clickhouse/`, `servizio` per le cinque pagine servizio, `strumento` per Health check, Costi e Benchmark, `form` per il form della landing (anche per il suo link «prenota direttamente 15 minuti»), `footer`, e `altro` per tutto il resto. `home-hero`, `home-aziende` e `lezione` oggi non compaiono in nessun evento: la home e il blocco delle lezioni non hanno link di prenotazione né `mailto:`, e `home_path_click` e `course_to_service_click` non portano `location`.
+Valori di `location`: `home-hero`, `lezione`, `landing`, `servizio`, `strumento`, `form`, `footer`, `altro`. Come si assegnano: dalla sezione `data-track-location` più vicina al link; `landing` per `/consulenza/clickhouse/`, `servizio` per le cinque pagine servizio, `strumento` per Health check, Costi e Benchmark, `form` per il form della landing (anche per il suo link «prenota direttamente 15 minuti»), `footer`, e `altro` per tutto il resto. `home-hero` e `lezione` oggi non compaiono in nessun evento: la home e il blocco delle lezioni non hanno link di prenotazione né `mailto:`, e `home_path_click` e `course_to_service_click` non portano `location`.
 
 Controllato nel browser: i tre link `BOOKING_URL` della landing producono `booking_clicked` con `location: landing` (hero e CTA finale) e `location: form` (link nel form), tutti con `transport_type: 'beacon'`.
 
