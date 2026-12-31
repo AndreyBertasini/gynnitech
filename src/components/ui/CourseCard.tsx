@@ -15,6 +15,7 @@ interface CourseCardProps {
   imageAlt?: string;
   /** h2 quando la griglia sta subito sotto l'h1, h3 (predefinito) sotto un h2. */
   headingLevel?: 2 | 3;
+  lang?: 'it' | 'en';
 }
 
 const IconMap: Record<string, LucideIcon> = {
@@ -33,6 +34,7 @@ export const CourseCard = ({
   imageHeight,
   imageAlt,
   headingLevel = 3,
+  lang = 'it',
 }: CourseCardProps) => {
   const Icon = IconMap[iconName] || BookOpen;
   const Heading = headingLevel === 2 ? 'h2' : 'h3';
@@ -47,7 +49,7 @@ export const CourseCard = ({
 
   return (
     <a
-      href={`/course/${id}/`}
+      href={lang === 'en' ? `/en/course/${id}/` : `/course/${id}/`}
       className="group relative block h-full rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-brand-dark border border-glass-border bg-brand-surface hover:border-accent hover:-translate-y-0.5 transition duration-200 overflow-hidden"
     >
       {imageSrc && (
@@ -73,7 +75,7 @@ export const CourseCard = ({
             <Icon className="h-5 w-5 text-accent" />
           </div>
           <span className="text-[10px] font-bold tracking-[0.15em] text-text-muted uppercase font-ui">
-            MODULO {index + 1}
+            {lang === 'en' ? 'MODULE' : 'MODULO'} {index + 1}
           </span>
         </div>
 
@@ -88,10 +90,10 @@ export const CourseCard = ({
         <div className="mt-auto pt-3 border-t border-glass-border flex items-center justify-between">
           <span className="flex items-center gap-1.5 text-xs font-medium text-text-muted font-ui">
             <BookOpen className="h-3.5 w-3.5" />
-            {lessonCount} LEZIONI
+            {lessonCount} {lang === 'en' ? 'LESSONS' : 'LEZIONI'}
           </span>
           <span className="flex items-center gap-1.5 text-xs font-semibold text-accent font-ui">
-            Esplora <ArrowRight className="h-3.5 w-3.5" />
+            {lang === 'en' ? 'Explore' : 'Esplora'} <ArrowRight className="h-3.5 w-3.5" />
           </span>
         </div>
       </div>
