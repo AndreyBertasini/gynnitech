@@ -31,6 +31,7 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/', en: '/en/', source: 'src/pages/en/index.astro' },
   { it: '/about/', en: '/en/about/', source: 'src/pages/en/about.astro' },
   { it: '/lab/', en: '/en/lab/', source: 'src/pages/en/lab.astro' },
+  { it: '/lab/ai-analyst-benchmark/', en: '/en/lab/ai-analyst-benchmark/', source: 'src/pages/en/lab/ai-analyst-benchmark.astro' },
   { it: '/contact/', en: '/en/contact/', source: 'src/pages/en/contact.astro' },
   { it: '/consulenza/clickhouse/', en: '/en/clickhouse-consulting/', source: 'src/pages/en/clickhouse-consulting.astro' },
   { it: '/clickhouse/', en: '/en/clickhouse/', source: 'src/pages/en/clickhouse/index.astro' },
