@@ -69,12 +69,18 @@ describe('home a doppio percorso', () => {
   it('credenziali: sotto i 768 px le voci vanno in colonna e il separatore «·» è nascosto', () => {
     // Misurato in Chromium: la riga «autore · ClickHouse … certificato PDF» è larga 606 px, il contenitore
     // misura 592 px tra 640 e 767 px (720 px da 768): lì il «·» restava appeso a fine riga.
-    const index = read(INDEX);
+    const index = read('src/styles/home.css');
     const stacked = index.match(
       /@media \(max-width: (\d+)px\)\s*\{\s*\.home-hero-credentials\s*\{[^}]*flex-direction:\s*column;[^}]*\}\s*\.home-hero-credentials__sep\s*\{[^}]*display:\s*none;[^}]*\}/,
     );
     expect(stacked).not.toBeNull();
     expect(Number(stacked![1])).toBeGreaterThanOrEqual(767);
+  });
+
+  it('la home inglese è lo specchio di quella italiana', () => {
+    const shape = (source: string) => source.match(/<\/?(section|h1|h2|StarField|CourseCard)\b|class="home-[^"]+"|data-track-path="[^"]+"/g);
+    expect(shape(read('src/pages/en/index.astro'))).toEqual(shape(read(INDEX)));
+    expect(read('src/pages/en/index.astro')).toContain("import '../../styles/home.css'");
   });
 
   it('nessun superlativo o testo vago nei link, nessun evento su prenotazione o email', () => {
