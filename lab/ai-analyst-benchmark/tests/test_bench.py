@@ -24,6 +24,12 @@ class CasesTest(unittest.TestCase):
         self.assertEqual(len({c["id"] for c in self.cases}), 500)
         self.assertEqual(len({c["question"] for c in self.cases}), 500)
 
+    def test_committed_file_keeps_accepted_alternatives(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "cases.jsonl")
+        with open(path) as f:
+            saved = {c["id"]: c.get("also_accept") for c in map(json.loads, f)}
+        self.assertEqual(saved, {c["id"]: c.get("also_accept") for c in self.cases})
+
     def test_committed_file_matches_generator(self):
         path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "cases.jsonl")
         with open(path) as f:

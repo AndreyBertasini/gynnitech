@@ -17,6 +17,8 @@ def main():
     with open("data/cases.jsonl", "w") as f:
         for c in cases:
             row = {k: c[k] for k in ("id", "category", "template", "expected", "question")}
+            if "also_accept" in c:
+                row["also_accept"] = c["also_accept"]
             if c["expected"] == "answer":
                 via_sql, via_py = db.query(c["sql"]), c["py"]()
                 if not same_result(via_py, via_sql):

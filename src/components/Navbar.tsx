@@ -54,6 +54,7 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
           <a href={articlesHref ?? localHref('/blog')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.articles}</a>
           <a href={localHref('/perche-questo-corso')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.about}</a>
           <a href={localHref('/clickhouse/')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">ClickHouse</a>
+          <a href={localHref('/lab/')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">Lab</a>
           <a href={localHref('/about')} className="text-sm font-medium text-slate-300 hover:text-white transition-colors">{copy.profile}</a>
           <SearchWidget language={language} />
         </div>
@@ -96,6 +97,7 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
           <a href={articlesHref ?? localHref('/blog')} className="text-slate-300 hover:text-white font-medium">{copy.articles}</a>
           <a href={localHref('/perche-questo-corso')} className="text-slate-300 hover:text-white font-medium">{copy.about}</a>
           <a href={localHref('/clickhouse/')} className="text-slate-300 hover:text-white font-medium">ClickHouse</a>
+          <a href={localHref('/lab/')} className="text-slate-300 hover:text-white font-medium">Lab</a>
           <a href={localHref('/about')} className="text-slate-300 hover:text-white font-medium">{copy.profile}</a>
         </div>
       </div>

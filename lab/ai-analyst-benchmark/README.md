@@ -11,6 +11,13 @@ python3 -m unittest tests/test_bench.py
 python3 tests/smoke_runner.py             # runner contro un finto server API
 ```
 
+## Misure senza modello
+```bash
+python3 mutations.py   # inietta un errore alla volta nel SQL di riferimento: results/mutations.json
+```
+Misura due cose: se lo scorer si accorge dell'errore e di quanto cambia il numero. Vale solo per questi dati sintetici.
+Le strategie costanti (chiedere chiarimento, correggere la premessa, astenersi sempre) sono il punteggio di partenza da battere.
+
 ## Esegui
 Serve una credenziale Claude API: `ant auth login`, oppure la variabile `ANTHROPIC_API_KEY`. Ha un costo.
 ```bash
