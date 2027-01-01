@@ -17,7 +17,7 @@ learningObjectives:
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2027-01-01
 ---
 
 Un amministratore cloud vuole ridurre la fattura di S3 e applica all'intero bucket del data lake una regola unica: dopo 30 giorni ogni oggetto passa in `S3 Glacier Flexible Retrieval`. Due settimane dopo i job dbt che leggono gli ultimi 90 giorni di `curated/` iniziano a fallire con `InvalidObjectState`, la fattura del mese invece di scendere sale, e nessuno capisce perché lo spazio occupato non cali.
@@ -30,7 +30,9 @@ Un amministratore cloud vuole ridurre la fattura di S3 e applica all'intero buck
 
 Il primo guasto è funzionale. Gli oggetti in Glacier Flexible non rispondono a una normale `GET`: serve una richiesta di ripristino asincrona che impiega da 3 a 5 ore. Athena, Trino e ClickHouse leggono direttamente da S3 e non sanno attendere un ripristino, quindi ogni partizione di `curated/` più vecchia di 30 giorni diventa una query fallita.
 
-Il secondo guasto è economico. Nella zona `raw/` ci sono 25 milioni di file JSON da 15 KB. Una transizione verso Glacier costa circa 0,05 USD ogni 1.000 oggetti, quindi 25.000 blocchi da 1.000 oggetti × 0,05 USD = 1.250 USD di sole richieste. In più Glacier aggiunge circa 40 KB di metadati per oggetto, che a 25 milioni di oggetti fanno 25.000.000 × 40 KB = 1.000 GB di spazio fatturato extra, quasi tre volte i 375 GB di dati effettivi (25.000.000 × 15 KB). Il risparmio mensile sullo storage è invece trascurabile: 375 GB × (0,023 − 0,0036) USD/GB ≈ 7,3 USD al mese, per cui i 1.250 USD di transizione si ripagano in oltre 170 mesi.
+Il secondo guasto è economico. Nella zona `raw/` ci sono 25 milioni di file JSON da 15 KB. Una transizione verso Glacier costa circa 0,05 USD ogni 1.000 oggetti, quindi 25.000 blocchi da 1.000 oggetti × 0,05 USD = 1.250 USD di sole richieste.
+
+In più Glacier aggiunge circa 40 KB di metadati per oggetto, che a 25 milioni di oggetti fanno 25.000.000 × 40 KB = 1.000 GB di spazio fatturato extra, quasi tre volte i 375 GB di dati effettivi (25.000.000 × 15 KB). Il risparmio mensile sullo storage è invece trascurabile: 375 GB × (0,023 − 0,0036) USD/GB ≈ 7,3 USD al mese, per cui i 1.250 USD di transizione si ripagano in oltre 170 mesi.
 
 Il terzo guasto riguarda `staging/`. I file vengono cancellati dopo 15 giorni, ma una classe con durata minima di 90 giorni fattura comunque i 75 giorni mancanti: è la *early deletion fee*. La regola unica ha quindi sommato un errore di lettura, un errore di costo e una penale.
 
@@ -171,21 +173,35 @@ FROM inventory.lake_daily
 WHERE dt = '2026-11-17';
 ```
 
-Il risparmio della configurazione corretta si calcola sull'esempio iniziale. Il lake da 120 TB tutto in Standard costa 120 TB × 23 USD/TB = 2.760 USD al mese. Dopo la policy, supponiamo che 80 TB di `raw/` siano tutti oltre i 180 giorni in `DEEP_ARCHIVE` e che dei 40 TB di `curated/` 30 TB siano oltre i 90 giorni in `GLACIER_IR` e 10 TB ancora caldi in Standard. Il conto è 80 × 0,99 = 79,2 USD, più 30 × 4 = 120 USD, più 10 × 23 = 230 USD, per un totale di 429,2 USD al mese. Il risparmio è 2.760 − 429,2 = 2.330,8 USD, cioè l'84%, e il costo medio scende a 429,2 ÷ 120 ≈ 3,6 USD per TB. Un valore di 6–10 USD per TB è tipico dei lake in cui una quota maggiore resta calda; sopra i 15 conviene cercare cosa è rimasto in Standard senza motivo.
+Il risparmio della configurazione corretta si calcola sull'esempio iniziale. Il lake da 120 TB tutto in Standard costa 120 TB × 23 USD/TB = 2.760 USD al mese. Dopo la policy, supponiamo che 80 TB di `raw/` siano tutti oltre i 180 giorni in `DEEP_ARCHIVE` e che dei 40 TB di `curated/` 30 TB siano oltre i 90 giorni in `GLACIER_IR` e 10 TB ancora caldi in Standard.
+
+Il conto è 80 × 0,99 = 79,2 USD, più 30 × 4 = 120 USD, più 10 × 23 = 230 USD, per un totale di 429,2 USD al mese. Il risparmio è 2.760 − 429,2 = 2.330,8 USD, cioè l'84%, e il costo medio scende a 429,2 ÷ 120 ≈ 3,6 USD per TB. Un valore di 6–10 USD per TB è tipico dei lake in cui una quota maggiore resta calda; sopra i 15 conviene cercare cosa è rimasto in Standard senza motivo.
 
 ## Tre errori nella scrittura delle policy
 
 ### Mandare curated o analytics in Glacier Flexible o Deep Archive
 
-Il sintomo è una query anno su anno che fallisce con `InvalidObjectState` sul primo file archiviato. Succede perché la regola è stata scritta per il costo e non per la lettura, e il bucket sembrava un archivio. Il rimedio è usare `GLACIER_IR` oppure `INTELLIGENT_TIERING` per ogni prefisso interrogato da SQL, e controllare periodicamente con la query di audit che le violazioni offline valgano zero.
+**Sintomo:** una query anno su anno che fallisce con `InvalidObjectState` sul primo file archiviato.
+
+**Perché succede:** la regola è stata scritta per il costo e non per la lettura, e il bucket sembrava un archivio.
+
+**Rimedio:** usare `GLACIER_IR` oppure `INTELLIGENT_TIERING` per ogni prefisso interrogato da SQL, e controllare periodicamente con la query di audit che le violazioni offline valgano zero.
 
 ### Dimenticare il filtro sui 128 KB
 
-Il sintomo è una fattura di richieste più alta del risparmio sullo storage, visibile nel mese della prima transizione. Succede perché cartelle con file di controllo (`_SUCCESS`, manifest, piccoli log) finiscono nella stessa regola dei file Parquet e il costo di transizione si paga per oggetto. Il rimedio è aggiungere `ObjectSizeGreaterThan: 131072` a ogni regola di transizione e, per `raw/` con molti file minuscoli, aggregarli prima in file più grandi.
+**Sintomo:** una fattura di richieste più alta del risparmio sullo storage, visibile nel mese della prima transizione.
+
+**Perché succede:** cartelle con file di controllo (`_SUCCESS`, manifest, piccoli log) finiscono nella stessa regola dei file Parquet e il costo di transizione si paga per oggetto.
+
+**Rimedio:** aggiungere `ObjectSizeGreaterThan: 131072` a ogni regola di transizione e, per `raw/` con molti file minuscoli, aggregarli prima in file più grandi.
 
 ### Attivare il versioning senza ripulire le versioni
 
-Il sintomo è un bucket che cresce molto più dei dati dichiarati. Succede perché ogni compattazione riscrive i file e la vecchia versione resta a pagamento per sempre. Con un job che riscrive 500 GB al giorno, dopo 30 giorni ci sono 500 GB × 30 = 15 TB di versioni vecchie, cioè 15 × 23 = 345 USD al mese. Il rimedio è `NoncurrentVersionExpiration` a 14 giorni, `AbortIncompleteMultipartUpload` a 7 e `ExpiredObjectDeleteMarker` attivo.
+**Sintomo:** un bucket che cresce molto più dei dati dichiarati.
+
+**Perché succede:** ogni compattazione riscrive i file e la vecchia versione resta a pagamento per sempre. Con un job che riscrive 500 GB al giorno, dopo 30 giorni ci sono 500 GB × 30 = 15 TB di versioni vecchie, cioè 15 × 23 = 345 USD al mese.
+
+**Rimedio:** `NoncurrentVersionExpiration` a 14 giorni, `AbortIncompleteMultipartUpload` a 7 e `ExpiredObjectDeleteMarker` attivo.
 
 ## Controllo prima di applicare una policy
 

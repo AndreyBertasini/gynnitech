@@ -22,12 +22,12 @@ learningObjectives:
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-29
+dateModified: 2027-01-01
 ---
 
 Customer 42 asks for their data to be deleted. The team runs `DELETE FROM orders WHERE customer_id = 42`, the command returns without errors and the count of their rows drops to zero. Two weeks later, a check on the disk still finds all 60 of their order rows. Nobody got the command wrong: this is how the lightweight delete works.
 
-> **Key idea:** in ClickHouse data parts are not modified. Every deletion or update chooses among four roads: rewrite the parts (mutation), mask the rows (lightweight delete), add a patch (lightweight update) or insert new rows that the merge fuses (Replacing and Collapsing). Each road has a different cost and a different moment when the old data disappears.
+> **Key idea:** in ClickHouse data parts are not modified. Every deletion or update chooses among four roads: rewrite the parts (mutation), mask the rows (lightweight delete), add a patch (lightweight update) or insert new rows that the merge combines (Replacing and Collapsing). Each road has a different cost and a different moment when the old data disappears.
 
 > **Exam objectives covered:**
 > - Perform a lightweight delete operation on a table
@@ -103,7 +103,9 @@ SELECT command, is_done FROM system.mutations WHERE table = 'orders';
 
 Before the command the customer has 60 rows. After it, the table counts 300,000 − 60 = 299,940 rows and €29,972,620.19 of revenue, but with `apply_deleted_mask = 0` the customer's rows are still 60. In `system.parts` the three parts have `has_lightweight_delete = 1`, and each still counts 100,000 rows. In `system.mutations` the recorded command is `UPDATE _row_exists = 0 WHERE customer_id = 42`.
 
-This is the mechanism of the [lightweight delete guide](https://clickhouse.com/docs/concepts/features/operations/delete/lightweight-delete). The mask is a hidden column, `_row_exists`, that exists only in the parts where something was deleted. Every `SELECT` on those parts becomes `SELECT … PREWHERE _row_exists WHERE …`, so deleted rows are discarded before reading the rest. The `DELETE FROM … WHERE` itself, with the default setting `lightweight_delete_mode = 'alter_update'`, becomes the mutation `ALTER TABLE … UPDATE _row_exists = 0 WHERE …`: for each part it counts the matching rows, rewrites only the mask column in the touched parts (in Wide format; Compact parts are rewritten whole) and hard-links everything else. That is why it costs far less than an `ALTER TABLE … DELETE`, which rewrites all columns.
+This is the mechanism of the [lightweight delete guide](https://clickhouse.com/docs/concepts/features/operations/delete/lightweight-delete). The mask is a hidden column, `_row_exists`, that exists only in the parts where something was deleted. Every `SELECT` on those parts becomes `SELECT … PREWHERE _row_exists WHERE …`, so deleted rows are discarded before reading the rest. `DELETE FROM … WHERE` itself, with the default `lightweight_delete_mode = 'alter_update'`, becomes the mutation `ALTER TABLE … UPDATE _row_exists = 0 WHERE …`.
+
+For each part it counts the matching rows and rewrites only the mask column in the parts it touches; the rest is hard-linked. This holds for the Wide format: Compact parts have to be rewritten whole. That is why it costs far less than an `ALTER TABLE … DELETE`, which rewrites all columns.
 
 The command waits for the mask to be written. `lightweight_deletes_sync` decides this, and its default is 2 both in the [documentation](https://clickhouse.com/docs/reference/settings/session-settings/lightweight#lightweight_deletes_sync) and in chDB: it waits on all replicas. With 0 the command returns immediately, and the rows stay visible until the background mutation finishes.
 
@@ -162,7 +164,9 @@ SELECT partition, name, rows FROM system.parts WHERE table = 'orders' AND active
 
 [`system.mutations`](https://clickhouse.com/docs/reference/system-tables/mutations) is the place to follow the work: `is_done` says whether the mutation is finished, `parts_to_do` how many parts remain, `latest_fail_reason` why a part cannot be mutated. The block shows three, all with `is_done = 1`.
 
-`UPDATE … SET` without `ALTER` is the [lightweight update](https://clickhouse.com/docs/reference/statements/update). It does not rewrite parts: it writes a patch part with only the changed rows and columns, which `SELECT`s apply immediately and which merges and mutations absorb later. Since 25.8 `enable_lightweight_update` is 1 by default (from `system.settings_changes`), but the table must have `enable_block_number_column` and `enable_block_offset_column`: without them, chDB answers `NOT_IMPLEMENTED` and indicates the setting to turn on. After the `MODIFY SETTING`, order 4243 shows as `shipped` and in `system.parts` a one-row part appears in a partition `patch-…-202609`. The documentation conceives it for few rows, up to about 10% of the table, and warns that small, too frequent updates lead to the "too many parts" error: it is a tool for corrections, not for a stream of events.
+`UPDATE … SET` without `ALTER` is the [lightweight update](https://clickhouse.com/docs/reference/statements/update). It does not rewrite parts: it writes a patch part with only the changed rows and columns, which `SELECT`s apply immediately and which merges and mutations absorb later. Since 25.8 `enable_lightweight_update` is 1 by default (from `system.settings_changes`), but the table must have `enable_block_number_column` and `enable_block_offset_column`: without them, chDB answers `NOT_IMPLEMENTED` and indicates the setting to turn on.
+
+After the `MODIFY SETTING`, order 4243 shows as `shipped` and in `system.parts` a one-row part appears in a partition `patch-…-202609`. The documentation conceives it for few rows, up to about 10% of the table, and warns that small, too frequent updates lead to the "too many parts" error: it is a tool for corrections, not for a stream of events.
 
 ## CollapsingMergeTree: cancel instead of update
 
@@ -256,15 +260,23 @@ After `OPTIMIZE TABLE … FINAL` the table goes from 260,000 to 90,000 rows, wit
 
 ### Counting rows instead of signs
 
-Symptom: the order count on a `CollapsingMergeTree` changes during the day without new orders arriving, and late at night it "heals". It seems reasonable because `count()` works on every other table. Here the 260,000 rows of the example become 90,000 at merge, and the number depends on when the server did it. You fix it by writing every read with `sum(sign)`, `sum(x * sign)` and `HAVING sum(sign) > 0`, which give 90,000 before and after.
+**Symptom:** the order count on a `CollapsingMergeTree` changes during the day without new orders arriving, and late at night it "heals".
+
+**Why it seems reasonable:** `count()` works on every other table. Here the 260,000 rows of the example become 90,000 at merge, and the number depends on when the server did it.
+
+**How to fix it:** by writing every read with `sum(sign)`, `sum(x * sign)` and `HAVING sum(sign) > 0`, which give 90,000 before and after.
 
 ### One mutation per event
 
-Symptom: the `system.mutations` queue grows, parts are rewritten continuously and status changes show up with minutes of delay. `ALTER TABLE … UPDATE` seems the direct translation of a relational `UPDATE`. But each mutation rewrites the parts that touch the rows, and a table's mutations are applied to each part in the order they were created, so each one waits for the previous ones. The [ALTER TABLE … DELETE](https://clickhouse.com/docs/reference/statements/alter/delete) page indicates `ReplacingMergeTree` or `CollapsingMergeTree` for loads with frequent deletions and corrections. The mutation stays the tool for rare, massive corrections.
+**Symptom:** the `system.mutations` queue grows, parts are rewritten continuously and status changes show up with minutes of delay.
+
+`ALTER TABLE … UPDATE` seems the direct translation of a relational `UPDATE`. But each mutation rewrites the parts that touch the rows, and a table's mutations are applied to each part in the order they were created, so each one waits for the previous ones. The [ALTER TABLE … DELETE](https://clickhouse.com/docs/reference/statements/alter/delete) page indicates `ReplacingMergeTree` or `CollapsingMergeTree` for loads with frequent deletions and corrections. The mutation stays the tool for rare, massive corrections.
 
 ### A repeated insert
 
-Symptom: after a network error the producer repeats the insert, and the signed count of that object is 2. A `Replicated…MergeTree` table remembers the hashes of the last inserted blocks (`replicated_deduplication_window`, 10,000 in chDB 26.11) and discards an identical block; a plain `MergeTree` on a self-managed server does not ([in Cloud it is different](/en/course/real-time-analytics/ingestion-patterns/)): `non_replicated_deduplication_window` is 0 (values read from `system.merge_tree_settings`), so the second insert gets in. The block shows it on an object and on a cancel without a state.
+**Symptom:** after a network error the producer repeats the insert, and the signed count of that object is 2.
+
+A `Replicated…MergeTree` table remembers the hashes of the last inserted blocks (`replicated_deduplication_window`, 10,000 in chDB 26.11) and discards an identical block; a plain `MergeTree` on a self-managed server does not ([in Cloud it is different](/en/course/real-time-analytics/ingestion-patterns/)): `non_replicated_deduplication_window` is 0 (values read from `system.merge_tree_settings`), so the second insert gets in. The block shows it on an object and on a cancel without a state.
 
 ```sql
 CREATE TABLE sign_test (id UInt64, value UInt32, sign Int8) ENGINE = CollapsingMergeTree(sign) ORDER BY id;
@@ -345,7 +357,9 @@ SELECT count() AS live_orders FROM (SELECT order_id FROM orders_pair GROUP BY or
 
 With `CollapsingMergeTree` the read with `FINAL` returns "new", the starting state. The signed sum, before the merge, still gives "paid": a sum does not depend on row order. But the merge does, and the result depends on how the rows reach it. With three separate inserts and a single `OPTIMIZE`, the three rows enter a merge together, in arrival order: one cancel and two states. It is the second rule, and the last state remains, "new" with sign 1; after the `OPTIMIZE` even the signed sum returns "new".
 
-On a real server, with background merges, a key's rows can go through several merges. That is the case of `orders_pair`: cancel and "paid" in the same insert, which with `optimize_on_insert` active (the default) already goes through the collapse logic, or a background merge before "new" arrives. In chDB 26.11, after the `OPTIMIZE` two rows remain, "new" with −1 and "new" with 1. `FINAL` still shows "new", while the signed sum with `HAVING sum(sign) > 0` returns no rows: the order has vanished from the counts. It is observed behavior, which the engine page does not describe: the rules explain a single merge, not a sequence. In every case the merge turned a read error into a data error, and no query returned an error.
+On a real server, with background merges, a key's rows can go through several merges. That is the case of `orders_pair`: cancel and "paid" in the same insert, which with `optimize_on_insert` active (the default) already goes through the collapse logic, or a background merge before "new" arrives. In chDB 26.11, after the `OPTIMIZE` two rows remain, "new" with −1 and "new" with 1.
+
+`FINAL` still shows "new", while the signed sum with `HAVING sum(sign) > 0` returns no rows: the order has vanished from the counts. It is observed behavior, which the engine page does not describe: the rules explain a single merge, not a sequence. In every case the merge turned a read error into a data error, and no query returned an error.
 
 `VersionedCollapsingMergeTree` gives "paid" at both moments. At merge it cancels the pairs with the same key, the same version and opposite sign, and row order does not matter. That is why the cancel row must carry the same version as the state it cancels: here −1 "new" has version 1, like the original "new" state, and only "paid" has version 2, which is the row that remains after the merge. If the version is not in the key, the engine adds it at the end: `system.tables` reports `order_id, version` as the sorting key. The price is the same as for `ReplacingMergeTree`: a version that comes from the source and grows with the real order of changes.
 

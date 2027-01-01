@@ -20,7 +20,7 @@ learningObjectives:
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-29
+dateModified: 2027-01-01
 ---
 
 La dashboard dei ricavi mostra 15.052.864 euro. Il database degli ordini ne conta 9.025.122. La tabella in ClickHouse è alimentata dal CDC, le query usano `FINAL`, le cancellazioni risultano applicate: il numero resta sbagliato del 67 per cento e nessun componente segnala un errore. È un caso ricostruito, con numeri di esempio generati dal codice di questa pagina ed eseguiti con chDB 4.5.1, il motore ClickHouse 26.11 in-process per Python.
@@ -146,19 +146,25 @@ SELECT count() AS righe, sum(importo) AS fatturato FROM ordini_v1 FINAL;
 
 ### Una colonna che cambia nella chiave
 
-Sintomo: anche con `FINAL` la tabella ha quasi il doppio delle righe della sorgente. Qui sono 175.000 righe e 17.547.413,29 euro, contro 90.000 ordini. Sembra ragionevole perché `stato` descrive l'ordine e una chiave `(id_ordine, stato)` pare più completa del solo identificativo. Ma due versioni con stato diverso hanno chiavi diverse e non sono duplicate, quindi nessuna collassa mai.
+**Sintomo:** anche con `FINAL` la tabella ha quasi il doppio delle righe della sorgente. Qui sono 175.000 righe e 17.547.413,29 euro, contro 90.000 ordini.
+
+**Perché sembra ragionevole:** `stato` descrive l'ordine e una chiave `(id_ordine, stato)` pare più completa del solo identificativo. Ma due versioni con stato diverso hanno chiavi diverse e non sono duplicate, quindi nessuna collassa mai.
 
 È l'errore più insidioso perché `FINAL` sembra funzionare e il motore non segnala nulla. La [guida a ReplacingMergeTree](https://clickhouse.com/docs/concepts/features/operations/update/replacing-merge-tree) lo dice in modo esplicito: le colonne della chiave devono essere immutabili, e la chiave primaria della tabella operativa deve farne parte. La correzione è una chiave che identifica la riga e che non cambia mai.
 
 ### Leggere senza FINAL
 
-Sintomo: i totali cambiano da una lettura all'altra, senza che la sorgente sia cambiata. Il nome del motore dice che «tiene l'ultima versione», e si legge la tabella di conseguenza. Ma la deduplica avviene ai merge, non alle letture. Nella sezione successiva la stessa tabella con la chiave giusta restituisce 130.000 righe e 13.033.869,23 euro senza `FINAL`, e 90.000 righe e 9.025.122,29 euro con.
+**Sintomo:** i totali cambiano da una lettura all'altra, senza che la sorgente sia cambiata.
+
+Il nome del motore dice che «tiene l'ultima versione», e si legge la tabella di conseguenza. Ma la deduplica avviene ai merge, non alle letture. Nella sezione successiva la stessa tabella con la chiave giusta restituisce 130.000 righe e 13.033.869,23 euro senza `FINAL`, e 90.000 righe e 9.025.122,29 euro con.
 
 Il numero 130.000 ha una spiegazione: ClickHouse fonde già all'insert le versioni con la stessa chiave che cadono nello stesso blocco (`optimize_on_insert`, attiva di default). Il primo blocco contiene gli eventi di spedizione e cancellazione, che toccano 25.000 + 10.000 − 5.000 = 30.000 ordini distinti. Il secondo contiene «nuovo» e «pagato», che collassano a 100.000 righe. Il totale è 100.000 + 30.000 = 130.000. Il resto spetta ai merge, a un'ora che non decidi.
 
 ### Le cancellazioni con ALTER DELETE
 
-Sintomo: il flusso CDC rallenta, i merge si accumulano, il disco lavora a vuoto. Arriva un evento di cancellazione e si cancella: è la mossa più diretta. In ClickHouse però `ALTER TABLE … DELETE` è una mutation, cioè una riscrittura delle parti che contengono le righe toccate. La guida la sconsiglia per molti piccoli cambiamenti e indica `ReplacingMergeTree` per assorbire un flusso di aggiornamenti e cancellazioni. Con una mutation per evento il flusso CDC diventa un flusso di riscritture.
+**Sintomo:** il flusso CDC rallenta, i merge si accumulano, il disco lavora a vuoto.
+
+Arriva un evento di cancellazione e si cancella: è la mossa più diretta. In ClickHouse però `ALTER TABLE … DELETE` è una mutation, cioè una riscrittura delle parti che contengono le righe toccate. La guida la sconsiglia per molti piccoli cambiamenti e indica `ReplacingMergeTree` per assorbire un flusso di aggiornamenti e cancellazioni. Con una mutation per evento il flusso CDC diventa un flusso di riscritture.
 
 ## Chiave stabile, versione, flag
 
@@ -241,11 +247,17 @@ WHERE eliminato = 0
 SETTINGS max_threads = 1;
 ```
 
-Le statistiche del runner dicono quanto pesa il filtro. Le letture misurate girano con `max_threads = 1`, perché con `FINAL` eseguito in parallelo il motore rilegge alcune righe e il conteggio cresce con i thread: in chDB, sulla stessa tabella, il conteggio completo passa da 130.000 righe lette con un thread a 194.464 con otto. Con un thread il conteggio completo con `FINAL` del blocco precedente legge 130.000 righe, cioè la tabella intera. Con `WHERE id_ordine = 4242` ne legge 16.384, cioè due granuli da 8.192: 130.000 ÷ 16.384 = 7,9 volte in meno. Con `WHERE stato = 'spedito'` torna a 130.000, e la risposta è 20.000 ordini spediti: `stato` non sta nella chiave di ordinamento, quindi l'indice primario non può scartare granuli e il filtro non riduce la lettura. Dalla 26.10 `optimize_move_to_prewhere_if_final` vale 1 e porta in `PREWHERE` le condizioni sulla sola chiave di ordinamento; la guida a `ReplacingMergeTree` dice ancora che con `FINAL` il `PREWHERE` non si usa, e per le colonne fuori dalla chiave resta vero.
+Le statistiche del runner dicono quanto pesa il filtro. Le letture misurate girano con `max_threads = 1`, perché con `FINAL` eseguito in parallelo il motore rilegge alcune righe e il conteggio cresce con i thread: in chDB, sulla stessa tabella, il conteggio completo passa da 130.000 righe lette con un thread a 194.464 con otto. Con un thread il conteggio completo con `FINAL` del blocco precedente legge 130.000 righe, cioè la tabella intera. Con `WHERE id_ordine = 4242` ne legge 16.384, cioè due granuli da 8.192: 130.000 ÷ 16.384 = 7,9 volte in meno.
 
-La versione con `argMax` restituisce gli stessi 90.000 ordini e 9.025.122,29 euro e legge anch'essa 130.000 righe: sulla lettura non c'è vantaggio, la tabella va scorsa tutta in entrambi i casi. È la forma da usare quando la query aggrega comunque per chiave, oppure quando si vuole scegliere esplicitamente che cosa significa «ultima versione». Il prezzo è la scrittura: un `argMax` per ogni colonna e il filtro sul flag, che `FINAL` applica da solo. E c'è una differenza a parità di versione: `ReplacingMergeTree` tiene l'ultima riga inserita, mentre per [argMax](https://clickhouse.com/docs/reference/functions/aggregate-functions/argMax) la scelta tra più righe con lo stesso massimo non è deterministica, quindi due `argMax` separati possono prendere i valori da righe diverse. Se le versioni possono ripetersi, si prendono le colonne insieme con un solo `argMax(tuple(importo, _eliminato), _versione)`, oppure si rende la versione unica.
+Con `WHERE stato = 'spedito'` torna a 130.000, e la risposta è 20.000 ordini spediti: `stato` non sta nella chiave di ordinamento, quindi l'indice primario non può scartare granuli e il filtro non riduce la lettura. Dalla 26.10 `optimize_move_to_prewhere_if_final` vale 1 e porta in `PREWHERE` le condizioni sulla sola chiave di ordinamento; la guida a `ReplacingMergeTree` dice ancora che con `FINAL` il `PREWHERE` non si usa, e per le colonne fuori dalla chiave resta vero.
 
-Le partizioni sono l'altra leva. I merge avvengono dentro una partizione, e se la chiave di partizione non cambia mai per una riga, tutte le versioni di quella riga finiscono nella stessa partizione. Allora `FINAL` può fondere ogni partizione per conto suo, in parallelo: è ciò che chiede l'impostazione `do_not_merge_across_partitions_select_final = 1`. Nella 26.11 vale 0, ma `enable_automatic_decision_for_merging_across_partitions_for_final`, introdotta nella 26.2 con valore 1, attiva l'ottimizzazione da sola quando l'espressione di partizione è deterministica e le sue colonne stanno tutte nella chiave primaria (valori letti da `system.settings` e `system.settings_changes` di chDB). Partizionare per una colonna che cambia, come lo stato, rompe tutto: due versioni della stessa riga in partizioni diverse non vengono mai fuse dai merge, e `FINAL` le tratta come righe distinte appena si attiva la fusione per partizione.
+La versione con `argMax` restituisce gli stessi 90.000 ordini e 9.025.122,29 euro e legge anch'essa 130.000 righe: sulla lettura non c'è vantaggio, la tabella va scorsa tutta in entrambi i casi. È la forma da usare quando la query aggrega comunque per chiave, oppure quando si vuole scegliere esplicitamente che cosa significa «ultima versione».
+
+Il prezzo è la scrittura: un `argMax` per ogni colonna e il filtro sul flag, che `FINAL` applica da solo. E c'è una differenza a parità di versione: `ReplacingMergeTree` tiene l'ultima riga inserita, mentre per [argMax](https://clickhouse.com/docs/reference/functions/aggregate-functions/argMax) la scelta tra più righe con lo stesso massimo non è deterministica, quindi due `argMax` separati possono prendere i valori da righe diverse. Se le versioni possono ripetersi, si prendono le colonne insieme con un solo `argMax(tuple(importo, _eliminato), _versione)`, oppure si rende la versione unica.
+
+Le partizioni sono l'altra leva. I merge avvengono dentro una partizione, e se la chiave di partizione non cambia mai per una riga, tutte le versioni di quella riga finiscono nella stessa partizione. Allora `FINAL` può fondere ogni partizione per conto suo, in parallelo: è ciò che chiede l'impostazione `do_not_merge_across_partitions_select_final = 1`.
+
+Nella 26.11 vale 0, ma `enable_automatic_decision_for_merging_across_partitions_for_final`, introdotta nella 26.2 con valore 1, attiva l'ottimizzazione da sola quando l'espressione di partizione è deterministica e le sue colonne stanno tutte nella chiave primaria (valori letti da `system.settings` e `system.settings_changes` di chDB). Partizionare per una colonna che cambia, come lo stato, rompe tutto: due versioni della stessa riga in partizioni diverse non vengono mai fuse dai merge, e `FINAL` le tratta come righe distinte appena si attiva la fusione per partizione.
 
 ## Che fine fanno le righe cancellate
 
