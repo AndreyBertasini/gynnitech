@@ -69,7 +69,7 @@ export const Navbar = ({ lang, articlesHref }: { lang?: SiteLanguage; articlesHr
           <SearchWidget language={language} />
           <LanguageSwitcher className="shrink-0" initialLanguage={language} />
           <button
-            className="text-white p-2"
+            className="flex h-11 w-11 items-center justify-center text-white"
             onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
             aria-controls="mobile-navigation"
             aria-expanded={isMobileMenuOpen}

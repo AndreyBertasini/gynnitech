@@ -29,7 +29,7 @@ export const LessonList = ({ lessons }: { lessons: Lesson[] }) => {
                   "flex h-8 w-8 items-center justify-center rounded-full border text-xs font-mono transition-colors",
                   lesson.isCompleted 
                     ? "border-accent/50 bg-accent/10 text-accent" 
-                    : "border-white/10 bg-white/5 text-slate-500 group-hover:border-white/20"
+                    : "border-white/10 bg-white/5 text-slate-400 group-hover:border-white/20"
                 )}>
                   {lesson.isCompleted ? <CheckCircle className="h-4 w-4" /> : index + 1}
                 </div>
@@ -38,7 +38,7 @@ export const LessonList = ({ lessons }: { lessons: Lesson[] }) => {
                     {lesson.title}
                   </h4>
                   {lesson.duration && (
-                    <span className="text-xs text-slate-500 hidden sm:inline-block ml-2 opacity-60">| {lesson.duration}</span>
+                    <span className="text-xs text-slate-400 hidden sm:inline-block ml-2 opacity-60">| {lesson.duration}</span>
                   )}
                 </div>
               </div>
@@ -47,10 +47,10 @@ export const LessonList = ({ lessons }: { lessons: Lesson[] }) => {
                  {/* Status Icon */}
                  {lesson.isLocked ? (
                     <Tooltip content="Questa lezione è bloccata">
-                       <Lock className="h-4 w-4 text-slate-600" />
+                       <Lock className="h-4 w-4 text-slate-400" />
                     </Tooltip>
                  ) : (
-                    <ChevronDown className="h-4 w-4 text-slate-500 transition-transform duration-300 ease-in-out group-data-[state=open]:rotate-180" />
+                    <ChevronDown className="h-4 w-4 text-slate-400 transition-transform duration-300 ease-in-out group-data-[state=open]:rotate-180" />
                  )}
               </div>
             </Accordion.Trigger>

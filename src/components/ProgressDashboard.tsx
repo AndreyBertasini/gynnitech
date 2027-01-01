@@ -90,13 +90,13 @@ export function ProgressDashboard({ modules, lang = 'it' }: Props) {
         <div style={{ display: 'flex', gap: '1.5rem', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <span style={{ width: 10, height: 10, borderRadius: '50%', background: '#22c55e' }} />
-            <span style={{ color: '#64748b', fontSize: '0.78rem' }}>
+            <span style={{ color: '#94a3b8', fontSize: '0.78rem' }}>
               {totalCompleted} {copy.completed}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
             <span style={{ width: 10, height: 10, borderRadius: '50%', background: 'rgba(255,255,255,0.15)' }} />
-            <span style={{ color: '#64748b', fontSize: '0.78rem' }}>
+            <span style={{ color: '#94a3b8', fontSize: '0.78rem' }}>
               {totalLessons - totalCompleted} {copy.remaining}
             </span>
           </div>
