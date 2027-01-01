@@ -14,6 +14,7 @@ python3 tests/smoke_runner.py             # runner contro un finto server API
 ## Misure senza modello
 ```bash
 python3 mutations.py   # inietta un errore alla volta nel SQL di riferimento: results/mutations.json
+python3 plausibility.py # chi si accorge dell'errore? tre controlli a basso costo: results/plausibility.json
 ```
 Misura due cose: se lo scorer si accorge dell'errore e di quanto cambia il numero. Vale solo per questi dati sintetici.
 Le strategie costanti (chiedere chiarimento, correggere la premessa, astenersi sempre) sono il punteggio di partenza da battere.

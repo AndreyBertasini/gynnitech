@@ -1,4 +1,4 @@
-# Stato al 30/12/2026
+# Stato al 2/1/2027
 
 | Voce | Stato |
 |---|---|
@@ -10,6 +10,8 @@
 | 05: runner, punteggio, statistica | provati contro un finto server API, mai contro un modello vero |
 | 05: esecuzione sui modelli, leaderboard, analisi errori, articolo | da fare: servono credenziale e budget |
 | 05: domande validate da una persona diversa | da fare |
+| 05: errori inseriti e tre controlli a basso costo | misurati (`mutations.json`, `plausibility.json`), articolo IT ed EN |
+| PostgreSQL, GA4, dbt, audit, costi dei warehouse | misurati o calcolati, articoli e pagine IT ed EN |
 | 01-04, 07-10 | non iniziati |
 
 ## Stima di costo per 05 (non misurata)

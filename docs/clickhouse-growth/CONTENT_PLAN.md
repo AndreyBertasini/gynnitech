@@ -23,6 +23,7 @@
 | dbt su ClickHouse | `dbt-clickhouse-modelli-incrementali` | `lab/dbt-clickhouse` |
 | ClickHouse o BigQuery | `clickhouse-vs-bigquery-costi` | `lab/warehouse-costs` |
 | ClickHouse o Snowflake | `clickhouse-vs-snowflake-costi` | `lab/warehouse-costs` |
+| L'AI ti dà un numero sbagliato | `numero-sbagliato-ai-data-analyst` | `lab/ai-analyst-benchmark` |
 
 I prezzi citati hanno la data di lettura (1/1/2027): vanno ricontrollati ogni tre mesi.
 
