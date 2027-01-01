@@ -19,7 +19,7 @@ learningObjectives:
 binario: "ml-tabellare"
 formato: "didattica-v2"
 draft: false
-dateModified: 2026-11-17
+dateModified: 2027-01-01
 ---
 
 Un data engineer deve velocizzare le query su una tabella di eventi marketing da 15 GB al giorno e decide di partizionarla per `dt`, `country`, `device` e `campaign_id`. Un mese dopo il bucket contiene 4,2 milioni di file Parquet, e una query sull'ultima settimana passa quasi tutto il tempo a elencare prefissi e ad aprire connessioni prima di leggere un solo byte utile. Questo è uno scenario costruito con numeri di esempio, ma riproduce un errore che si incontra spesso: la dimensione della tabella non c'entra, il guasto nasce da come le cartelle sono state tagliate.
@@ -133,7 +133,9 @@ Su una tabella di eventi esistono due colonne temporali candidate: `event_date`,
 
 Nella zona `raw` conviene partizionare per `ingested_date`. Ogni batch scrive in append nella cartella di oggi senza mai riaprire i giorni passati, anche quando arrivano eventi in ritardo. Nelle zone `curated` e `analytics` conviene `event_date`, perché le dashboard e le domande dei manager riguardano quando è avvenuto l'ordine o il clic.
 
-Un esempio numerico spiega il costo del passaggio. Supponiamo che il 2% degli eventi arrivi con un giorno di ritardo: 15.000 MB × 2% = 300 MB di eventi tardivi al giorno. Se la zona curated è partizionata per data di evento, ogni notte il job deve ricalcolare una finestra mobile e non solo il giorno corrente. Con una finestra di 3 giorni si riscrivono 15 GB × 3 = 45 GB al giorno, ma si ottiene che gli ordini del 10 novembre incluso quelli arrivati alle 00:05 dell'11 siano tutti nella partizione `dt=2026-11-10`. Con `ingested_date` anche sulla zona curated si evita la riscrittura, ma una query su `event_date = '2026-11-10'` non trova gli ordini delle 23:58 caricati dopo la mezzanotte, oppure deve scansionare l'intero lake.
+Un esempio numerico spiega il costo del passaggio. Supponiamo che il 2% degli eventi arrivi con un giorno di ritardo: 15.000 MB × 2% = 300 MB di eventi tardivi al giorno. Se la zona curated è partizionata per data di evento, ogni notte il job deve ricalcolare una finestra mobile e non solo il giorno corrente.
+
+Con una finestra di 3 giorni si riscrivono 15 GB × 3 = 45 GB al giorno, ma si ottiene che gli ordini del 10 novembre incluso quelli arrivati alle 00:05 dell'11 siano tutti nella partizione `dt=2026-11-10`. Con `ingested_date` anche sulla zona curated si evita la riscrittura, ma una query su `event_date = '2026-11-10'` non trova gli ordini delle 23:58 caricati dopo la mezzanotte, oppure deve scansionare l'intero lake.
 
 Il compromesso è quindi tra costo di riscrittura e completezza dei numeri. Per le tabelle di analisi la completezza vince, e la finestra mobile va dimensionata sulla coda reale del ritardo: se il 99,9% degli eventi arriva entro 3 giorni, 3 giorni bastano. Le tabelle Iceberg trattano questo problema con la partizione nascosta e l'evoluzione della partizione, argomento della lezione dedicata.
 
@@ -141,15 +143,29 @@ Il compromesso è quindi tra costo di riscrittura e completezza dei numeri. Per 
 
 ### Partizionare su colonne ad alta cardinalità
 
-Il sintomo è un conteggio di file che cresce più della tabella e query lente su filtri che non riguardano la colonna di partizione. Sembra ragionevole perché `user_id` o `campaign_id` compaiono in molte query, e si pensa che una cartella per valore elimini i dati inutili. Il motivo del guasto è che ogni valore distinto è un prefisso e ogni prefisso contiene almeno un file: con 900 campagne, 40 paesi e 4 dispositivi, il numero di combinazioni è 900 × 40 × 4 = 144.000 al giorno. La correzione è tenere solo la data come cartella, ordinare per le altre colonne dentro il file e, se serve la ricerca puntuale, aggiungere Bloom filter.
+**Sintomo:** un conteggio di file che cresce più della tabella e query lente su filtri che non riguardano la colonna di partizione.
+
+**Perché sembra ragionevole:** `user_id` o `campaign_id` compaiono in molte query, e si pensa che una cartella per valore elimini i dati inutili. Il motivo del guasto è che ogni valore distinto è un prefisso e ogni prefisso contiene almeno un file: con 900 campagne, 40 paesi e 4 dispositivi, il numero di combinazioni è 900 × 40 × 4 = 144.000 al giorno.
+
+**Rimedio:** tenere solo la data come cartella, ordinare per le altre colonne dentro il file e, se serve la ricerca puntuale, aggiungere Bloom filter.
 
 ### Scegliere una granularità più fine di quanto la crescita consenta
 
-Il sintomo è un'enorme quantità di file piccoli su una tabella modesta. Sembra ragionevole perché la partizione oraria è un default di molti esempi e dà l'impressione di query più veloci. La causa è l'assenza del calcolo: se la tabella cresce di 20 MB al giorno, ogni ora produce meno di 1 MB. Si corregge con la formula del paragrafo sul dimensionamento: dividere la crescita per l'obiettivo di 128 MB e arrotondare la granularità verso l'alto, ad esempio a mese.
+**Sintomo:** un'enorme quantità di file piccoli su una tabella modesta.
+
+**Perché sembra ragionevole:** la partizione oraria è un default di molti esempi e dà l'impressione di query più veloci.
+
+**Perché succede:** l'assenza del calcolo: se la tabella cresce di 20 MB al giorno, ogni ora produce meno di 1 MB.
+
+**Come si corregge:** con la formula del paragrafo sul dimensionamento: dividere la crescita per l'obiettivo di 128 MB e arrotondare la granularità verso l'alto, ad esempio a mese.
 
 ### Avvolgere la colonna di partizione in una funzione
 
-Il sintomo è una query su un mese che scansiona tutto lo storico, con un costo uguale a quello di una query senza filtro. Il codice sembra corretto perché il filtro c'è, ad esempio `WHERE date_format(dt, '%Y-%m') = '2026-11'`. Il motivo è che il motore deve valutare la funzione per ogni partizione, quindi non può decidere dai soli metadati quali prefissi escludere. La correzione è esprimere il filtro come confronto diretto sulla colonna:
+**Sintomo:** una query su un mese che scansiona tutto lo storico, con un costo uguale a quello di una query senza filtro. Il codice sembra corretto perché il filtro c'è, ad esempio `WHERE date_format(dt, '%Y-%m') = '2026-11'`.
+
+**Perché succede:** il motore deve valutare la funzione per ogni partizione, quindi non può decidere dai soli metadati quali prefissi escludere.
+
+**Rimedio:** esprimere il filtro come confronto diretto sulla colonna:
 
 ```sql
 -- Athena/Trino: confronto diretto su dt, il pruning scarta i prefissi fuori intervallo
