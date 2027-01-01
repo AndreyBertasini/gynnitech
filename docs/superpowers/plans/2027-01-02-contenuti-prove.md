@@ -16,8 +16,8 @@
 - [x] Blocco finale anche negli articoli e nelle lezioni inglesi; mappa estesa solo dove il tema è lo stesso.
 
 ## PR 2 — Studio AI
-- [ ] Articolo EN e IT sugli errori silenziosi nel SQL, dai dati di `lab/ai-analyst-benchmark/results/mutations.json`.
-- [ ] Collegamenti da `/lab/` e dalla pagina dello studio.
+- [x] Articolo EN e IT sugli errori silenziosi nel SQL, dai dati di `mutations.json` e `plausibility.json` in `lab/ai-analyst-benchmark/results/`.
+- [x] Collegamenti da `/lab/` e dalla pagina dello studio.
 
 ## PR 3 — Lezioni
 - [ ] Verifica dei buchi nel corso, poi fino a tre lezioni IT ed EN secondo `docs/lezioni/prompt-didattica-v2.md`.
