@@ -1,0 +1,148 @@
+---
+enSlug: "slow-postgresql-report-clickhouse"
+translationReviewed: true
+title: "A slow PostgreSQL report: four fixes measured on 20 million rows"
+seoTitle: "Slow PostgreSQL report: four fixes, measured"
+description: "The same dashboard on PostgreSQL and ClickHouse, 20 million real rows: statistics, summary table, straight copy and a new sort key. Times, rows read and limits."
+category: "ClickHouse"
+date: "2027-01-02"
+dateModified: "2027-01-02"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Should I move to ClickHouse if a PostgreSQL report is slow?"
+    answer: "Not as the first step. In this test a summary table inside PostgreSQL took the report from 7.8 seconds to 51 milliseconds. ClickHouse pays off when the questions keep changing and you cannot precompute them all."
+  - question: "How much faster is ClickHouse than PostgreSQL?"
+    answer: "On these four queries, with 20 million rows and the same machine, between 7.7 and 21.5 times faster than the best PostgreSQL setup tested on the detail table. That is the result of this test, not a general rule."
+  - question: "Can I copy a table from PostgreSQL to ClickHouse without redesigning it?"
+    answer: "Yes, and for queries that read the whole table the result is almost the same. The ORDER BY key matters for selective queries: here rows read fell from 5 million to 213 thousand."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+The daily revenue report takes 7.8 seconds. The usual proposal is "we need an analytical database". Before buying one, I took [20 million New York taxi trips](https://clickhouse.com/docs/getting-started/example-datasets/nyc-taxi), which are open data, and tried four fixes on the same machine. The cheapest needs no new database at all, and on this question it beats ClickHouse.
+
+This is a demonstration project, not client work. Code and raw results are public.
+
+## The results
+
+Median of seven runs, in milliseconds, with data already in memory.
+
+| Question | PostgreSQL with indexes | + statistics | + summary table | ClickHouse, straight copy | ClickHouse, new key |
+|---|---|---|---|---|---|
+| Revenue per day | 7,775 | 2,174 | **51** | 94 | 102 |
+| Top ten zones in September | 1,790 | 889 | 35 | **32** | 41 |
+| One zone, one week, hour by hour | 99 | 90 | 23 | 28 | **12** |
+| Tips by payment type and hour | 8,986 | 3,443 | **81** | 271 | 290 |
+
+Totals and counts match to the cent on both engines: 20,000,000 trips, 324,657,108.40 dollars.
+
+Three things stand out:
+
+- much of the slowness came from a wrong estimate, not from PostgreSQL itself;
+- if the questions never change, a summary table is enough;
+- ClickHouse stays under 0.3 seconds while reading the detail, **with nothing precomputed**. That is what you need when you don't know the questions in advance.
+
+## Why it was so slow
+
+The query is trivial: a sum and a count per day over the whole table.
+
+```sql
+SELECT pickup_datetime::date AS day, count(*), sum(total_amount)
+FROM trips
+GROUP BY 1 ORDER BY 1;
+```
+
+The result has 92 rows, one per day. PostgreSQL expected 4.3 million groups, because it knows how `pickup_datetime` is distributed but not how its date is. With that estimate a parallel plan looks like a bad deal, so one process works through 20 million rows.
+
+You can see it by comparing estimated and actual `rows=` in `EXPLAIN ANALYZE`. When the two are thousands of times apart, the rest of the plan is built on a mistake.
+
+## Fix 1: tell PostgreSQL how many days there are
+
+```sql
+CREATE STATISTICS trips_day ON (pickup_datetime::date) FROM trips;
+ANALYZE trips;
+```
+
+Two statements, no change to the application. The plan becomes a parallel scan and the time drops from 7.8 to 2.2 seconds. I ran every query with two values of `random_page_cost` (1.1 and 4) and kept the better one, so that PostgreSQL is not penalised by a setting I picked.
+
+Two seconds is still too long for a dashboard with four panels. But it is the first thing to do, because it takes a minute.
+
+## Fix 2: a summary table
+
+```sql
+CREATE MATERIALIZED VIEW trips_summary AS
+SELECT date_trunc('hour', pickup_datetime) AS h, pickup_ntaname AS z, payment_type AS p,
+       count(*) AS n, sum(total_amount) AS total, sum(tip_amount) AS tip, sum(fare_amount) AS fare
+FROM trips
+GROUP BY 1, 2, 3;
+```
+
+Twenty million rows become 319,226, in 29 MB. Building it takes 23 seconds. All four questions now answer in under 0.1 seconds.
+
+The limit is in the definition: the table knows hour, pickup zone and payment type. Ask for the distribution of distances, or for the drop-off zone, and you are back to 20 million rows. And `REFRESH MATERIALIZED VIEW` recomputes everything each time, so you pay those 23 seconds on every update.
+
+As long as the questions fit on one sheet of paper, I would stop here.
+
+## Fix 3: copy the table into ClickHouse
+
+ClickHouse reads straight from PostgreSQL, so the first copy is a single statement:
+
+```sql
+INSERT INTO trips_copy
+SELECT * FROM postgresql('postgres:5432', 'taxi', 'trips', 'user', 'password');
+```
+
+It took 61 seconds for 20 million rows. The table takes 550 MB, against 2,958 MB in PostgreSQL plus 2,089 MB of indexes.
+
+I kept the key as it was, `ORDER BY trip_id`, the literal translation of the primary key. For reports that cross the whole table it makes no difference: 94 milliseconds against 102 for the redesigned version. ClickHouse reads only the two columns it needs, 240 MB, and uses every core.
+
+## Fix 4: choose the key
+
+With `ORDER BY (pickup_ntaname, pickup_datetime)` the narrow question changes, the one about one zone and one week:
+
+| | Rows read | Time |
+|---|---|---|
+| Key copied from PostgreSQL | 5,057,792 | 28 ms |
+| Key chosen from the queries | 212,992 | 12 ms |
+
+Almost twenty-four times fewer rows. With one query at a time you save 16 milliseconds and nobody notices. With a hundred people connected, or a table a hundred times larger, it is the difference between one server and several.
+
+This is the part you cannot improvise: in ClickHouse you don't change the sort key with an `ALTER`, you need a new table. The full reasoning is in the guide to [ORDER BY, primary key and partitions](/en/blog/order-by-primary-key-partitioning-clickhouse/).
+
+## So when is a migration worth it?
+
+| Situation | What I would do |
+|---|---|
+| A few fixed questions, refreshed once a day | Statistics and a summary table in PostgreSQL |
+| Questions change every week, free filters | ClickHouse next to PostgreSQL |
+| Near real-time data, millions of events a day | ClickHouse next to PostgreSQL |
+| A table under a few million rows | Nothing: see [when you don't need ClickHouse](/en/blog/when-not-to-use-clickhouse/) |
+| The application reads and changes single rows | PostgreSQL stays, always |
+
+A second database costs more than its fee. It brings a copy to keep aligned, another backup, more permissions, and someone who has to look after it. It pays off when you end up with dozens of summary tables and every new question needs a release.
+
+## What this test does not tell you
+
+- One query at a time and no writes running. With many users at once the ratios can change.
+- Data already in memory. The first read from disk is slower on both.
+- A single table, no joins.
+- Four cores and 8 GB per engine, in a virtual environment. The milliseconds hold here; rows read and disk space travel better.
+- PostgreSQL had two indexes designed for these queries, one of them covering. Extensions such as columnar storage may do better.
+
+## Run it yourself
+
+```bash
+cd lab/postgres-clickhouse
+python3 run.py download ./data
+docker compose up -d
+pip install -r requirements.txt
+python3 run.py load ./data
+python3 run.py measure
+```
+
+The script stops if any result differs between the two engines. Code and raw numbers: [lab/postgres-clickhouse](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/postgres-clickhouse). Code and text were prepared with an AI assistant. For the method of a real migration, with dual writes and a way back, read [Migrate from PostgreSQL to ClickHouse](/en/blog/migrate-from-postgresql-to-clickhouse/).
+
+## References
+
+- [PostgreSQL: CREATE STATISTICS](https://www.postgresql.org/docs/17/sql-createstatistics.html)
+- [PostgreSQL: materialized views](https://www.postgresql.org/docs/17/rules-materializedviews.html)
+- [ClickHouse: postgresql table function](https://clickhouse.com/docs/sql-reference/table-functions/postgresql)

@@ -1,0 +1,169 @@
+---
+/** Esempio di audit su un database rovinato apposta. I numeri vengono da lab/audit-example/results/audit.json. */
+import ChLayout from './ChLayout.astro';
+import ChHero from './ChHero.astro';
+import audit from '../../../lab/audit-example/results/audit.json';
+import { GITHUB_REPO_URL } from '../../consts';
+import { chCopy } from '../../lib/ch-copy';
+import type { ChLang } from '../../lib/ch-lang';
+import { localizedPath } from '../../utils/language';
+
+const { lang = 'it' } = Astro.props as { lang?: ChLang };
+const t = chCopy(lang);
+const locale = lang === 'en' ? 'en-GB' : 'it-IT';
+const n = (v: number, digits = 0) => v.toLocaleString(locale, { maximumFractionDigits: digits, useGrouping: 'always' });
+const path = lang === 'en' ? '/en/clickhouse/audit-example/' : '/clickhouse/esempio-audit/';
+const code = `${GITHUB_REPO_URL}/tree/main/lab/audit-example`;
+
+const [events, backup] = audit.diagnosis.tables;
+const after = audit.after_tables[0];
+const check = audit.data_check;
+const pending = audit.diagnosis.mutations_pending[0];
+const top = audit.diagnosis.top_queries[0];
+const lost = check.events_backup_old.revenue - check.events.revenue;
+const millions = (v: number) => t(`${n(v / 1e6)} milioni`, `${n(v / 1e6)} million`);
+
+const sev = { high: t('Critico', 'Critical'), mid: t('Alto', 'High'), low: t('Medio', 'Medium') };
+const findings = [
+  { level: 'high', title: t('Mancano ricavi e nessuno se n’è accorto', 'Revenue is missing and nobody noticed'),
+    evidence: t(`${n(check.events.orders_without_amount)} ordini sloveni hanno l’importo vuoto: ${n(lost / 1e6, 1)} milioni di euro, il ${n(-check.missing_revenue_pct, 2)}% del fatturato. Una correzione ha provato a convertire un testo in numero. Su una colonna che accetta valori vuoti l’errore diventa un vuoto, e il comando risulta riuscito.`,
+      `${n(check.events.orders_without_amount)} Slovenian orders have an empty amount: €${n(lost / 1e6, 1)} million, ${n(-check.missing_revenue_pct, 2)}% of revenue. A fix tried to turn text into a number. On a column that accepts empty values the error becomes an empty value, and the command reports success.`),
+    sql: "SELECT country, count() FROM shop.events\nWHERE event_type = 'order' AND amount IS NULL GROUP BY country" },
+  { level: 'high', title: t('Una modifica riprova da sola e non finirà mai', 'One change keeps retrying and will never finish'),
+    evidence: t(`La seconda versione della stessa correzione è ferma su ${n(pending.parts_to_do)} parti: non si può trasformare «ios» in un importo. Il server continua a provarci, e le modifiche successive restano in coda dietro.`,
+      `The second version of the same fix is stuck on ${n(pending.parts_to_do)} parts: “ios” cannot become an amount. The server keeps trying, and later changes queue up behind it.`),
+    sql: "SELECT command, parts_to_do, latest_fail_reason\nFROM system.mutations WHERE NOT is_done" },
+  { level: 'high', title: t('La tabella è ordinata per una colonna che nessuno cerca', 'The table is sorted by a column nobody searches'),
+    evidence: t(`L’ordine è per codice evento, i report filtrano per negozio. Il report di un negozio legge in media ${n(top.avg_read_rows)} righe su ${millions(events.rows)}. Da solo fa il ${n(top.share_of_read_bytes_pct, 1)}% dei dati letti.`,
+      `It is sorted by event ID, while reports filter by shop. One shop’s report reads ${n(top.avg_read_rows)} rows out of ${millions(events.rows)} on average. It alone makes up ${n(top.share_of_read_bytes_pct, 1)}% of the data read.`),
+    sql: "SELECT any(query), count(), avg(read_rows)\nFROM system.query_log WHERE type = 'QueryFinish'\nGROUP BY normalized_query_hash ORDER BY sum(read_bytes) DESC" },
+  { level: 'mid', title: t('Troppe partizioni', 'Too many partitions'),
+    evidence: t(`Una partizione per ogni giorno e paese: ${n(events.partitions)} in tre mesi, ${n(events.parts)} parti da meno di un megabyte in media. Le parti di partizioni diverse non si uniscono, quindi il numero cresce ogni giorno.`,
+      `One partition per day and country: ${n(events.partitions)} in three months, ${n(events.parts)} parts of less than a megabyte on average. Parts from different partitions never merge, so the number grows every day.`),
+    sql: "SELECT uniqExact(partition), count()\nFROM system.parts WHERE active AND table = 'events'" },
+  { level: 'mid', title: t('Numeri e date salvati come testo', 'Numbers and dates stored as text'),
+    evidence: t(`Tutte e sette le colonne sono testo che accetta valori vuoti. Ogni query deve riconvertirle, e la tabella occupa ${n(events.mb)} MB invece di ${n(after.mb)}. È anche la causa del primo problema.`,
+      `All seven columns are text that accepts empty values. Every query has to convert them again, and the table takes ${n(events.mb)} MB instead of ${n(after.mb)}. It is also the cause of the first issue.`),
+    sql: "SELECT type, count() FROM system.columns\nWHERE table = 'events' GROUP BY type" },
+  { level: 'low', title: t('Una copia dimenticata, da non cancellare', 'A forgotten copy, not to be deleted'),
+    evidence: t(`<code>${backup.table}</code> occupa ${n(backup.mb)} MB e nel periodo osservato non l’ha letta nessuno. La pulizia sembra ovvia. È invece l’unico posto in cui gli importi sloveni ci sono ancora.`,
+      `<code>${backup.table}</code> takes ${n(backup.mb)} MB and nobody read it in the period observed. Cleaning up looks obvious. It is in fact the only place where the Slovenian amounts still exist.`),
+    sql: "SELECT name FROM system.tables WHERE database = 'shop'\nAND concat('shop.', name) NOT IN (SELECT arrayJoin(tables)\n  FROM system.query_log WHERE query_kind = 'Select')" },
+] as const;
+
+const steps = [
+  [t('Fermare la modifica bloccata e vietare cancellazioni', 'Stop the stuck change and forbid deletions'), t('Evita altri danni. Costa un comando.', 'Prevents further damage. It takes one command.'), t('Non serve: non tocca i dati.', 'Not needed: it does not touch data.')],
+  [t('Creare la tabella nuova accanto alla vecchia', 'Create the new table next to the old one'), t('Tipi giusti, una partizione al mese, ordine per negozio e data.', 'Proper types, one partition per month, sorted by shop and date.'), t('Si cancella la tabella nuova.', 'Drop the new table.')],
+  [t('Riempirla, prendendo gli importi mancanti dalla copia', 'Fill it, taking the missing amounts from the copy'), t('Ricavi recuperati prima che qualcuno liberi spazio.', 'Revenue recovered before anyone frees up space.'), t('Si svuota e si ripete.', 'Empty it and repeat.')],
+  [t('Confrontare righe, codici e somme', 'Compare rows, IDs and sums'), t('Senza totali uguali non si va avanti.', 'Without equal totals we do not go on.'), '—'],
+  [t('Scambiare le due tabelle', 'Swap the two tables'), t('Un solo comando: nessuno vede una tabella a metà.', 'A single command: nobody sees a half-filled table.'), t('Lo stesso comando al contrario.', 'The same command in reverse.')],
+  [t('Aggiornare le query, poi cancellare i resti', 'Update the queries, then delete the leftovers'), t('Solo dopo un backup e qualche giorno di controllo.', 'Only after a backup and a few days of checks.'), t('Dal backup.', 'From the backup.')],
+];
+const names = { negozio_oggi: t('Un negozio, ultimo giorno', 'One shop, last day'), negozio_90_giorni: t('Un negozio, 90 giorni', 'One shop, 90 days'), ordini_per_paese: t('Ordini per paese', 'Orders by country') } as const;
+const compare = (Object.keys(names) as Array<keyof typeof names>).map((k) => ({ name: names[k], b: audit.before[k], a: audit.after[k] }));
+---
+
+<ChLayout path={path} lang={lang} wide bare>
+  <ChHero path={path} lang={lang} eyebrow={t('Database di prova, non un cliente', 'Test database, not a client')} secondary={{ href: '#problemi', label: t('Vai ai problemi trovati', 'See the issues') }}>
+    <p>{t('Ho preso un negozio online inventato con 20 milioni di eventi, ci ho messo errori che capitano davvero e l’ho controllato come farei da un’azienda. Questo è il documento che riceveresti.',
+      'I took an invented online shop with 20 million events, put in mistakes that do happen and checked it the way I would for a company. This is the document you would receive.')}</p>
+  </ChHero>
+
+  <section class="chx-section" aria-labelledby="sintesi-t">
+    <div class="chx-wrap">
+      <p class="chx-sec-kicker">{t('In breve', 'In short')}</p>
+      <h2 id="sintesi-t" class="chx-h2">{t('I report sono lenti, ma il problema grave è un altro', 'The reports are slow, but the serious issue is another one')}</h2>
+      <div class="chx-panels">
+        <div class="chx-panel"><b>{n(-check.missing_revenue_pct, 2)}%</b>{t('di ricavi spariti senza un messaggio di errore. Recuperati tutti.', 'of revenue gone without an error message. All recovered.')}</div>
+        <div class="chx-panel"><b>{n(audit.before.negozio_90_giorni.ms)} → {n(audit.after.negozio_90_giorni.ms)} ms</b>{t('il report di un negozio su 90 giorni.', 'one shop’s report over 90 days.')}</div>
+        <div class="chx-panel"><b>{n(events.mb)} → {n(after.mb)} MB</b>{t('lo spazio della tabella principale.', 'the space used by the main table.')}</div>
+        <div class="chx-panel"><b>{n(events.parts)} → {n(after.parts)}</b>{t('le parti su disco da tenere in ordine.', 'parts on disk to look after.')}</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="chx-section" id="problemi" aria-labelledby="problemi-t">
+    <div class="chx-wrap">
+      <p class="chx-sec-kicker">{t('Cosa ho trovato', 'What I found')}</p>
+      <h2 id="problemi-t" class="chx-h2">{t('Sei problemi, dal più urgente', 'Six issues, most urgent first')}</h2>
+      <ol class="audit-list">
+        {findings.map((f, i) => (
+          <li>
+            <p class={`audit-sev is-${f.level}`}>{i + 1} · {sev[f.level]}</p>
+            <h3>{f.title}</h3>
+            <p set:html={f.evidence} />
+            <details class="chx-acc"><summary>{t('La query che lo dimostra', 'The query that proves it')}</summary><pre><code>{f.sql}</code></pre></details>
+          </li>
+        ))}
+      </ol>
+    </div>
+  </section>
+
+  <section class="chx-section" aria-labelledby="piano-t">
+    <div class="chx-wrap">
+      <p class="chx-sec-kicker">{t('Cosa fare', 'What to do')}</p>
+      <h2 id="piano-t" class="chx-h2">{t('Il piano, e come si torna indietro', 'The plan, and how to go back')}</h2>
+      <div class="chx-table" tabindex="0" role="region" aria-labelledby="piano-t">
+        <table>
+          <thead><tr><th scope="col">{t('Passo', 'Step')}</th><th scope="col">{t('Perché ora', 'Why now')}</th><th scope="col">{t('Se va male', 'If it goes wrong')}</th></tr></thead>
+          <tbody>{steps.map(([a, b, c], i) => <tr><th scope="row">{i + 1}. {a}</th><td>{b}</td><td>{c}</td></tr>)}</tbody>
+        </table>
+      </div>
+      <p class="chx-note">{t('L’ordine conta più della lista. Chi comincia dalla pulizia dello spazio cancella la copia, e con lei i ricavi.', 'The order matters more than the list. Start by freeing up space and you delete the copy, and the revenue with it.')}</p>
+    </div>
+  </section>
+
+  <section class="chx-section" aria-labelledby="misure-t">
+    <div class="chx-wrap">
+      <p class="chx-sec-kicker">{t('Prima e dopo', 'Before and after')}</p>
+      <h2 id="misure-t" class="chx-h2">{t('Le stesse domande, gli stessi totali', 'Same questions, same totals')}</h2>
+      <div class="chx-table" tabindex="0" role="region" aria-labelledby="misure-t">
+        <table>
+          <thead><tr><th scope="col">Report</th><th scope="col">{t('Tempo prima', 'Time before')}</th><th scope="col">{t('Tempo dopo', 'Time after')}</th><th scope="col">{t('Righe lette prima', 'Rows read before')}</th><th scope="col">{t('Righe lette dopo', 'Rows read after')}</th></tr></thead>
+          <tbody>{compare.map((r) => <tr><th scope="row">{r.name}</th><td>{n(r.b.ms, 1)} ms</td><td>{n(r.a.ms, 1)} ms</td><td>{n(r.b.rows_read)}</td><td>{n(r.a.rows_read)}</td></tr>)}</tbody>
+        </table>
+      </div>
+      <p class="chx-note">{t(`Alla fine ho confrontato ${n(audit.reconciliation.rows)} righe, altrettanti codici distinti e la somma degli importi, ${n(audit.reconciliation.amount, 2)}: uguali. L’ultimo report legge ancora tutta la tabella, perché non filtra per negozio. Migliora solo perché i dati occupano meno.`,
+        `At the end I compared ${n(audit.reconciliation.rows)} rows, as many distinct IDs and the sum of amounts, ${n(audit.reconciliation.amount, 2)}: equal. The last report still reads the whole table, because it does not filter by shop. It improves only because the data takes less space.`)}</p>
+    </div>
+  </section>
+
+  <section class="chx-section" aria-labelledby="gratis-t">
+    <div class="chx-wrap">
+      <p class="chx-sec-kicker">{t('Strumento gratuito o audit', 'Free tool or audit')}</p>
+      <h2 id="gratis-t" class="chx-h2">{t('Cosa avresti scoperto da solo', 'What you would have found on your own')}</h2>
+      <div class="chx-twocol">
+        <div class="chx-panel"><b>{t('Lo strumento gratuito vede', 'The free tool sees')}</b>{t('La modifica bloccata, le troppe partizioni, le parti piccole, la compressione scarsa e le query che leggono troppo.', 'The stuck change, too many partitions, small parts, poor compression and queries that read too much.')}</div>
+        <div class="chx-panel"><b>{t('Non vede', 'It does not see')}</b>{t('Gli importi spariti, il motivo per cui le query leggono troppo e il fatto che la copia inutile fosse l’unica salvezza.', 'The missing amounts, why the queries read too much, and that the useless copy was the only way out.')}</div>
+      </div>
+      <p class="chx-note">{t('Comincia da quello: ', 'Start there: ')}<a href={localizedPath('/clickhouse/health-check/', lang)}>{t('controlla il tuo cluster gratis', 'check your cluster for free')}</a>. {t('I dati restano nel tuo browser.', 'The data stays in your browser.')}</p>
+    </div>
+  </section>
+
+  <section class="chx-section" aria-labelledby="accesso-t">
+    <div class="chx-wrap">
+      <p class="chx-sec-kicker">{t('Accesso e limiti', 'Access and limits')}</p>
+      <h2 id="accesso-t" class="chx-h2">{t('Cosa mi serve, e cosa manca qui', 'What I need, and what is missing here')}</h2>
+      <ul class="chx-list">
+        <li><strong>{t('Accesso in sola lettura alle tabelle di sistema.', 'Read-only access to the system tables.')}</strong> {t('Contengono anche il testo delle query, che può includere dati personali: in un audit vero decidiamo prima come oscurarlo.', 'They also hold query text, which may include personal data: in a real audit we decide first how to mask it.')}</li>
+        <li><strong>{t('Il controllo sugli importi legge i dati.', 'The check on amounts reads the data.')}</strong> {t('Lo faccio solo se lo concordiamo per iscritto.', 'I only run it if we agree on it in writing.')}</li>
+        <li><strong>{t('Qui c’è un solo server.', 'There is only one server here.')}</strong> {t('In un’azienda guardo anche repliche, backup, permessi e configurazione.', 'In a company I also look at replicas, backups, permissions and configuration.')}</li>
+        <li><strong>{t('Gli errori li ho messi io.', 'I put the mistakes in myself.')}</strong> {t('Il tuo sistema ne avrà altri, e i tempi saranno diversi.', 'Your system will have others, and the times will differ.')}</li>
+      </ul>
+      <p class="chx-note"><a href={code}>{t('Codice e risultati grezzi', 'Code and raw results')}</a> · {t('preparati con un assistente AI e controllati sui risultati.', 'prepared with an AI assistant and checked against the results.')}</p>
+    </div>
+  </section>
+</ChLayout>
+
+<style>
+  .audit-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 1rem; }
+  .audit-list > li { margin: 0; padding: 1.2rem 1.25rem; border-radius: 16px; border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.03); }
+  .audit-list h3 { margin: 0.3rem 0 0.5rem; font-family: var(--font-heading, sans-serif); font-size: 1.15rem; font-weight: 700; color: #fff; }
+  .audit-list p { margin: 0; color: #cbd5e1; line-height: 1.7; max-width: 46rem; }
+  .audit-list .audit-sev { font-size: 0.76rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+  .audit-list .audit-sev.is-high { color: #f87171; }
+  .audit-list .audit-sev.is-mid { color: #fbbf24; }
+  .audit-list .audit-sev.is-low { color: #93c5fd; }
+  .audit-list details { margin-top: 0.9rem; }
+  .audit-list pre { margin: 0.6rem 0 0; padding: 0.9rem; overflow-x: auto; border-radius: 10px; background: rgba(0,0,0,0.35); font-size: 0.82rem; line-height: 1.55; color: #e2e8f0; }
+</style>

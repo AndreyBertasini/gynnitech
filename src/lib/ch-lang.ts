@@ -44,7 +44,7 @@ export const CH_LANDING_EN: ChPage = {
   description:
     'ClickHouse consulting in Italy from a ClickHouse Certified Developer: assessment, implementation, migration and tuning. First 15-minute call.',
   h1: 'ClickHouse consulting in Italy: ClickHouse Certified Developer',
-  dateModified: '2026-12-19',
+  dateModified: '2027-01-02',
   kind: 'landing',
   faq: faqLandingEn,
 };
@@ -84,7 +84,7 @@ const enPage = (
   h1: string,
   kind: ChPage['kind'],
   faq?: ChFaq[],
-): ChPage => ({ path, source, label, title, description, h1, dateModified: kind === 'hub' || kind === 'tool' ? '2026-12-17' : day, kind, ...(faq ? { faq } : {}) });
+): ChPage => ({ path, source, label, title, description, h1, dateModified: path === CH_HUB_EN_PATH || path === '/en/clickhouse/cost-calculator/' ? '2027-01-02' : kind === 'tool' ? '2026-12-17' : day, kind, ...(faq ? { faq } : {}) });
 
 /** Pagine inglesi del polo ClickHouse (oltre alla landing). */
 export const CH_EN_PAGES: ChPage[] = [
@@ -161,6 +161,28 @@ export const CH_EN_PAGES: ChPage[] = [
     'ClickHouse benchmark',
     'tool',
   ),
+  {
+    path: '/en/clickhouse/projects/',
+    source: 'src/components/clickhouse/ProjectsPage.astro',
+    label: 'Demo projects',
+    title: 'ClickHouse demo projects with measurements | GinnyTech',
+    description:
+      'Three ClickHouse projects end to end: a slow PostgreSQL report, Kafka events that do not add up, GA4 data. Public code, measurements and limits.',
+    h1: 'Demo projects, with code and measurements',
+    dateModified: '2027-01-02',
+    kind: 'proof',
+  },
+  {
+    path: '/en/clickhouse/audit-example/',
+    source: 'src/components/clickhouse/AuditExamplePage.astro',
+    label: 'Audit example',
+    title: 'ClickHouse audit example: issues, evidence, plan',
+    description:
+      'A complete ClickHouse audit on a test database: six issues with evidence, the order of work, times before and after. So you know what you get.',
+    h1: 'ClickHouse audit example',
+    dateModified: '2027-01-02',
+    kind: 'proof',
+  },
   enPage(
     '/en/clickhouse/faq/',
     'src/pages/en/clickhouse/faq.astro',
@@ -184,6 +206,8 @@ export const CH_EN_PAIRS: Array<{ it: string; en: string }> = [
   { it: '/clickhouse/health-check/', en: '/en/clickhouse/health-check/' },
   { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/' },
   { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/' },
+  { it: '/clickhouse/progetti/', en: '/en/clickhouse/projects/' },
+  { it: '/clickhouse/esempio-audit/', en: '/en/clickhouse/audit-example/' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/' },
 ];
 
@@ -275,6 +299,8 @@ export const chRelatedEn: Array<{ path: string; label: string }> = [
   { path: '/en/clickhouse/health-check/', label: 'Health check' },
   { path: '/en/clickhouse/cost-calculator/', label: 'Cost calculator' },
   { path: '/en/clickhouse/benchmark/', label: 'Benchmarks' },
+  { path: '/en/clickhouse/projects/', label: 'Demo projects' },
+  { path: '/en/clickhouse/audit-example/', label: 'Audit example' },
   { path: '/en/clickhouse/faq/', label: 'FAQ' },
 ];
 

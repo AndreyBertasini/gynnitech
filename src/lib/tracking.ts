@@ -13,6 +13,7 @@ import { trackEvent } from '../utils/analytics';
 export const TRACK_EVENTS = [
   'home_path_click',
   'course_to_service_click',
+  'next_step_click',
   'booking_clicked',
   'email_prepared',
   'health_check_started',
@@ -26,6 +27,7 @@ export type TrackEventName = (typeof TRACK_EVENTS)[number];
 export const TRACK_LOCATIONS = [
   'home-hero',
   'lezione',
+  'articolo',
   'landing',
   'servizio',
   'strumento',
@@ -37,6 +39,7 @@ export const TRACK_LOCATIONS = [
 export const ALLOWED_PARAMS: Record<TrackEventName, readonly string[]> = {
   home_path_click: ['path', 'target'],
   course_to_service_click: ['lesson', 'module', 'kind', 'target'],
+  next_step_click: ['location', 'target'],
   booking_clicked: ['location'],
   email_prepared: ['location'],
   health_check_started: ['source'],

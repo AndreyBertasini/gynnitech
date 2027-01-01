@@ -1,0 +1,145 @@
+---
+title: "GA4 in ClickHouse: tre modi per sbagliare sessioni e ricavi"
+seoTitle: "GA4 in ClickHouse: sessioni e ricavi senza doppioni"
+description: "Sessioni contate male, giorni caricati due volte, tabelle intraday sommate: quanto sbaglia ogni errore su 16 milioni di eventi GA4 sintetici e come evitarlo."
+category: "ClickHouse"
+date: "2027-01-02"
+dateModified: "2027-01-02"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Come si contano le sessioni GA4 in SQL?"
+    answer: "Contando le coppie distinte di user_pseudo_id e ga_session_id. Il solo ga_session_id non identifica una sessione: in questa prova due visitatori partiti nello stesso secondo avevano lo stesso valore."
+  - question: "Come si ricarica un giorno di GA4 in ClickHouse senza duplicarlo?"
+    answer: "Si carica il giorno completo in una tabella di appoggio e si sostituisce la partizione con ALTER TABLE ... REPLACE PARTITION. Ripetere l'operazione non cambia il risultato."
+  - question: "Si possono sommare le tabelle events_ e events_intraday_?"
+    answer: "Non per lo stesso giorno: contengono gli stessi eventi. Per ogni giorno si usa la tabella giornaliera se esiste, altrimenti quella intraday."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Porti gli eventi di GA4 nel tuo database e i numeri non tornano con l'interfaccia. Di solito la colpa finisce sul campionamento di Google. Spesso invece l'errore è nel caricamento o nella formula delle sessioni, e si può misurare.
+
+Ho generato 2 milioni di sessioni sintetiche, 16 milioni di eventi su 90 giorni, con la stessa forma dell'export GA4 per BigQuery. Siccome i dati li ho creati io, il totale vero è noto. Poi ho commesso apposta tre errori comuni.
+
+| Errore | Effetto misurato |
+|---|---|
+| Contare `ga_session_id` da solo | −15,13% di sessioni |
+| Caricare di nuovo un giorno con `INSERT` | +96,73% di ricavi su quel giorno |
+| Sommare tabella giornaliera e intraday | +69,73% di ricavi su quel giorno |
+
+Nessuno dei tre produce un messaggio di errore.
+
+## Errore 1: la sessione non è `ga_session_id`
+
+Il nome inganna. In `ga_session_id` GA4 mette il momento di inizio della sessione, in secondi. Due persone che arrivano nello stesso secondo hanno lo stesso numero.
+
+```sql
+-- sbagliata: conta i secondi in cui è iniziata almeno una sessione
+SELECT uniqExact(ga_session_id) FROM ga4_events;                     -- 1.697.305
+
+-- giusta: la sessione è la coppia
+SELECT uniqExact(user_pseudo_id, ga_session_id) FROM ga4_events;     -- 2.000.000
+```
+
+L'errore cresce con il traffico, ed è il motivo per cui nessuno lo nota all'inizio:
+
+| Sessioni in 90 giorni | Sessioni perse |
+|---|---|
+| circa 20.000 | 0,19% |
+| circa 200.000 | 1,71% |
+| 2.000.000 | 15,13% |
+
+Un sito piccolo fa la prova, vede una differenza dello 0,2%, approva la query. Due anni dopo il traffico è cento volte tanto e il tasso di conversione sembra migliorato, perché il denominatore è sbagliato. Anche Google, nei suoi esempi per BigQuery, [usa la coppia](https://developers.google.com/analytics/blog/2023/bigquery-vs-ui).
+
+Un dettaglio più piccolo: sommare le sessioni di ogni giorno non dà le sessioni del mese. Chi attraversa la mezzanotte viene contato due volte. Qui lo scarto è +0,27%.
+
+## Errore 2: il giorno che arriva due volte
+
+GA4 può aggiungere eventi a un giorno già esportato. Google consiglia di confrontare dati più vecchi di 72 ore proprio per questo. Quindi il caricamento va ripetuto, e qui nascono i doppioni.
+
+Ho preso un giorno con 178.697 eventi e ho simulato un 3% in ritardo:
+
+| Cosa fa la pipeline | Eventi | Ricavi |
+|---|---|---|
+| Carica una volta sola e si ferma | −2,97% | −3,27% |
+| Ricarica il giorno con un altro `INSERT` | +97,03% | +96,73% |
+| Sostituisce la partizione, due volte di fila | esatti | esatti |
+
+La cura in ClickHouse è una tabella partizionata per giorno e una di appoggio con la stessa struttura:
+
+```sql
+TRUNCATE TABLE ga4_staging;
+INSERT INTO ga4_staging SELECT ... ;       -- il giorno completo, riletto dall'export
+ALTER TABLE ga4_events
+    REPLACE PARTITION '2026-11-20' FROM ga4_staging;
+```
+
+La sostituzione è una sola operazione: chi legge vede il giorno vecchio o quello nuovo, mai metà. Rieseguirla non cambia nulla, quindi se il processo cade a metà basta rilanciarlo. Con una finestra di tre giorni ricaricati ogni notte i ritardi rientrano da soli.
+
+La partizione per giorno qui è giusta perché il giorno è l'unità che si sostituisce. Su una tabella tenuta per anni conviene controllare il numero di partizioni: un anno sono 365.
+
+## Errore 3: giornaliera più intraday
+
+L'export ha due famiglie di tabelle: `events_AAAAMMGG` per i giorni chiusi ed `events_intraday_AAAAMMGG` per quello in corso. Una query con il carattere jolly `events_*` le prende entrambe. Se per un giorno esistono tutte e due, gli stessi eventi si contano due volte.
+
+Con una tabella intraday ferma alle 18 ho ottenuto +70,01% di eventi e +69,73% di ricavi. La regola da scrivere nella pipeline è una: per ogni giorno la tabella giornaliera se c'è, altrimenti l'intraday. Mai la somma.
+
+## Appiattire i parametri
+
+In GA4 i parametri di un evento stanno in un elenco di coppie chiave e valore. In ClickHouse si può tenere la stessa forma, ma ogni query deve cercare il parametro dentro l'elenco, riga per riga. Ho confrontato le stesse domande sulla forma originale e su una con una colonna per parametro:
+
+| Domanda | Originale | Appiattita |
+|---|---|---|
+| Ricavi per canale | 57 ms, 87 MB letti | 34 ms, 3 MB |
+| Pagine più viste in un mese | 108 ms, 170 MB | 38 ms, 54 MB |
+| Sessioni per canale, 90 giorni | 1.647 ms, 3.251 MB | 807 ms, 477 MB |
+
+```sql
+CREATE TABLE ga4_events
+(
+    event_date       Date,
+    event_time       DateTime64(6, 'UTC'),
+    event_name       LowCardinality(String),
+    user_pseudo_id   String,
+    ga_session_id    UInt32,
+    source           LowCardinality(String),
+    medium           LowCardinality(String),
+    page_location    String,
+    purchase_revenue Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY event_date
+ORDER BY (event_name, user_pseudo_id, event_time);
+```
+
+Appiattire ha un costo: quando il marketing aggiunge un parametro, serve una colonna in più. Per questo terrei entrambe le tabelle, quella originale come archivio da cui ricostruire e quella piatta per i report.
+
+Attenzione ai fusi: in GA4 `event_date` segue il fuso della proprietà, `event_timestamp` è in UTC. Se calcoli il giorno dal timestamp, gli eventi a cavallo della mezzanotte finiscono nel giorno sbagliato. I miei dati sintetici usano UTC per entrambi, quindi questo effetto qui non è misurato.
+
+## Serve davvero ClickHouse per GA4?
+
+Per molti siti no. L'export arriva già in BigQuery, e con pochi utenti e poche query il costo è vicino a zero: [i conti sono qui](/blog/clickhouse-vs-bigquery-costi/). ClickHouse ha senso quando gli eventi GA4 vanno uniti a ordini, CRM e costi pubblicitari in cruscotti aperti tutto il giorno, o quando gli eventi arrivano anche da un tracciamento proprio.
+
+I tre errori valgono comunque, su qualunque database.
+
+## Limiti
+
+- Dati sintetici. Le distribuzioni le ho scelte io: le percentuali dicono come si comporta ogni errore, non quanto vale nel tuo caso.
+- L'errore sulle sessioni dipende da quanto è concentrato il traffico. Con picchi più forti cresce.
+- Nessuna simulazione di consenso, cookie persi o modellazione. Una parte della differenza con l'interfaccia di GA4 viene da lì e non si corregge in SQL.
+- Un nodo, una query alla volta.
+
+## Rifare la prova
+
+```bash
+docker compose -f lab/postgres-clickhouse/docker-compose.yml up -d clickhouse
+pip install -r lab/postgres-clickhouse/requirements.txt
+python3 lab/ga4-clickhouse/run.py
+```
+
+Circa un minuto. Codice e risultati: [lab/ga4-clickhouse](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/ga4-clickhouse). Codice e testo sono stati preparati con un assistente AI. Per funnel, coorti e retention sugli stessi eventi c'è [ClickHouse per la marketing analytics](/blog/clickhouse-marketing-analytics/).
+
+## Riferimenti
+
+- [Google: dati di BigQuery e interfaccia di GA4](https://developers.google.com/analytics/blog/2023/bigquery-vs-ui)
+- [Google: schema dell'export GA4 per BigQuery](https://support.google.com/analytics/answer/7029846)
+- [ClickHouse: operazioni sulle partizioni](https://clickhouse.com/docs/sql-reference/statements/alter/partition)
