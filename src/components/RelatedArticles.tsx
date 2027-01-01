@@ -190,8 +190,8 @@ function ArticleRow({
             flexWrap: 'wrap',
           }}
         >
-          <span style={{ color: '#64748b', fontSize: '0.75rem' }}>{date}</span>
-          <span style={{ color: '#475569', fontSize: '0.75rem' }}>
+          <span style={{ color: '#94a3b8', fontSize: '0.75rem' }}>{date}</span>
+          <span style={{ color: '#94a3b8', fontSize: '0.75rem' }}>
             {readingTime} {copy.readingTime}
           </span>
         </div>

@@ -82,7 +82,7 @@ export function QuizExercise({ quizId, title, questions }: Props) {
         <span style={{ color: 'var(--color-accent)', fontWeight: 700, fontSize: '1rem' }}>
           {title || 'Mettiti alla prova'}
         </span>
-        <span style={{ color: '#475569', fontSize: '0.8rem', marginLeft: 'auto' }}>
+        <span style={{ color: '#94a3b8', fontSize: '0.8rem', marginLeft: 'auto' }}>
           {questions.length} domande
         </span>
       </div>
@@ -240,7 +240,7 @@ export function QuizExercise({ quizId, title, questions }: Props) {
           </>
         ) : (
           <>
-            <span style={{ color: '#475569', fontSize: '0.78rem' }}>
+            <span style={{ color: '#94a3b8', fontSize: '0.78rem' }}>
               {allAnswered
                 ? 'Tutte risposte date - invia per vedere i risultati!'
                 : `${questions.filter((q) => answers[q.id] !== undefined).length}/${questions.length} risposte`}

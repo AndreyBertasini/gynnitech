@@ -24,7 +24,7 @@ Il repository contiene tutto: i contenuti (corso, blog, glossario), il codice de
 
 ## Avvio rapido
 
-Serve Node `22.12.0` (vedi `.nvmrc`).
+Serve Node `22.23.5` (vedi `.nvmrc`).
 
 ```bash
 npm install

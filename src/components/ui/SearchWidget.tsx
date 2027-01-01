@@ -327,7 +327,7 @@ export const SearchWidget = ({ mobile = false, language = 'it' }: { mobile?: boo
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={copy.placeholder}
                 autoComplete="off"
-                className="flex-1 bg-transparent border-none outline-none text-white placeholder:text-slate-500 text-lg"
+                className="flex-1 bg-transparent border-none outline-none text-white placeholder:text-slate-400 text-lg"
               />
               <button
                 onClick={handleClose}
@@ -341,17 +341,17 @@ export const SearchWidget = ({ mobile = false, language = 'it' }: { mobile?: boo
             {/* Results */}
             <div className="overflow-y-auto p-2">
               {isLoading ? (
-                <div className="flex items-center justify-center py-12 text-slate-500">
+                <div className="flex items-center justify-center py-12 text-slate-400">
                   <Loader2 className="w-6 h-6 animate-spin mr-2" />
                   {copy.searching}
                 </div>
               ) : isInitializingSearch ? (
-                <div className="flex items-center justify-center py-12 text-slate-500">
+                <div className="flex items-center justify-center py-12 text-slate-400">
                   <Loader2 className="w-6 h-6 animate-spin mr-2" />
                   {copy.initializing}
                 </div>
               ) : loadError ? (
-                <div className="text-center py-12 text-slate-500">
+                <div className="text-center py-12 text-slate-400">
                   <p className="text-amber-500 mb-2">{loadError}</p>
                   <p className="text-xs">{copy.rebuildHint}</p>
                 </div>
@@ -364,7 +364,7 @@ export const SearchWidget = ({ mobile = false, language = 'it' }: { mobile?: boo
                       onClick={() => setIsOpen(false)}
                       className="block p-4 rounded-xl hover:bg-white/5 border border-transparent hover:border-white/5 transition group"
                     >
-                      <div className="mb-2 text-[11px] uppercase tracking-[0.18em] text-slate-500">
+                      <div className="mb-2 text-[11px] uppercase tracking-[0.18em] text-slate-400">
                         {result.kind === 'blog' ? copy.article : result.kind === 'course' ? copy.lesson : copy.page}
                       </div>
                       <h4 className="text-white font-medium group-hover:text-accent transition-colors mb-1 flex items-center gap-2">
@@ -379,23 +379,23 @@ export const SearchWidget = ({ mobile = false, language = 'it' }: { mobile?: boo
                   ))}
                 </div>
               ) : !isScriptLoaded && !loadError ? (
-                <div className="text-center py-12 text-slate-500">
+                <div className="text-center py-12 text-slate-400">
                   <p className="text-amber-500 mb-2">{copy.indexMissing}</p>
                   <p className="text-xs">{copy.devHint}</p>
                 </div>
               ) : query.trim().length >= MIN_SEARCH_QUERY_LENGTH ? (
-                <div className="text-center py-12 text-slate-500">
+                <div className="text-center py-12 text-slate-400">
                   {copy.noResults(query)}
                 </div>
               ) : (
-                <div className="text-center py-12 text-slate-500 text-sm">
+                <div className="text-center py-12 text-slate-400 text-sm">
                   {copy.minCharacters}
                 </div>
               )}
             </div>
 
             {/* Footer */}
-            <div className="p-3 bg-white/5 border-t border-white/10 text-xs text-slate-500 flex justify-between items-center">
+            <div className="p-3 bg-white/5 border-t border-white/10 text-xs text-slate-400 flex justify-between items-center">
               <span>{copy.escToClose} <kbd className="px-1.5 py-0.5 rounded bg-white/10 border border-white/5 text-slate-300 font-sans">ESC</kbd> {copy.toClose}</span>
               <span className="opacity-50">Powered by Pagefind</span>
             </div>

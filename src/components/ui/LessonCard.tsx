@@ -67,7 +67,7 @@ export const LessonCard = ({
             </span>
           )}
           {duration && (
-            <span className="flex items-center gap-1.5 text-xs text-slate-500 bg-white/5 px-2 py-1 rounded-md font-mono border border-transparent group-hover:border-white/10 transition-colors">
+            <span className="flex items-center gap-1.5 text-xs text-slate-400 bg-white/5 px-2 py-1 rounded-md font-mono border border-transparent group-hover:border-white/10 transition-colors">
               <Clock className="w-3 h-3" /> {duration}
             </span>
           )}
@@ -91,12 +91,12 @@ export const LessonCard = ({
       </p>
 
       {typeof prerequisitesCount === 'number' && prerequisitesCount > 0 && (
-        <p className="text-xs text-slate-500 mb-4 font-mono">
+        <p className="text-xs text-slate-400 mb-4 font-mono">
           Prerequisiti: {prerequisitesCount}
         </p>
       )}
 
-      <div className="mt-auto flex items-center gap-2 text-sm font-medium text-white/50 group-hover:text-white transition-colors">
+      <div className="mt-auto flex items-center gap-2 text-sm font-medium text-white/60 group-hover:text-white transition-colors">
         <span className="group-hover:underline decoration-accent/50 underline-offset-4 font-orbitron">Vai alla lezione</span>
         <ArrowRight className="w-4 h-4 transition-transform duration-300 group-hover:translate-x-1 text-accent" />
       </div>

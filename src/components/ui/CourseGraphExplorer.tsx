@@ -180,15 +180,15 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
             </p>
             <div className="mt-6 grid gap-3 md:grid-cols-3">
               <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4">
-                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-500">Moduli</p>
+                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-400">Moduli</p>
                 <p className="mt-2 text-sm leading-6 text-slate-200">perimetro completo del percorso</p>
               </div>
               <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4">
-                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-500">Lezioni</p>
+                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-400">Lezioni</p>
                 <p className="mt-2 text-sm leading-6 text-slate-200">ordine, prerequisiti e collegamenti</p>
               </div>
               <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4">
-                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-500">Mappa</p>
+                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-400">Mappa</p>
                 <p className="mt-2 text-sm leading-6 text-slate-200">entrate rapide e lezioni ponte</p>
               </div>
             </div>
@@ -202,7 +202,7 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
               ['Link tra moduli', graph.stats.crossModuleLinks],
             ].map(([label, value]) => (
               <div key={label} className="rounded-[24px] border border-white/10 bg-white/[0.04] p-5">
-                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-500">{label}</p>
+                <p className="text-[11px] uppercase tracking-[0.2em] text-slate-400">{label}</p>
                 <p className="mt-3 text-4xl font-semibold text-white">{value}</p>
               </div>
             ))}
@@ -235,11 +235,11 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
               <p className="mt-3 text-sm leading-7 text-slate-300">{stage.description}</p>
               <div className="mt-5 grid grid-cols-2 gap-3 text-sm">
                 <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3">
-                  <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">Moduli</p>
+                  <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">Moduli</p>
                   <p className="mt-1 text-white">{stage.moduleCount}</p>
                 </div>
                 <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-3">
-                  <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">Lezioni</p>
+                  <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">Lezioni</p>
                   <p className="mt-1 text-white">{stage.lessonCount}</p>
                 </div>
               </div>
@@ -279,7 +279,7 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
                   : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.05]',
               )}
             >
-              <p className="text-[11px] uppercase tracking-[0.2em] text-slate-500">Percorso</p>
+              <p className="text-[11px] uppercase tracking-[0.2em] text-slate-400">Percorso</p>
               <h3 className="mt-2 text-xl font-semibold text-white">{route.title}</h3>
               <p className="mt-3 text-sm leading-7 text-slate-300">{route.description}</p>
               <div className="mt-5 flex items-center justify-between text-sm text-slate-400">
@@ -306,13 +306,13 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
         <div className="grid gap-6 xl:grid-cols-[320px_minmax(0,1fr)]">
           <aside className="space-y-4">
             <label className="relative block">
-              <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+              <Search className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
                 type="search"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="Cerca un modulo"
-                className="w-full rounded-2xl border border-white/10 bg-[#070b10] py-3 pl-11 pr-4 text-sm text-white outline-none transition placeholder:text-slate-500 focus:border-accent/40 focus:ring-2 focus:ring-accent/20"
+                className="w-full rounded-2xl border border-white/10 bg-[#070b10] py-3 pl-11 pr-4 text-sm text-white outline-none transition placeholder:text-slate-400 focus:border-accent/40 focus:ring-2 focus:ring-accent/20"
               />
             </label>
 
@@ -367,7 +367,7 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
                         : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.05]',
                     )}
                   >
-                    <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">Modulo {module.index + 1}</p>
+                    <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">Modulo {module.index + 1}</p>
                     <h3 className="mt-2 text-lg font-semibold text-white">{module.title}</h3>
                     <p className="mt-3 text-sm leading-6 text-slate-300">{module.description}</p>
                     <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
@@ -417,7 +417,7 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
                     ['Uscite esterne', selectedModule.crossModuleOutgoingCount],
                   ].map(([label, value]) => (
                     <div key={label} className="rounded-2xl border border-white/10 bg-white/[0.04] p-4">
-                      <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">{label}</p>
+                      <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">{label}</p>
                       <p className="mt-2 text-3xl font-semibold text-white">{value}</p>
                     </div>
                   ))}
@@ -467,15 +467,15 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
                         </div>
                         <div className="mt-4 grid gap-3 md:grid-cols-3">
                           <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-3">
-                            <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">Prerequisiti</p>
+                            <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">Prerequisiti</p>
                             <p className="mt-1 text-white">{lesson.prerequisites.length}</p>
                           </div>
                           <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-3">
-                            <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">Ingressi esterni</p>
+                            <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">Ingressi esterni</p>
                             <p className="mt-1 text-white">{lesson.externalPrerequisites.length}</p>
                           </div>
                           <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-3">
-                            <p className="text-[11px] uppercase tracking-[0.18em] text-slate-500">Lezioni sbloccate</p>
+                            <p className="text-[11px] uppercase tracking-[0.18em] text-slate-400">Lezioni sbloccate</p>
                             <p className="mt-1 text-white">{lesson.dependents.length}</p>
                           </div>
                         </div>
@@ -499,7 +499,7 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
                     </div>
                     <div className="space-y-4">
                       <div>
-                        <p className="mb-2 text-[11px] uppercase tracking-[0.18em] text-slate-500">Arriva da</p>
+                        <p className="mb-2 text-[11px] uppercase tracking-[0.18em] text-slate-400">Arriva da</p>
                         {selectedModuleIncoming.length > 0 ? selectedModuleIncoming.map((edge) => (
                           <button key={`${edge.source}-${edge.target}`} type="button" onClick={() => setSelectedModuleId(edge.source)} className="mb-2 flex w-full items-center justify-between rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2 text-left transition hover:border-accent/30 hover:bg-accent/10">
                             <span className="text-sm text-white">{modulesById[edge.source]?.title || edge.source}</span>
@@ -508,7 +508,7 @@ export const CourseGraphExplorer = ({ graph, title, description }: CourseGraphEx
                         )) : <p className="text-sm text-slate-400">Nessun ponte esterno rilevante in ingresso.</p>}
                       </div>
                       <div>
-                        <p className="mb-2 text-[11px] uppercase tracking-[0.18em] text-slate-500">Porta verso</p>
+                        <p className="mb-2 text-[11px] uppercase tracking-[0.18em] text-slate-400">Porta verso</p>
                         {selectedModuleOutgoing.length > 0 ? selectedModuleOutgoing.map((edge) => (
                           <button key={`${edge.source}-${edge.target}`} type="button" onClick={() => setSelectedModuleId(edge.target)} className="mb-2 flex w-full items-center justify-between rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2 text-left transition hover:border-accent/30 hover:bg-accent/10">
                             <span className="text-sm text-white">{modulesById[edge.target]?.title || edge.target}</span>

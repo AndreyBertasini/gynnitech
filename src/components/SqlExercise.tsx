@@ -267,7 +267,7 @@ export function SqlExercise({ description, hint, initialQuery, solutionQuery }: 
           {running ? copy.running : copy.run}
         </button>
 
-        <span style={{ color: '#475569', fontSize: '0.72rem' }}>{copy.shortcut}</span>
+        <span style={{ color: '#94a3b8', fontSize: '0.72rem' }}>{copy.shortcut}</span>
 
         {hint && (
           <button
@@ -294,7 +294,7 @@ export function SqlExercise({ description, hint, initialQuery, solutionQuery }: 
               borderRadius: '8px',
               border: '1px solid rgba(148,163,184,0.3)',
               background: 'transparent',
-              color: '#64748b',
+              color: '#94a3b8',
               fontSize: '0.85rem',
               cursor: 'pointer',
             }}
@@ -322,7 +322,7 @@ export function SqlExercise({ description, hint, initialQuery, solutionQuery }: 
 
       {showSolution && normalizedSolution && (
         <div style={{ marginTop: '0.75rem' }}>
-          <p style={{ color: '#64748b', fontSize: '0.8rem', margin: '0 0 0.4rem' }}>{copy.solutionLabel}</p>
+          <p style={{ color: '#94a3b8', fontSize: '0.8rem', margin: '0 0 0.4rem' }}>{copy.solutionLabel}</p>
           <pre
             style={{
               padding: '0.75rem 1rem',
@@ -423,7 +423,7 @@ export function SqlExercise({ description, hint, initialQuery, solutionQuery }: 
               ))}
             </tbody>
           </table>
-          <p style={{ color: '#64748b', fontSize: '0.75rem', marginTop: '0.4rem' }}>
+          <p style={{ color: '#94a3b8', fontSize: '0.75rem', marginTop: '0.4rem' }}>
             {table.rows.length} {copy.rows}
           </p>
         </div>

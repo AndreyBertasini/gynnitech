@@ -72,7 +72,7 @@ export function SocialShare({ url, title }: Props) {
           flexWrap: 'wrap',
         }}
       >
-        <span style={{ color: '#64748b', fontSize: '0.82rem', fontWeight: 500, marginRight: '0.5rem' }}>
+        <span style={{ color: '#94a3b8', fontSize: '0.82rem', fontWeight: 500, marginRight: '0.5rem' }}>
           {copy.share}
         </span>
         {shareLinks.map((link) => (

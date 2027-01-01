@@ -58,7 +58,7 @@ export function ThemeToggle() {
         cursor: 'pointer',
         transition: 'all 0.25s ease',
         padding: 0,
-        color: isDark ? '#fbbf24' : '#64748b',
+        color: isDark ? '#fbbf24' : '#94a3b8',
         position: 'relative',
         overflow: 'hidden',
       }}
