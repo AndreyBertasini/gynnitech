@@ -14,15 +14,24 @@
 | 7 | Implementare ClickHouse in azienda | `implementare-clickhouse-in-azienda` |
 | 19 | ClickHouse per il marketing analytics | `clickhouse-marketing-analytics` |
 
+## Pubblicati il 2/1/2027 (misure ripetibili in `lab/`)
+| Articolo | Slug | Laboratorio |
+|---|---|---|
+| Un report lento, quattro cure | `report-lento-postgresql-clickhouse` | `lab/postgres-clickhouse` |
+| Quando ClickHouse non serve | `quando-non-usare-clickhouse` | `lab/postgres-clickhouse` |
+| GA4 in ClickHouse | `ga4-clickhouse-sessioni-ricavi` | `lab/ga4-clickhouse` |
+| dbt su ClickHouse | `dbt-clickhouse-modelli-incrementali` | `lab/dbt-clickhouse` |
+| ClickHouse o BigQuery | `clickhouse-vs-bigquery-costi` | `lab/warehouse-costs` |
+| ClickHouse o Snowflake | `clickhouse-vs-snowflake-costi` | `lab/warehouse-costs` |
+
+I prezzi citati hanno la data di lettura (1/1/2027): vanno ricontrollati ogni tre mesi.
+
 Regole editoriali applicate: dati sintetici dichiarati, numeri solo da esecuzioni reali, nessun prezzo/cliente/benchmark inventato, fonti ufficiali solo se l'URL è certo (radice `clickhouse.com/docs`, `postgresql.org/docs`; **non verificati dal vivo**: `clickhouse.com` non è raggiungibile dall'ambiente), CTA verso landing e servizio pertinente.
 
 ## Backlog (non scritti, con motivo)
 | # | Tema | Perché non ora |
 |---|---|---|
-| 3-5 | ClickHouse vs BigQuery / Snowflake / Databricks | Servono confronti su prezzi e funzionalità dai listini ufficiali, non verificabili qui; un confronto errato danneggia la credibilità |
-| 6 | Quanto costa ClickHouse | Coperto in modo strutturale da `/clickhouse/costi/` (calcolatore senza prezzi inventati); un articolo con numeri richiede listini aggiornati |
-| 14 | ClickHouse e Kafka | Non eseguibile in chDB; scrivere con un ambiente Docker e verificare end-to-end |
-| 15 | ClickHouse e dbt | Idem; verificare adapter e materializzazioni sulla versione corrente |
+| 5 | ClickHouse vs Databricks | Servono i listini ufficiali, non ancora letti |
 | 16 | ClickHouse e Python | Verificare client (`clickhouse-connect`) su server reale |
 | 17-18 | Gaming analytics, e-commerce | Servono casi realistici; usare dati sintetici dichiarati |
 

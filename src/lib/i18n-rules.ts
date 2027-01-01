@@ -42,6 +42,8 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/clickhouse/health-check/', en: '/en/clickhouse/health-check/', source: 'src/pages/en/clickhouse/health-check.astro' },
   { it: '/clickhouse/costi/', en: '/en/clickhouse/cost-calculator/', source: 'src/pages/en/clickhouse/cost-calculator.astro' },
   { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/', source: 'src/pages/en/clickhouse/benchmark.astro' },
+  { it: '/clickhouse/progetti/', en: '/en/clickhouse/projects/', source: 'src/pages/en/clickhouse/projects.astro' },
+  { it: '/clickhouse/esempio-audit/', en: '/en/clickhouse/audit-example/', source: 'src/pages/en/clickhouse/audit-example.astro' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/', source: 'src/pages/en/clickhouse/faq.astro' },
   { it: '/privacy/', en: '/en/privacy/', source: 'src/pages/en/privacy.astro' },
   { it: '/cookie-policy/', en: '/en/cookie-policy/', source: 'src/pages/en/cookie-policy.astro' },

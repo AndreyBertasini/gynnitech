@@ -1,0 +1,131 @@
+---
+enSlug: "dbt-clickhouse-incremental-models"
+translationReviewed: true
+title: "dbt on ClickHouse: three lines of config that change the numbers"
+seoTitle: "dbt and ClickHouse: order_by and incremental models"
+description: "Three choices measured on 10 million orders: a model without order_by, the append strategy that counts twice, and the default one that rewrites the whole table."
+category: "ClickHouse"
+date: "2027-01-02"
+dateModified: "2027-01-02"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Why is a dbt model on ClickHouse slow even if the table is small?"
+    answer: "Often order_by is missing. The adapter then creates the table without a sort key and every query reads all of it: in this test 10 million rows instead of 41 thousand."
+  - question: "Which incremental strategy should I use with dbt-clickhouse?"
+    answer: "append for events that never change; delete+insert with unique_key when rows already loaded can change. The default strategy is correct but rewrites the whole table on every run."
+  - question: "Does dbt report the duplicates created by append?"
+    answer: "Only if you wrote a unique test on the key. The model run finishes successfully even when it counts twice."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Take a dbt project that works on PostgreSQL or BigQuery, point it at ClickHouse, and it runs straight away. That is the problem: it also runs when it reads a hundred times more than it needs, or when it adds up the same orders twice.
+
+I built five models on the same table of 10 million synthetic orders. Then I let a second batch arrive: 50,000 new orders and 20,000 old ones whose status and amount change. The right total is known, so every gap shows.
+
+## Line 1: `order_by`
+
+```sql
+{{ config(materialized='table') }}
+select order_id, customer_id, ordered_at, status, amount, updated_at
+from {{ source('raw', 'orders') }}
+```
+
+On other databases this model is fine. On ClickHouse the table is created with `ORDER BY tuple()`, meaning no order at all, and nothing lets the engine skip rows. The default is [in the documentation](https://clickhouse.com/docs/integrations/dbt/materializations), but dbt does not warn you.
+
+```sql
+{{ config(materialized='table', order_by='(customer_id, ordered_at)') }}
+```
+
+The same question, one customer's orders:
+
+| Model | Rows read | Data read |
+|---|---|---|
+| without `order_by` | 10,000,000 | 41.12 MB |
+| with `order_by='(customer_id, ordered_at)'` | 40,960 | 0.49 MB |
+
+The result is identical, 36 orders worth 3,805.73 euros. What changes is the work needed to find it: 244 times less.
+
+To pick the column, look at the filters in your reports, not at the primary key. `order_id` is the key of the data, but no report filters by order number. The reasoning is explained in [ORDER BY, primary key and partitions](/en/blog/order-by-primary-key-partitioning-clickhouse/).
+
+## Line 2: `incremental_strategy`
+
+An incremental model processes only new rows. The question is what happens when a "new" row is the updated version of one you already loaded. This is the second run, with the batch of 70,000 rows:
+
+| Strategy | Time | Rows written | Revenue against the truth |
+|---|---|---|---|
+| `append` | 0.25 s | 70,000 | **+0.199%** |
+| `delete+insert` | 0.58 s | 140,000 | exact |
+| not set | 1.68 s | 10,120,000 | exact |
+
+**`append`** only adds. The 20,000 updated orders are now there twice, in the old version and in the new one: 2,102,687.13 euros too much. The run is green. 0.2% after one run looks like rounding, but with one run every night it adds up.
+
+**`delete+insert`** removes the incoming keys and then inserts. It is exact and fast. It needs `unique_key`:
+
+```sql
+{{ config(
+    materialized='incremental',
+    incremental_strategy='delete+insert',
+    unique_key='order_id',
+    order_by='(customer_id, ordered_at)'
+) }}
+select order_id, customer_id, ordered_at, status, amount, updated_at
+from {{ source('raw', 'orders') }}
+{% if is_incremental() %}
+where updated_at > (select max(updated_at) from {{ this }})
+{% endif %}
+```
+
+**No strategy** looks like the careful choice, and the result is indeed right. But for 70,000 new rows it writes ten million, because it copies the whole table. Here that is 1.7 seconds. On a billion rows it is the reason the nightly job finishes halfway through the morning. At that point "incremental" is just a name.
+
+One note: if the profile contains `use_lw_deletes: true`, the default strategy becomes `delete+insert`. So the same model can behave in two ways in two environments. Always write it in the model.
+
+## Line 3: the `unique` test
+
+```yaml
+models:
+  - name: orders_append
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+```
+
+On `orders_append` the test fails with 20,000 duplicate keys, on `orders_delete_insert` it passes. It is the only place in the whole project where the error becomes visible. On 10 million rows it took 0.4 seconds, so cost is no excuse.
+
+The test only tells you that keys are unique, though. Comparing the model's total with the source's also finds missing rows.
+
+## The gap that remains
+
+The filter `updated_at > max(updated_at)` loses rows that arrive late, those with an `updated_at` older than the latest one loaded. There were none in this test, which is why the models come out exact. In real life it happens every time a system is disconnected for an hour.
+
+The countermeasure is to read a window again: `updated_at > max(updated_at) - interval 3 day`. With `delete+insert` it is safe, because rows read again are replaced. With `append` every row read again becomes a duplicate.
+
+## To check tomorrow morning
+
+1. Find tables without a key: `SELECT database, name FROM system.tables WHERE engine LIKE '%MergeTree' AND sorting_key = ''`.
+2. Search the project for `materialized='incremental'` without `incremental_strategy`.
+3. For every `append`, ask whether those rows can change. Orders, subscriptions and customers can. Events and logs usually cannot.
+4. Add `unique` on the key of every incremental model.
+
+## Limits
+
+- Synthetic data, one node, one dbt thread, a single batch.
+- The cost of `delete+insert` depends on how many parts of the table contain the updated keys. With updates scattered over years of history it can grow a lot.
+- I did not test `microbatch` or `insert_overwrite`.
+- Versions: dbt Core 1.12.8, dbt-clickhouse 1.10.4, ClickHouse 25.8. New dbt installations offer version 2, which was not tested here.
+
+## Run it yourself
+
+```bash
+docker compose -f lab/postgres-clickhouse/docker-compose.yml up -d clickhouse
+cd lab/dbt-clickhouse
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python run.py
+```
+
+Project and results: [lab/dbt-clickhouse](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/dbt-clickhouse). Code and text were prepared with an AI assistant. If dbt is new to you, the [analytics engineering module](/en/course/analytics-engineering/) starts from the beginning.
+
+## References
+
+- [dbt-clickhouse: materializations and strategies](https://clickhouse.com/docs/integrations/dbt/materializations)
+- [dbt: incremental models](https://docs.getdbt.com/docs/build/incremental-models)
+- [dbt: data tests](https://docs.getdbt.com/docs/build/data-tests)

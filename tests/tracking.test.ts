@@ -79,6 +79,7 @@ describe('ALLOWED_PARAMS', () => {
     expect(ALLOWED_PARAMS).toEqual({
       home_path_click: ['path', 'target'],
       course_to_service_click: ['lesson', 'module', 'kind', 'target'],
+      next_step_click: ['location', 'target'],
       booking_clicked: ['location'],
       email_prepared: ['location'],
       health_check_started: ['source'],

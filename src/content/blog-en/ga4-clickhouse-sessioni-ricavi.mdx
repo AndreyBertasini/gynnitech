@@ -1,0 +1,147 @@
+---
+enSlug: "ga4-clickhouse-sessions-revenue"
+translationReviewed: true
+title: "GA4 in ClickHouse: three ways to get sessions and revenue wrong"
+seoTitle: "GA4 in ClickHouse: sessions and revenue without duplicates"
+description: "Sessions counted wrong, days loaded twice, intraday tables added on top: how far off each mistake is on 16 million synthetic GA4 events, and how to avoid it."
+category: "ClickHouse"
+date: "2027-01-02"
+dateModified: "2027-01-02"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "How do you count GA4 sessions in SQL?"
+    answer: "Count distinct pairs of user_pseudo_id and ga_session_id. ga_session_id alone does not identify a session: in this test two visitors who started in the same second had the same value."
+  - question: "How do you reload a GA4 day in ClickHouse without duplicating it?"
+    answer: "Load the full day into a staging table and swap the partition with ALTER TABLE ... REPLACE PARTITION. Running it again does not change the result."
+  - question: "Can I add up the events_ and events_intraday_ tables?"
+    answer: "Not for the same day: they contain the same events. For each day use the daily table if it exists, otherwise the intraday one."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+You bring GA4 events into your own database and the numbers do not match the interface. Google's sampling usually gets the blame. Often the mistake is in the load or in the session formula instead, and you can measure it.
+
+I generated 2 million synthetic sessions, 16 million events over 90 days, in the same shape as the GA4 export to BigQuery. Since I created the data, the true total is known. Then I made three common mistakes on purpose.
+
+| Mistake | Measured effect |
+|---|---|
+| Counting `ga_session_id` alone | −15.13% sessions |
+| Loading a day again with `INSERT` | +96.73% revenue for that day |
+| Adding daily and intraday tables | +69.73% revenue for that day |
+
+None of the three raises an error.
+
+## Mistake 1: a session is not `ga_session_id`
+
+The name is misleading. GA4 stores the session start time in `ga_session_id`, in seconds. Two people who arrive in the same second get the same number.
+
+```sql
+-- wrong: counts the seconds in which at least one session started
+SELECT uniqExact(ga_session_id) FROM ga4_events;                     -- 1,697,305
+
+-- right: the session is the pair
+SELECT uniqExact(user_pseudo_id, ga_session_id) FROM ga4_events;     -- 2,000,000
+```
+
+The error grows with traffic, which is why nobody notices it at the start:
+
+| Sessions in 90 days | Sessions lost |
+|---|---|
+| about 20,000 | 0.19% |
+| about 200,000 | 1.71% |
+| 2,000,000 | 15.13% |
+
+A small site runs the check, sees a 0.2% gap and approves the query. Two years later traffic is a hundred times higher and the conversion rate seems to have improved, because the denominator is wrong. Google's own BigQuery examples [use the pair](https://developers.google.com/analytics/blog/2023/bigquery-vs-ui) too.
+
+A smaller detail: adding up each day's sessions does not give you the month. Anyone who crosses midnight is counted twice. Here the gap is +0.27%.
+
+## Mistake 2: the day that arrives twice
+
+GA4 can add events to a day it has already exported. That is why Google suggests comparing data older than 72 hours. So the load has to be repeated, and that is where duplicates come from.
+
+I took a day with 178,697 events and simulated 3% of them arriving late:
+
+| What the pipeline does | Events | Revenue |
+|---|---|---|
+| Loads once and stops | −2.97% | −3.27% |
+| Reloads the day with another `INSERT` | +97.03% | +96.73% |
+| Replaces the partition, twice in a row | exact | exact |
+
+The fix in ClickHouse is a table partitioned by day and a staging table with the same structure:
+
+```sql
+TRUNCATE TABLE ga4_staging;
+INSERT INTO ga4_staging SELECT ... ;       -- the full day, read again from the export
+ALTER TABLE ga4_events
+    REPLACE PARTITION '2026-11-20' FROM ga4_staging;
+```
+
+The swap is a single operation: readers see the old day or the new one, never half. Running it again changes nothing, so if the job dies halfway you just restart it. With a three-day window reloaded every night, late events sort themselves out.
+
+Partitioning by day is right here because the day is the unit you replace. On a table kept for years, keep an eye on the number of partitions: one year is 365.
+
+## Mistake 3: daily plus intraday
+
+The export has two families of tables: `events_YYYYMMDD` for closed days and `events_intraday_YYYYMMDD` for the current one. A query with the `events_*` wildcard picks up both. If both exist for a day, the same events count twice.
+
+With an intraday table that stopped at 6 pm I got +70.01% events and +69.73% revenue. The rule for the pipeline is one line: for each day use the daily table if it is there, otherwise the intraday one. Never the sum.
+
+## Flatten the parameters
+
+In GA4 an event's parameters sit in a list of key and value pairs. You can keep the same shape in ClickHouse, but every query then has to search the list, row by row. I compared the same questions on the original shape and on a table with one column per parameter:
+
+| Question | Original | Flattened |
+|---|---|---|
+| Revenue by channel | 57 ms, 87 MB read | 34 ms, 3 MB |
+| Most viewed pages in a month | 108 ms, 170 MB | 38 ms, 54 MB |
+| Sessions by channel, 90 days | 1,647 ms, 3,251 MB | 807 ms, 477 MB |
+
+```sql
+CREATE TABLE ga4_events
+(
+    event_date       Date,
+    event_time       DateTime64(6, 'UTC'),
+    event_name       LowCardinality(String),
+    user_pseudo_id   String,
+    ga_session_id    UInt32,
+    source           LowCardinality(String),
+    medium           LowCardinality(String),
+    page_location    String,
+    purchase_revenue Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY event_date
+ORDER BY (event_name, user_pseudo_id, event_time);
+```
+
+Flattening has a cost: when marketing adds a parameter, you need another column. That is why I would keep both tables, the original as an archive to rebuild from and the flat one for reports.
+
+Mind the time zones: in GA4 `event_date` follows the property's time zone, while `event_timestamp` is in UTC. If you derive the day from the timestamp, events around midnight land on the wrong day. My synthetic data uses UTC for both, so this effect is not measured here.
+
+## Do you really need ClickHouse for GA4?
+
+For many sites, no. The export already lands in BigQuery, and with few users and few queries the cost is close to zero: [the numbers are here](/en/blog/clickhouse-vs-bigquery-cost/). ClickHouse makes sense when GA4 events have to be joined with orders, CRM and ad spend in dashboards that stay open all day, or when events also come from your own tracking.
+
+The three mistakes apply either way, on any database.
+
+## Limits
+
+- Synthetic data. I chose the distributions: the percentages show how each mistake behaves, not what it is worth in your case.
+- The session error depends on how concentrated traffic is. With sharper peaks it grows.
+- No simulation of consent, lost cookies or modelling. Part of the gap with the GA4 interface comes from there and cannot be fixed in SQL.
+- One node, one query at a time.
+
+## Run it yourself
+
+```bash
+docker compose -f lab/postgres-clickhouse/docker-compose.yml up -d clickhouse
+pip install -r lab/postgres-clickhouse/requirements.txt
+python3 lab/ga4-clickhouse/run.py
+```
+
+About a minute. Code and results: [lab/ga4-clickhouse](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/ga4-clickhouse). Code and text were prepared with an AI assistant. For funnels, cohorts and retention on the same events, read [ClickHouse for marketing analytics](/en/blog/clickhouse-marketing-analytics/).
+
+## References
+
+- [Google: BigQuery data and the GA4 interface](https://developers.google.com/analytics/blog/2023/bigquery-vs-ui)
+- [Google: GA4 export schema for BigQuery](https://support.google.com/analytics/answer/7029846)
+- [ClickHouse: partition operations](https://clickhouse.com/docs/sql-reference/statements/alter/partition)

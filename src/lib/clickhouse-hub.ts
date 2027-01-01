@@ -20,7 +20,7 @@ export type ChPage = {
   h1: string;
   /** Data di ultimo aggiornamento dei contenuti (ISO). */
   dateModified: string;
-  kind: 'landing' | 'hub' | 'service' | 'tool' | 'faq';
+  kind: 'landing' | 'hub' | 'service' | 'tool' | 'faq' | 'proof';
   faq?: ChFaq[];
 };
 
@@ -88,7 +88,7 @@ export const CH_PAGES: ChPage[] = [
     description:
       'Consulenza ClickHouse in Italia da un ClickHouse Certified Developer: valutazione, implementazione, migrazione e ottimizzazione. Prima call di 15 minuti.',
     h1: 'Consulenza ClickHouse in Italia — ClickHouse Certified Developer',
-    dateModified: '2026-12-19',
+    dateModified: '2027-01-02',
     kind: 'landing',
     faq: faqLanding,
   },
@@ -100,7 +100,7 @@ export const CH_PAGES: ChPage[] = [
     description:
       'Progetto e costruisco sistemi di real-time analytics su ClickHouse: ingestione, modello dati, migrazione da PostgreSQL e ottimizzazione. Strumenti gratuiti per il tuo cluster.',
     h1: 'ClickHouse Data Engineering',
-    dateModified: '2026-12-17',
+    dateModified: '2027-01-02',
     kind: 'hub',
   },
   {
@@ -166,7 +166,7 @@ export const CH_PAGES: ChPage[] = [
     description:
       'Calcolatore dei costi ClickHouse con ipotesi esplicite e intervalli di incertezza: volume, compressione, repliche, storage e calcolo, scenari cloud e self-hosted.',
     h1: 'Calcolatore dei costi ClickHouse',
-    dateModified: '2026-12-17',
+    dateModified: '2027-01-02',
     kind: 'tool',
   },
   {
@@ -179,6 +179,28 @@ export const CH_PAGES: ChPage[] = [
     h1: 'Benchmark ClickHouse',
     dateModified: '2026-12-17',
     kind: 'tool',
+  },
+  {
+    path: '/clickhouse/progetti/',
+    source: 'src/components/clickhouse/ProjectsPage.astro',
+    label: 'Progetti dimostrativi',
+    title: 'Progetti ClickHouse dimostrativi con misure | GinnyTech',
+    description:
+      'Tre progetti ClickHouse dall\'inizio alla fine: report lento su PostgreSQL, eventi Kafka che non tornano, dati GA4. Codice pubblico, misure e limiti.',
+    h1: 'Progetti dimostrativi, con codice e misure',
+    dateModified: '2027-01-02',
+    kind: 'proof',
+  },
+  {
+    path: '/clickhouse/esempio-audit/',
+    source: 'src/components/clickhouse/AuditExamplePage.astro',
+    label: 'Esempio di audit',
+    title: 'Esempio di audit ClickHouse: problemi, prove, piano',
+    description:
+      'Un audit ClickHouse completo su un database di prova: sei problemi con le prove, ordine degli interventi, tempi prima e dopo. Così sai cosa ricevi.',
+    h1: 'Esempio di audit ClickHouse',
+    dateModified: '2027-01-02',
+    kind: 'proof',
   },
   {
     path: '/clickhouse/faq/',
@@ -207,7 +229,9 @@ export const CH_GUIDE_GROUPS = [
     posts: [
       { slug: 'cose-clickhouse-quando-usarlo', it: 'Quando usare ClickHouse', en: 'When to use ClickHouse' },
       { slug: 'clickhouse-vs-postgresql', it: 'ClickHouse o PostgreSQL per le analisi', en: 'ClickHouse vs PostgreSQL for analytics' },
-      { slug: 'clickhouse-marketing-analytics', it: 'Analizzare i dati di marketing', en: 'Analyse marketing data' },
+      { slug: 'quando-non-usare-clickhouse', it: 'Quando ClickHouse non serve, con le misure', en: 'When you don’t need ClickHouse, measured' },
+      { slug: 'clickhouse-vs-bigquery-costi', it: 'ClickHouse o BigQuery: i costi', en: 'ClickHouse vs BigQuery: cost' },
+      { slug: 'clickhouse-vs-snowflake-costi', it: 'ClickHouse o Snowflake: i costi', en: 'ClickHouse vs Snowflake: cost' },
     ],
   },
   {
@@ -215,16 +239,26 @@ export const CH_GUIDE_GROUPS = [
     posts: [
       { slug: 'implementare-clickhouse-in-azienda', it: 'Implementare ClickHouse in azienda', en: 'Roll out ClickHouse at work' },
       { slug: 'migrare-da-postgresql-a-clickhouse', it: 'Migrare i dati da PostgreSQL', en: 'Migrate data from PostgreSQL' },
+      { slug: 'dbt-clickhouse-modelli-incrementali', it: 'Usare dbt senza contare due volte', en: 'Use dbt without counting twice' },
       { slug: 'errori-comuni-implementazioni-clickhouse', it: 'Evitare gli errori più comuni', en: 'Avoid common implementation mistakes' },
     ],
   },
   {
     it: 'Ridurre i tempi di risposta', en: 'Speed up slow queries',
     posts: [
+      { slug: 'report-lento-postgresql-clickhouse', it: 'Un report lento, quattro cure misurate', en: 'One slow report, four measured fixes' },
       { slug: 'ottimizzare-query-clickhouse', it: 'Individuare le query lente', en: 'Find slow queries' },
       { slug: 'order-by-primary-key-partizionamento-clickhouse', it: 'Scegliere ORDER BY e chiave primaria', en: 'Choose a sort order and primary key' },
       { slug: 'mergetree-motori-tabelle-clickhouse', it: 'Scegliere il motore MergeTree', en: 'Choose a MergeTree engine' },
       { slug: 'materialized-views-clickhouse-real-time-analytics', it: 'Precalcolare i risultati con le viste materializzate', en: 'Precompute results with materialized views' },
+    ],
+  },
+  {
+    it: 'Dati di marketing', en: 'Marketing data',
+    posts: [
+      { slug: 'clickhouse-marketing-analytics', it: 'Funnel, coorti e sessioni', en: 'Funnels, cohorts and sessions' },
+      { slug: 'ga4-clickhouse-sessioni-ricavi', it: 'GA4: sessioni e ricavi senza doppioni', en: 'GA4: sessions and revenue without duplicates' },
+      { slug: 'kafka-clickhouse-duplicati-consistenza', it: 'Kafka: quando i numeri non tornano', en: 'Kafka: when numbers don’t match' },
     ],
   },
 ];
