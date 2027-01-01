@@ -1,6 +1,6 @@
 # Contenuti: prove, studio AI e nuove lezioni
 
-Richiesta del titolare (2 gennaio 2027): «напиши план и реализуй 1,2,3», cioè tutti e tre i percorsi proposti.
+Richiesta del titolare (1 gennaio 2027): «напиши план и реализуй 1,2,3», cioè tutti e tre i percorsi proposti.
 
 ## Perché
 Il sito ha 262 lezioni e 139 articoli per lingua, ma solo 32 pagine italiane portano a uno strumento o a un servizio. Mancano le prove che un acquirente cerca: progetti completi, un esempio di consegna, risposte alle domande che si fanno prima di scegliere. Ipotesi di lavoro: l'obiettivo principale è la consulenza ClickHouse.

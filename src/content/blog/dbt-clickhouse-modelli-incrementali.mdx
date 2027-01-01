@@ -1,0 +1,129 @@
+---
+title: "dbt su ClickHouse: tre righe di configurazione che cambiano i numeri"
+seoTitle: "dbt e ClickHouse: order_by e modelli incrementali"
+description: "Tre scelte misurate su 10 milioni di ordini: il modello senza order_by, la strategia append che conta due volte e quella predefinita che riscrive tutta la tabella."
+category: "ClickHouse"
+date: "2027-01-02"
+dateModified: "2027-01-02"
+author: "Andrii Dyshkantiuk"
+faqSchema:
+  - question: "Perché un modello dbt su ClickHouse è lento anche se la tabella è piccola?"
+    answer: "Spesso manca order_by. L'adattatore crea allora la tabella senza chiave di ordinamento e ogni query la legge per intero: in questa prova 10 milioni di righe invece di 41 mila."
+  - question: "Quale strategia incrementale usare con dbt-clickhouse?"
+    answer: "append per eventi che non cambiano mai; delete+insert con unique_key quando le righe già caricate possono cambiare. La strategia predefinita è corretta ma riscrive l'intera tabella a ogni esecuzione."
+  - question: "dbt segnala i duplicati creati da append?"
+    answer: "Solo se hai scritto un test unique sulla chiave. L'esecuzione del modello termina con successo anche quando conta due volte."
+---
+{/* geo-imprint: contesto:piattaforma */}
+
+Un progetto dbt che funziona su PostgreSQL o BigQuery si può puntare su ClickHouse e parte subito. È questo il problema: parte anche quando legge cento volte più del necessario, o quando somma due volte gli stessi ordini.
+
+Ho costruito cinque modelli sulla stessa tabella di 10 milioni di ordini sintetici. Poi ho fatto arrivare un secondo lotto: 50.000 ordini nuovi e 20.000 vecchi che cambiano stato e importo. Il totale giusto è noto, quindi ogni scarto si vede.
+
+## Riga 1: `order_by`
+
+```sql
+{{ config(materialized='table') }}
+select order_id, customer_id, ordered_at, status, amount, updated_at
+from {{ source('raw', 'orders') }}
+```
+
+Su altri database questo modello va bene. Su ClickHouse la tabella nasce con `ORDER BY tuple()`, cioè senza alcun ordine, e non c'è niente che permetta di saltare righe. Il valore predefinito è [nella documentazione](https://clickhouse.com/docs/integrations/dbt/materializations), ma dbt non avvisa.
+
+```sql
+{{ config(materialized='table', order_by='(customer_id, ordered_at)') }}
+```
+
+La stessa domanda, gli ordini di un cliente:
+
+| Modello | Righe lette | Dati letti |
+|---|---|---|
+| senza `order_by` | 10.000.000 | 41,12 MB |
+| con `order_by='(customer_id, ordered_at)'` | 40.960 | 0,49 MB |
+
+Il risultato è identico, 36 ordini per 3.805,73 euro. Cambia quanto lavoro serve per trovarlo: 244 volte di meno.
+
+Per scegliere la colonna guarda i filtri dei report, non la chiave primaria. `order_id` è la chiave del dato, ma nessun report filtra per numero d'ordine. Come ragionarci è spiegato in [ORDER BY, chiave primaria e partizioni](/blog/order-by-primary-key-partizionamento-clickhouse/).
+
+## Riga 2: `incremental_strategy`
+
+Un modello incrementale elabora solo le righe nuove. La domanda è che cosa succede quando una riga «nuova» è la versione aggiornata di una già caricata. Ecco il secondo passaggio, con il lotto da 70.000 righe:
+
+| Strategia | Tempo | Righe scritte | Ricavi rispetto al vero |
+|---|---|---|---|
+| `append` | 0,25 s | 70.000 | **+0,199%** |
+| `delete+insert` | 0,58 s | 140.000 | esatti |
+| non indicata | 1,68 s | 10.120.000 | esatti |
+
+**`append`** aggiunge e basta. I 20.000 ordini aggiornati adesso ci sono due volte, nella versione vecchia e in quella nuova: 2.102.687,13 euro di troppo. L'esecuzione è verde. Lo 0,2% dopo un passaggio sembra un arrotondamento, ma con un passaggio ogni notte si accumula.
+
+**`delete+insert`** cancella le chiavi in arrivo e poi inserisce. È esatto e veloce. Ha bisogno di `unique_key`:
+
+```sql
+{{ config(
+    materialized='incremental',
+    incremental_strategy='delete+insert',
+    unique_key='order_id',
+    order_by='(customer_id, ordered_at)'
+) }}
+select order_id, customer_id, ordered_at, status, amount, updated_at
+from {{ source('raw', 'orders') }}
+{% if is_incremental() %}
+where updated_at > (select max(updated_at) from {{ this }})
+{% endif %}
+```
+
+**Nessuna strategia** sembra la scelta prudente e infatti il risultato è giusto. Per 70.000 righe nuove però ne scrive dieci milioni, perché ricopia la tabella intera. Qui sono 1,7 secondi. Su un miliardo di righe è il motivo per cui il processo notturno finisce a metà mattina. In quel caso «incrementale» è solo un nome.
+
+Una nota: se nel profilo c'è `use_lw_deletes: true`, la strategia predefinita diventa `delete+insert`. Lo stesso modello può quindi comportarsi in due modi su due ambienti. Scrivila sempre nel modello.
+
+## Riga 3: il test `unique`
+
+```yaml
+models:
+  - name: orders_append
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+```
+
+Su `orders_append` il test fallisce con 20.000 chiavi doppie, su `orders_delete_insert` passa. È l'unico punto di tutto il progetto in cui l'errore diventa visibile. Su 10 milioni di righe è durato 0,4 secondi, quindi il costo non è una scusa.
+
+Il test però dice solo che le chiavi sono uniche. Un confronto fra il totale del modello e quello della fonte trova anche le righe mancanti.
+
+## Il buco che resta
+
+Il filtro `updated_at > max(updated_at)` perde le righe arrivate tardi, quelle con un `updated_at` più vecchio dell'ultimo già caricato. Nella prova non ce n'erano, quindi i modelli risultano esatti. Nella realtà succede ogni volta che un sistema resta scollegato per un'ora.
+
+La contromisura è rileggere una finestra: `updated_at > max(updated_at) - interval 3 day`. Con `delete+insert` è sicuro, perché le righe rilette vengono sostituite. Con `append` ogni riga riletta diventa un doppione.
+
+## Da controllare domani mattina
+
+1. Trova le tabelle senza chiave: `SELECT database, name FROM system.tables WHERE engine LIKE '%MergeTree' AND sorting_key = ''`.
+2. Cerca nel progetto `materialized='incremental'` senza `incremental_strategy`.
+3. Per ogni `append`, chiediti se quelle righe possono cambiare. Ordini, abbonamenti e clienti sì. Eventi e log di solito no.
+4. Aggiungi `unique` sulla chiave di ogni modello incrementale.
+
+## Limiti
+
+- Dati sintetici, un nodo, un thread dbt, un solo lotto.
+- Il costo di `delete+insert` dipende da quante parti della tabella contengono le chiavi aggiornate. Con aggiornamenti sparsi su anni di storia può salire molto.
+- Non ho provato `microbatch` né `insert_overwrite`.
+- Versioni: dbt Core 1.12.8, dbt-clickhouse 1.10.4, ClickHouse 25.8. Le nuove installazioni di dbt propongono la versione 2, che qui non è stata provata.
+
+## Rifare la prova
+
+```bash
+docker compose -f lab/postgres-clickhouse/docker-compose.yml up -d clickhouse
+cd lab/dbt-clickhouse
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python run.py
+```
+
+Progetto e risultati: [lab/dbt-clickhouse](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/dbt-clickhouse). Codice e testo sono stati preparati con un assistente AI. Se dbt è nuovo per te, il [modulo di analytics engineering](/course/analytics-engineering/) parte dall'inizio.
+
+## Riferimenti
+
+- [dbt-clickhouse: materializzazioni e strategie](https://clickhouse.com/docs/integrations/dbt/materializations)
+- [dbt: modelli incrementali](https://docs.getdbt.com/docs/build/incremental-models)
+- [dbt: test sui dati](https://docs.getdbt.com/docs/build/data-tests)
