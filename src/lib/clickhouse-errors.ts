@@ -58,6 +58,10 @@ const tm = chErrorRun('too-many-parts').facts!;
 const to = chErrorRun('timeout-exceeded').facts!;
 
 const DOC = {
+  groupBy: { url: 'https://clickhouse.com/docs/reference/statements/select/group-by', it: 'Clausola GROUP BY', en: 'GROUP BY clause' },
+  describe: { url: 'https://clickhouse.com/docs/reference/statements/describe-table', it: 'Istruzione DESCRIBE TABLE', en: 'DESCRIBE TABLE statement' },
+  processes: { url: 'https://clickhouse.com/docs/reference/system-tables/processes', it: 'Tabella system.processes', en: 'system.processes table' },
+  tables: { url: 'https://clickhouse.com/docs/reference/system-tables/tables', it: 'Tabella system.tables', en: 'system.tables table' },
   insert: { url: 'https://clickhouse.com/docs/concepts/best-practices/selecting-an-insert-strategy', it: 'Come scegliere la strategia di insert', en: 'Selecting an insert strategy' },
   async: { url: 'https://clickhouse.com/docs/concepts/features/operations/insert/asyncinserts', it: 'Insert asincroni', en: 'Asynchronous inserts' },
   partition: { url: 'https://clickhouse.com/docs/concepts/best-practices/partitioning-keys', it: 'Scegliere la chiave di partizione', en: 'Choosing a partitioning key' },
@@ -108,7 +112,7 @@ export const CH_ERRORS: ChErrorEntry[] = [
     },
   },
   {
-    slug: 'memory-limit-exceeded', group: 'server', docs: [],
+    slug: 'memory-limit-exceeded', group: 'server', docs: [DOC.groupBy],
     it: {
       summary: 'la query supera la memoria concessa',
       short: 'Prima riduci i dati che la query tiene in memoria. Se il GROUP BY ha davvero milioni di chiavi, fallo traboccare su disco con max_bytes_before_external_group_by.',
@@ -201,7 +205,7 @@ export const CH_ERRORS: ChErrorEntry[] = [
     },
   },
   {
-    slug: 'too-many-simultaneous-queries', group: 'server', docs: [],
+    slug: 'too-many-simultaneous-queries', group: 'server', docs: [DOC.processes],
     it: {
       summary: 'troppe query insieme per utente o per server',
       short: 'Vedi chi occupa i posti in system.processes. Poi accorcia o distribuisci le query; alza il limite solo se la macchina ha margine.',
@@ -226,7 +230,7 @@ export const CH_ERRORS: ChErrorEntry[] = [
     },
   },
   {
-    slug: 'not-an-aggregate', group: 'query', docs: [],
+    slug: 'not-an-aggregate', group: 'query', docs: [DOC.groupBy],
     it: {
       summary: 'una colonna è in SELECT ma non in GROUP BY',
       short: 'Aggiungi la colonna al GROUP BY, oppure dì quale valore vuoi con any(), max() o argMax().',
@@ -247,7 +251,7 @@ export const CH_ERRORS: ChErrorEntry[] = [
     },
   },
   {
-    slug: 'unknown-identifier', group: 'query', docs: [],
+    slug: 'unknown-identifier', group: 'query', docs: [DOC.describe],
     it: {
       summary: 'il nome di una colonna o di un alias non esiste',
       short: 'Controlla il nome con DESCRIBE TABLE. Il messaggio spesso suggerisce quello giusto.',
@@ -268,7 +272,7 @@ export const CH_ERRORS: ChErrorEntry[] = [
     },
   },
   {
-    slug: 'unknown-table', group: 'query', docs: [],
+    slug: 'unknown-table', group: 'query', docs: [DOC.tables],
     it: {
       summary: 'la tabella non esiste nel database in cui la cerchi',
       short: 'Scrivi database.tabella. Spesso la tabella c’è, ma in un database diverso da quello corrente.',
