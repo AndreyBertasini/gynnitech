@@ -6,6 +6,7 @@
  * quando il frontmatter ha `translationReviewed: true`. Tutto il resto sotto /en/ risponde
  * 301 verso la versione italiana (vedi scripts/write-i18n-redirects.ts).
  */
+import { CH_ERRORS_EN_PATH, CH_ERRORS_PATH, CH_ERRORS_SOURCE, CH_ERROR_SLUGS, chErrorEnPath, chErrorPath } from './clickhouse-error-slugs';
 import { GLOSSARY_EN_PAIRS, GLOSSARY_EN_INDEX, GLOSSARY_IT_INDEX, glossaryEnPath, glossaryItPath } from './glossary-en-slugs';
 
 export type EnBlogData = { enSlug?: string; translationReviewed?: boolean };
@@ -45,6 +46,8 @@ export const EN_STATIC_PAGES: ReadonlyArray<{ it: string; en: string; source: st
   { it: '/clickhouse/progetti/', en: '/en/clickhouse/projects/', source: 'src/pages/en/clickhouse/projects.astro' },
   { it: '/clickhouse/esempio-audit/', en: '/en/clickhouse/audit-example/', source: 'src/pages/en/clickhouse/audit-example.astro' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/', source: 'src/pages/en/clickhouse/faq.astro' },
+  { it: CH_ERRORS_PATH, en: CH_ERRORS_EN_PATH, source: CH_ERRORS_SOURCE }, // indice e dodici errori
+  ...CH_ERROR_SLUGS.map((slug) => ({ it: chErrorPath(slug), en: chErrorEnPath(slug), source: CH_ERRORS_SOURCE })),
   { it: '/privacy/', en: '/en/privacy/', source: 'src/pages/en/privacy.astro' },
   { it: '/cookie-policy/', en: '/en/cookie-policy/', source: 'src/pages/en/cookie-policy.astro' },
   { it: '/gdpr/', en: '/en/gdpr/', source: 'src/pages/en/gdpr.astro' },

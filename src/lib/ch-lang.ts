@@ -183,6 +183,17 @@ export const CH_EN_PAGES: ChPage[] = [
     dateModified: '2027-01-02',
     kind: 'proof',
   },
+  {
+    path: '/en/clickhouse/errors/',
+    source: 'src/lib/clickhouse-errors.ts',
+    label: 'ClickHouse errors',
+    title: 'ClickHouse errors: causes and fixes | GinnyTech',
+    description:
+      'Too many parts, Memory limit exceeded, NOT_AN_AGGREGATE and nine more ClickHouse errors: message, cause and fix, each run on a real server.',
+    h1: 'ClickHouse errors: causes and fixes',
+    dateModified: '2027-01-02',
+    kind: 'proof',
+  },
   enPage(
     '/en/clickhouse/faq/',
     'src/pages/en/clickhouse/faq.astro',
@@ -208,6 +219,7 @@ export const CH_EN_PAIRS: Array<{ it: string; en: string }> = [
   { it: '/clickhouse/benchmark/', en: '/en/clickhouse/benchmark/' },
   { it: '/clickhouse/progetti/', en: '/en/clickhouse/projects/' },
   { it: '/clickhouse/esempio-audit/', en: '/en/clickhouse/audit-example/' },
+  { it: '/clickhouse/errori/', en: '/en/clickhouse/errors/' },
   { it: '/clickhouse/faq/', en: '/en/clickhouse/faq/' },
 ];
 
