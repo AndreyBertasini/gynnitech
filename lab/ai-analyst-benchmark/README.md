@@ -28,7 +28,7 @@ python3 report.py                                                     # results/
 ```
 
 Senza un computer a portata di mano: salva la chiave nel secret `ANTHROPIC_API_KEY` del repository, poi **Actions > AI benchmark > Run workflow**.
-Parte solo a mano, con 50 domande e un tetto di 1 dollaro come valori predefiniti.
+Parte solo a mano, con 50 domande e un tetto di 1 dollaro come valori predefiniti. Il programma si ferma prima del tetto: tiene da parte il costo massimo delle richieste ancora in corso.
 
 ## Metodo
 | Condizione | Contesto | Accesso ai dati |

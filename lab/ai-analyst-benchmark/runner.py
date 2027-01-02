@@ -26,6 +26,9 @@ CONDITIONS = ["basic", "rag", "tools", "semantic", "verify"]
 # USD per milione di token (input, output), listino Anthropic al 2026-12-10.
 PRICES = {"claude-opus-5-6": (4.0, 20.0), "claude-sonnet-5-6": (2.0, 10.0), "claude-haiku-5-5": (0.10, 0.50)}
 
+MAX_CALLS, MAX_TOKENS = 8, 8000
+MAX_RESULT_CHARS = 8000  # per turno, divisi tra gli strumenti chiamati: una sola cella groupArray può valere migliaia di token
+
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["action", "sql", "message"],
           "properties": {"action": {"type": "string", "enum": ["answer", "clarify", "correct_premise", "abstain"]},
                          "sql": {"type": "string"}, "message": {"type": "string"}}}
@@ -76,24 +79,26 @@ def system_for(condition, question):
     return BASE
 
 
-def run_tool(name, args):
+def run_tool(name, args, max_chars=MAX_RESULT_CHARS):
     try:
         if name == "list_tables":
             return json.dumps(list(DDL)), False
         if name == "describe_table":
             return DDL[args["table"]], False
-        return json.dumps(db.query(args["sql"])[:50], ensure_ascii=False), False
+        text = json.dumps(db.query(args["sql"])[:50], ensure_ascii=False)
+        return (text if len(text) <= max_chars else text[:max_chars] + " [risultato troncato]"), False
     except Exception as exc:
         return str(exc)[:400], True
 
 
-def ask(client, model, effort, condition, question):
-    """Ritorna (risposta, uso, secondi, chiamate)."""
+def ask(client, model, effort, condition, question, usage=None):
+    """Ritorna (risposta, uso, secondi, chiamate). `usage` si aggiorna a ogni chiamata: se una fallisce, le precedenti contano."""
     messages = [{"role": "user", "content": question}]
-    usage, calls, verified, t0 = {"input": 0, "output": 0}, 0, False, time.time()
+    usage = {"input": 0, "output": 0} if usage is None else usage
+    calls, verified, t0 = 0, False, time.time()
     fail = lambda why: ({"action": why, "sql": "", "message": ""}, usage, time.time() - t0, calls)
-    while calls < 8:
-        kwargs = {"model": model, "max_tokens": 8000, "system": system_for(condition, question), "messages": messages,
+    while calls < MAX_CALLS:
+        kwargs = {"model": model, "max_tokens": MAX_TOKENS, "system": system_for(condition, question), "messages": messages,
                   "output_config": {"effort": effort, "format": {"type": "json_schema", "schema": SCHEMA}}}
         if condition == "tools":
             kwargs["tools"] = TOOLS
@@ -104,10 +109,10 @@ def ask(client, model, effort, condition, question):
         usage["output"] += u.output_tokens
         if r.stop_reason == "tool_use":
             messages.append({"role": "assistant", "content": r.content})
-            results = []
+            results, n_tools = [], sum(b.type == "tool_use" for b in r.content)
             for b in r.content:
                 if b.type == "tool_use":
-                    text, is_error = run_tool(b.name, b.input)
+                    text, is_error = run_tool(b.name, b.input, MAX_RESULT_CHARS // n_tools)
                     results.append({"type": "tool_result", "tool_use_id": b.id, "content": text, "is_error": is_error})
             messages.append({"role": "user", "content": results})
             continue
@@ -133,6 +138,12 @@ def cost(model, usage):
     return (usage["input"] * i + usage["output"] * o) / 1e6
 
 
+def reserve(model):
+    """Il caso più caro possibile: tutte le chiamate con l'uscita piena, e a ogni chiamata si rilegge tutto il resto."""
+    context = sum(4_000 + i * (MAX_TOKENS + 4_000) for i in range(MAX_CALLS))
+    return cost(model, {"input": context, "output": MAX_CALLS * MAX_TOKENS})
+
+
 def pick(cases, limit):
     """Sottoinsieme stratificato: un caso ogni len/limit, sull'elenco ordinato per categoria."""
     if not limit or limit >= len(cases):
@@ -156,6 +167,11 @@ def main(argv=None, client=None):
     with open(os.path.join(HERE, "data", "cases.jsonl")) as f:
         cases = pick([json.loads(line) for line in f], args.limit)
     spent, lock, stop, failed = [0.0], threading.Lock(), threading.Event(), []
+    # Quando ci si ferma, al massimo `workers` casi sono ancora in corso: il loro costo è già messo da parte.
+    ceiling = args.max_usd - args.workers * reserve(args.model)
+    if ceiling <= 0:
+        sys.exit(f"--max-usd troppo basso per {args.model} con {args.workers} richieste in parallelo: "
+                 f"serve più di {args.workers * reserve(args.model):.2f}, oppure meno --workers")
     for condition in args.conditions:
         path = os.path.join(args.out, args.model, f"{condition}.jsonl")
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -171,9 +187,14 @@ def main(argv=None, client=None):
         def one(case):
             if stop.is_set():
                 return
+            usage = {"input": 0, "output": 0}
             try:
-                answer, usage, secs, calls = ask(client, args.model, args.effort, condition, case["question"])
+                answer, usage, secs, calls = ask(client, args.model, args.effort, condition, case["question"], usage)
             except Exception as exc:
+                with lock:
+                    spent[0] += cost(args.model, usage)
+                    if spent[0] >= ceiling:
+                        stop.set()
                 # Non si salva: verrà rifatto alla ripresa. Errori di richiesta o credenziale fermano tutto.
                 print(f"{case['id']} {condition}: errore API {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
                 failed.append(case["id"])
@@ -188,7 +209,7 @@ def main(argv=None, client=None):
                 with open(path, "a") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
                 spent[0] += row["usd"]
-                if spent[0] >= args.max_usd:
+                if spent[0] >= ceiling:
                     stop.set()
 
         with ThreadPoolExecutor(args.workers) as pool:
