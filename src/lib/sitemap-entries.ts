@@ -18,6 +18,7 @@ import { EN_STATIC_PAGES } from './i18n-rules';
 import { isLessonIndexable, isPostIndexable } from './indexability';
 import { glossaryTerms, termPath } from './glossary';
 import { CH_PAGES } from './clickhouse-hub';
+import { CH_ERRORS_SOURCE, CH_ERROR_SLUGS, chErrorPath } from './clickhouse-error-slugs';
 
 export type SitemapEntry = { path: string; lastmod?: Date };
 
@@ -35,6 +36,7 @@ const STATIC_IT_PAGES: Array<{ path: string; source: string }> = [
   { path: '/gdpr/', source: 'src/pages/gdpr.astro' },
   { path: '/course/learning-path/', source: 'src/pages/course/learning-path.astro' },
   ...CH_PAGES.map((page) => ({ path: page.path, source: page.source })),
+  ...CH_ERROR_SLUGS.map((slug) => ({ path: chErrorPath(slug), source: CH_ERRORS_SOURCE })),
 ];
 
 let shallow: boolean | undefined;

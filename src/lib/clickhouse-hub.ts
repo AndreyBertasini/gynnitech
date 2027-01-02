@@ -203,6 +203,17 @@ export const CH_PAGES: ChPage[] = [
     kind: 'proof',
   },
   {
+    path: '/clickhouse/errori/',
+    source: 'src/lib/clickhouse-errors.ts',
+    label: 'Errori ClickHouse',
+    title: 'Errori ClickHouse: cause e soluzioni in italiano',
+    description:
+      'Too many parts, Memory limit exceeded, NOT_AN_AGGREGATE e altri nove errori di ClickHouse: messaggio, causa e soluzione, provati su un server vero.',
+    h1: 'Errori ClickHouse: cause e soluzioni',
+    dateModified: '2027-01-02',
+    kind: 'proof',
+  },
+  {
     path: '/clickhouse/faq/',
     source: 'src/pages/clickhouse/faq.astro',
     label: 'FAQ',
