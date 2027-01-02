@@ -51,14 +51,23 @@ run("DROP ROW POLICY IF EXISTS solo_bruno ON negozio.ordini")
 run("CREATE ROW POLICY solo_bruno ON negozio.ordini AS RESTRICTIVE FOR SELECT USING paese = 'IT' TO bruno")
 out["restrictive_da_sola"] = one("SELECT count(paese) FROM negozio.ordini", U["bruno"])
 run("DROP ROW POLICY solo_bruno ON negozio.ordini")
-out["leggibili_senza_policy"] = [r[1] for r in rows("""SELECT DISTINCT database, table FROM system.grants
+SENZA_POLICY = """SELECT DISTINCT database, table FROM system.grants
   WHERE role_name = 'analista_italia' AND access_type = 'SELECT' AND (database, table) NOT IN
-  (SELECT database, table FROM system.row_policies WHERE has(apply_to_list, 'analista_italia')) ORDER BY ALL""")]
+  (SELECT database, table FROM system.row_policies WHERE has(apply_to_list, 'analista_italia')
+   OR (apply_to_all AND NOT has(apply_to_except, 'analista_italia'))) ORDER BY ALL"""
+senza_policy = lambda: [".".join(r) for r in rows(SENZA_POLICY)]
+out["leggibili_senza_policy"] = senza_policy()
+# Una policy assegnata a tutti protegge anche questo ruolo: la tabella deve sparire dall'elenco.
+run("CREATE ROW POLICY per_tutti ON negozio.v_ordini FOR SELECT USING paese = 'IT' TO ALL")
+out["leggibili_con_policy_per_tutti"] = senza_policy()
+run("DROP ROW POLICY per_tutti ON negozio.v_ordini")
 
 # Limiti: profilo non modificabile e quota oraria.
 run("CREATE SETTINGS PROFILE analisti SETTINGS max_execution_time = 20, max_memory_usage = 30000000 READONLY, readonly = 2 TO analista_italia")
 out["limite_memoria"] = error("SELECT uniqExact(id_ordine) FROM negozio.ordini", U["anna"])
 out["alzare_il_limite"] = error("SELECT 1", U["anna"], max_memory_usage=10_000_000_000)
+# Con il permesso di scrivere, a fermarla resta solo readonly.
+run("GRANT INSERT ON negozio.ricavi_giorno TO analista_italia")
 out["scrittura"] = error("INSERT INTO negozio.ricavi_giorno VALUES ('2026-01-01', 'IT', 1, 1)", U["anna"])
 run("CREATE QUOTA analisti KEYED BY user_name FOR INTERVAL 1 hour MAX queries = 20 TO analista_italia")
 # SELECT 1 non conta ai fini della quota (legge system.one): serve una tabella vera.
