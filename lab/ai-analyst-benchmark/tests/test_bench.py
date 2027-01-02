@@ -2,12 +2,17 @@
 import json
 import os
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from collections import Counter
+from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from cases import QUOTA, build_cases  # noqa: E402
 from score import grade, same_result, wilson  # noqa: E402
+import runner  # noqa: E402
 from world import build  # noqa: E402
 
 
@@ -71,6 +76,43 @@ class ScoreTest(unittest.TestCase):
         low, high = wilson(0, 10)
         self.assertEqual(low, 0.0)
         self.assertTrue(0.2 < high < 0.35)
+
+
+
+class BudgetTest(unittest.TestCase):
+    """Il tetto di spesa è un tetto: nemmeno le richieste già in corso possono superarlo."""
+    def run_with(self, cap, respond):
+        total, lock = [0.0], threading.Lock()
+
+        def create(messages, **_):
+            time.sleep(0.002)
+            # A ogni turno si rileggono l'uscita precedente, piena, e il risultato degli strumenti.
+            tokens = 4_000 + len(messages) // 2 * (runner.MAX_TOKENS + 4_000)
+            usage = NS(input_tokens=tokens, output_tokens=runner.MAX_TOKENS, cache_creation_input_tokens=0, cache_read_input_tokens=0)
+            with lock:
+                total[0] += runner.cost("claude-haiku-5-5", {"input": tokens, "output": runner.MAX_TOKENS})
+            return respond(usage)
+
+        with tempfile.TemporaryDirectory() as out:
+            code = runner.main(["--model", "claude-haiku-5-5", "--max-usd", str(cap), "--conditions", "basic", "--out", out],
+                               client=NS(messages=NS(create=create)))
+        return code, total[0]
+
+    def test_expensive_answers_stay_under_the_cap(self):
+        text = json.dumps({"action": "abstain", "sql": "", "message": ""})
+        code, total = self.run_with(0.6, lambda u: NS(stop_reason="end_turn", usage=u, content=[NS(type="text", text=text)]))
+        self.assertEqual(code, 2)
+        self.assertTrue(0.3 < total <= 0.6, total)
+
+    def test_longest_possible_cases_stay_under_the_cap(self):
+        # Il modello chiede strumenti all'infinito: ogni caso arriva al massimo delle chiamate.
+        tool = NS(type="tool_use", id="t", name="list_tables", input={})
+        _, total = self.run_with(0.6, lambda u: NS(stop_reason="tool_use", usage=u, content=[tool]))
+        self.assertLessEqual(total, 0.6)
+
+    def test_cap_too_low_sends_nothing(self):
+        with self.assertRaises(SystemExit):
+            self.run_with(0.05, lambda u: self.fail("richiesta inviata"))
 
 
 if __name__ == "__main__":
