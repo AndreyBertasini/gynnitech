@@ -26,7 +26,7 @@ def ch():
 
 
 PG_DDL = """
-DROP TABLE IF EXISTS trips;
+DROP TABLE IF EXISTS trips CASCADE;
 CREATE TABLE trips (
   trip_id bigint PRIMARY KEY, vendor_id smallint, pickup_datetime timestamp NOT NULL, dropoff_datetime timestamp,
   passenger_count smallint, trip_distance double precision, fare_amount numeric(12,2), tip_amount numeric(12,2),

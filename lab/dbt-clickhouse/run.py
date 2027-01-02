@@ -18,10 +18,12 @@ AMOUNT = "5 + (cityHash64('a', {id}) % 20000) / 100"
 
 
 def dbt(*args):
+    res_file = HERE / "target/run_results.json"
+    res_file.unlink(missing_ok=True)  # mai leggere i risultati di un'esecuzione precedente
     p = subprocess.run([str(Path(sys.executable).parent / "dbt"), *args, "--project-dir", str(HERE), "--profiles-dir", str(HERE)], capture_output=True, text=True)
-    res = json.loads((HERE / "target/run_results.json").read_text())["results"]
-    if args[0] == "run" and p.returncode:
-        sys.exit(p.stdout)
+    if not res_file.exists() or (args[0] == "run" and p.returncode):
+        sys.exit(p.stdout + p.stderr)
+    res = json.loads(res_file.read_text())["results"]
     return {r["unique_id"].split(".")[2]: {"status": r["status"], "s": round(r["execution_time"], 2), "failures": r.get("failures")} for r in res}
 
 

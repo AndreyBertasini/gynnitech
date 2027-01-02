@@ -1,4 +1,5 @@
 """Client HTTP minimo e tabella comune ai tre esperimenti. Solo libreria standard."""
+import http.client
 import json
 import re
 import time
@@ -43,7 +44,7 @@ def error(sql, user=ADMIN, **settings):
     try:
         run(sql, user, **settings)
     except ChError as e:
-        return {"code": e.code, "name": re.findall(r"\(([A-Z_]{4,})\)", e.text)[-1], "text": e.text.split("DB::Exception: ")[-1][:230]}
+        return {"code": e.code, "name": (re.findall(r"\(([A-Z_]{4,})\)", e.text) or ["SCONOSCIUTO"])[-1], "text": e.text.split("DB::Exception: ")[-1][:230]}
     raise AssertionError(f"doveva fallire: {sql}")
 
 
@@ -53,8 +54,19 @@ def timed(sql, **settings):
     return round(time.perf_counter() - t, 3)
 
 
+def wait(seconds=60):
+    """Dopo `docker compose up -d` il server si avvia, si configura e si riavvia: fino ad allora rifiuta le connessioni."""
+    for _ in range(seconds):
+        try:
+            return run("SELECT 1")
+        except (OSError, http.client.HTTPException):
+            time.sleep(1)
+    raise SystemExit("ClickHouse non risponde sulla porta 8125")
+
+
 def setup():
     """5 milioni di ordini di un anno, sei paesi, e i ricavi giornalieri tenuti da una vista materializzata."""
+    wait()
     run("DROP DATABASE IF EXISTS negozio SYNC")
     run("CREATE DATABASE negozio")
     run("""CREATE TABLE negozio.ordini (id_ordine UInt64, id_cliente UInt32, paese LowCardinality(String),
