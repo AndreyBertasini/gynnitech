@@ -1,0 +1,213 @@
+---
+title: "Utenti, ruoli e row policy: chi vede quali righe"
+description: >-
+  Dare accesso a ClickHouse senza esporre tutto: ruoli e permessi per colonna, row policy per filtrare le righe, i tre modi in cui una riga esce lo stesso (tabelle aggregate, viste DEFINER, ruoli sommati), limiti di memoria che l'utente non può alzare e quote.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 13
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Utenti, ruoli e row policy: chi vede quali righe - immagine del modulo Real-time analytics su GinnyTech
+difficulty: avanzato
+duration: 50 min
+prerequisites:
+  - real-time-analytics/materialized-views
+learningObjectives:
+  - Creare ruoli con permessi sulle singole colonne e spiegare perché SELECT * fallisce
+  - Limitare le righe con una row policy e verificarla dal punto di vista dell'utente limitato
+  - Trovare le tre vie da cui le righe filtrate escono comunque, cioè tabelle aggregate, viste con i diritti dell'autore e ruoli che si sommano
+  - Impostare un limite di memoria che l'utente non può alzare e una quota oraria di query
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2027-01-02
+---
+
+Anna segue il mercato italiano e deve vedere solo gli ordini italiani. Il filtro c'è, qualcuno lo ha provato e funziona: sulla tabella degli ordini Anna vede un paese solo. Poi apre la tabella dei ricavi giornalieri, quella che alimenta la dashboard, e ci trova i ricavi di tutti e sei i paesi.
+
+> **Idea chiave:** in ClickHouse una regola sulle righe protegge una tabella, non un dato. Se lo stesso dato è copiato altrove, per esempio da una vista materializzata, la copia ha bisogno della sua regola.
+
+> **Obiettivi d'esame coperti:** nessuno, lezione sulla gestione in produzione
+
+## Il filtro giusto sulla tabella sbagliata
+
+Il caso è ricostruito con dati sintetici: 5 milioni di ordini in sei paesi, ClickHouse 25.8. Gli script sono nel [laboratorio pubblico](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/clickhouse-operations) e i risultati di questa pagina vengono da lì.
+
+La situazione è comune perché nasce da due decisioni ragionevoli prese in momenti diversi. A gennaio qualcuno crea una tabella di ricavi giornalieri, per rendere veloce la dashboard. A giugno qualcun altro aggiunge il filtro per paese sulla tabella degli ordini. Nessuno dei due ha sbagliato, e la tabella di gennaio è rimasta aperta.
+
+Accade lo stesso quando si collega un assistente AI al database: se l'utente che usa può leggere una tabella dimenticata, prima o poi una domanda finirà lì.
+
+## Quattro domande diverse
+
+L'[accesso in ClickHouse](https://clickhouse.com/docs/concepts/features/security/access-rights) si regola con strumenti separati, e ognuno risponde a una domanda sola:
+
+| Domanda | Strumento | Che cosa succede se manca |
+|---|---|---|
+| Può leggere questa tabella? | `GRANT SELECT ON` | errore 497, accesso negato |
+| Può leggere questa colonna? | `GRANT SELECT(colonna) ON` | errore 497, con il nome della colonna |
+| Può vedere questa riga? | `ROW POLICY` | nessun errore: la riga non compare |
+| Quanto può consumare? | `SETTINGS PROFILE` e `QUOTA` | errore 241 per la memoria, 201 per la quota |
+
+La terza riga è diversa dalle altre. Permessi e limiti protestano, una policy tace. È comodo per chi interroga, ed è pericoloso per chi controlla: un filtro dimenticato e un filtro sbagliato non producono alcun messaggio.
+
+## Ruoli, non permessi alle persone
+
+I permessi si danno a un ruolo, e il ruolo si dà alle persone. Quando Anna cambia incarico si toglie il ruolo, senza cercare in giro che cosa le era stato concesso.
+
+```sql
+-- Il ruolo vede cinque colonne su sei: l'email resta fuori.
+CREATE ROLE analista_italia;
+GRANT SELECT(id_ordine, id_cliente, paese, importo, creato_il)
+    ON negozio.ordini TO analista_italia;
+
+CREATE USER anna IDENTIFIED BY 'una-password-lunga';
+GRANT analista_italia TO anna;
+```
+
+Se Anna chiede la colonna `email`, riceve l'errore 497 e il server le dice quale permesso manca. Lo stesso errore arriva con `SELECT *`, e qui nasce metà delle segnalazioni dopo una modifica ai permessi: l'asterisco chiede tutte le colonne, compresa quella vietata. Anna può leggere tutto ciò che le serve, ma deve elencare le colonne. Conviene dirlo prima, insieme alle credenziali.
+
+Il permesso per colonna è la protezione giusta per i dati personali che un'analisi non usa. Per contare i clienti basta `id_cliente`. L'indirizzo email serve a chi spedisce, che avrà un altro ruolo.
+
+## Row policy: un filtro che l'utente non può togliere
+
+Con i soli permessi Anna conta 5.000.000 di ordini. La policy aggiunge una condizione a ogni sua lettura di quella tabella:
+
+```sql
+-- Chi ha il ruolo legge soltanto le righe italiane.
+CREATE ROW POLICY solo_italia ON negozio.ordini
+    FOR SELECT USING paese = 'IT'
+    TO analista_italia;
+```
+
+Ora l'elenco dei paesi mostra solo `IT`. Ma è il numero giusto di righe? Conviene calcolare il risultato atteso con un'altra strada, prima di guardare quello ottenuto. Nei dati di prova l'Italia riceve 3 ordini su 8, quindi il 37,5%. Su 5.000.000 ordini ci si aspettano 5.000.000 × 0,375 = 1.875.000 ordini. Anna ne conta 1.875.114: la differenza è di 114 ordini, lo 0,006%, normale per una distribuzione casuale. Su dati veri il valore atteso si prende dalla stessa query eseguita da un amministratore, con la condizione scritta a mano. L'amministratore continua a vedere 5.000.000 ordini. Il filtro agisce durante la lettura, prima delle aggregazioni, quindi vale anche per somme, medie e conteggi.
+
+Bruno, un altro utente con il permesso sulla colonna `paese` e nessuna policy, che cosa vede? Nella prova tutte le 5.000.000 di righe. Dipende da un'impostazione del server, `users_without_row_policies_can_read_rows`, che nella configurazione distribuita con ClickHouse è attiva. Aggiungere una policy per Anna quindi non chiude niente agli altri. Se vuoi il contrario, cioè che chi non ha una policy non veda nulla, l'impostazione va spenta, dopo aver verificato chi usa già quella tabella.
+
+La documentazione mette anche un [limite importante](https://clickhouse.com/docs/reference/statements/create/row-policy): le policy hanno senso per utenti in sola lettura. Chi può creare tabelle o copiare partizioni può spostare le righe in un posto dove la policy non c'è.
+
+## Da dove escono le righe che credevi chiuse
+
+La prima uscita è la tabella aggregata. Una vista materializzata scrive il risultato in una tabella sua, e per i permessi quella è una tabella come le altre. Anna, con la policy attiva sugli ordini, la legge e trova 6 paesi e 5.000.000 di ordini. Una seconda policy, uguale alla prima, chiude il buco:
+
+```sql
+-- La tabella riempita dalla vista materializzata ha bisogno della propria regola.
+CREATE ROW POLICY solo_italia ON negozio.ricavi_giorno
+    FOR SELECT USING paese = 'IT'
+    TO analista_italia;
+```
+
+Dopo il comando, Anna vede 1 paese e 1.875.114 ordini: lo stesso totale che ottiene dalla tabella di partenza. Che i due numeri coincidano è anche il modo più semplice per verificare la regola. Funziona però solo se la tabella aggregata conserva la colonna `paese`. Se la vista somma tutti i paesi insieme, non c'è niente da filtrare: a quella tabella Anna non deve avere accesso.
+
+La seconda uscita è una vista normale creata con `SQL SECURITY DEFINER`. Una vista così legge i dati con i diritti di chi l'ha scritta. Se l'autore è un amministratore, la policy di Anna non si applica. Nella prova la stessa `SELECT`, in due viste diverse, ha dato due risposte:
+
+| Vista | Con i diritti di | Paesi visti da Anna |
+|---|---|---|
+| `SQL SECURITY DEFINER` | chi l'ha creata | 6 |
+| `SQL SECURITY INVOKER` | chi la interroga | 1 |
+
+`DEFINER` è utile quando vuoi mostrare un riassunto senza dare accesso alla tabella sotto. In quel caso il filtro va scritto dentro la vista. Per tutto il resto usa `INVOKER`, e dichiaralo in modo esplicito, così chi legge il codice non deve ricordare il comportamento predefinito.
+
+## Due ruoli allargano, non restringono
+
+Carla lavora su entrambi i mercati e riceve due ruoli: uno con la policy `paese = 'IT'`, l'altro con `paese != 'IT'`. Chi pensa alle policy come a dei filtri in fila si aspetta zero righe, perché nessun ordine è italiano e non italiano insieme. Carla ne vede 5.000.000.
+
+Le policy di base sono *permissive* e si combinano con OR: ogni ruolo aggiunge righe. È la scelta sensata per i mercati, perché chi ne segue due deve vedere la somma. Per una regola che deve valere sempre, qualunque altro ruolo arrivi, esiste la parola `RESTRICTIVE`, che si combina con AND. Trasformando la seconda policy in restrittiva, Carla scende a 0 righe.
+
+```sql
+-- Una condizione che nessun altro ruolo può allargare.
+CREATE ROW POLICY niente_prove ON negozio.ordini
+    AS RESTRICTIVE FOR SELECT USING id_cliente != 0
+    TO analista_italia, analista_estero;
+```
+
+Una regola pratica: usa le permissive per dire «questo gruppo vede anche», le restrittive per dire «nessuno di loro vede mai». E quando un utente ha policy di entrambi i tipi, una riga gli compare se almeno una permissiva la ammette e tutte le restrittive la accettano.
+
+## Limiti di consumo che l'utente non può alzare
+
+Un utente con i permessi giusti può ancora bloccare il server con una query pesante. Il [profilo](https://clickhouse.com/docs/concepts/features/security/access-rights) fissa i limiti, e la parola `READONLY` accanto al valore impedisce di cambiarli:
+
+```sql
+-- Limiti fissi, sola lettura, e al massimo 20 query all'ora a persona.
+CREATE SETTINGS PROFILE analisti
+    SETTINGS max_execution_time = 20, max_memory_usage = 30000000 READONLY, readonly = 2
+    TO analista_italia;
+
+CREATE QUOTA analisti KEYED BY user_name
+    FOR INTERVAL 1 hour MAX queries = 20
+    TO analista_italia;
+```
+
+I valori sono bassi apposta, per vedere gli errori. Con 30 MB un conteggio di ordini distinti si ferma con il codice 241. Quando Anna prova ad alzare il limite insieme alla query, riceve il codice 452: l'impostazione non si può modificare. Senza `READONLY` il limite sarebbe stato un suggerimento. Con la quota passano 20 query, e la ventunesima torna con il codice 201 e l'ora in cui si potrà riprovare.
+
+Nel provarla ho trovato un dettaglio curioso. Con `SELECT 1` la quota non scattava mai, perché una query senza tabella non viene contata. Se provi un limite con la query più semplice che ti viene in mente, rischi di concludere che non funziona. Prova sempre con una tabella vera.
+
+Il valore `readonly = 2` consente all'utente di cambiare le impostazioni non bloccate, cosa che molti strumenti di dashboard fanno a ogni connessione. Con `readonly = 1` quel cambio viene rifiutato, e alcuni strumenti non riescono a collegarsi.
+
+## Trovare le tabelle rimaste aperte
+
+Il buco di Anna si poteva scoprire prima, perché ClickHouse conserva permessi e policy in due tabelle di sistema. Basta chiedere quali tabelle il ruolo può leggere senza che esista una regola sulle righe:
+
+```sql
+-- Tabelle leggibili dal ruolo e prive di una sua policy.
+SELECT DISTINCT database, table
+FROM system.grants
+WHERE role_name = 'analista_italia' AND access_type = 'SELECT'
+  AND (database, table) NOT IN (
+      SELECT database, table FROM system.row_policies
+      WHERE has(apply_to_list, 'analista_italia'))
+ORDER BY database, table;
+```
+
+Nella prova restano le due viste, quella con i diritti dell'autore e quella con i diritti di chi interroga. L'elenco non dice se sono un problema, dice dove guardare: la seconda è protetta dalla policy della tabella sotto, la prima no. Una riga con il nome della tabella vuoto significa un permesso sull'intero database, ed è la prima da discutere.
+
+## Errori tipici nella gestione degli accessi
+
+### Provare le regole da amministratore
+
+Sintomo: la policy sembra non fare nulla, oppure sembra perfetta. Succede perché è comodo usare la connessione già aperta. L'amministratore non ha quel ruolo, quindi vede tutto in ogni caso. La prova va fatta collegandosi come l'utente limitato, e va conservata: una query che conta i paesi visibili per ogni tabella accessibile, eseguita dopo ogni modifica.
+
+### Un solo utente per tutta la dashboard
+
+Sintomo: ogni persona ha il suo accesso alla dashboard, e nel database le query arrivano tutte dall'utente `dashboard`. Sembra più semplice da gestire. Il database però vede un utente solo, e la row policy si applica a quello. Serve un utente per ogni gruppo che deve vedere righe diverse, oppure il filtro va garantito dallo strumento, e allora la protezione sta lì e non in ClickHouse.
+
+### Dimenticare le tabelle nuove
+
+Un `GRANT SELECT ON negozio.*` comprende anche le tabelle che nasceranno domani, senza policy. Fa risparmiare tempo finché qualcuno non crea una copia di lavoro con tutte le righe. Per i ruoli limitati conviene elencare le tabelle una per una: una tabella nuova resta chiusa finché qualcuno decide di aprirla.
+
+## Controllo prima di consegnare un accesso
+
+1. Un analista ha una policy su `ordini`. Tu aggiungi una vista materializzata che scrive in `ordini_per_ora`. Che cosa devi fare prima di dargli accesso alla nuova tabella?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Creare una policy anche su `ordini_per_ora`, e verificare che la colonna usata dal filtro sia rimasta nella tabella aggregata. Poi collegarti come l'analista e confrontare i totali delle due tabelle.
+
+</details>
+
+2. Un utente ha due ruoli con policy permissive, una su `paese = 'IT'` e una su `paese = 'DE'`. Quali righe vede?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Quelle italiane e quelle tedesche. Le policy permissive si combinano con OR, quindi ogni ruolo aggiunge righe. Per restringere serve una policy `RESTRICTIVE`.
+
+</details>
+
+3. Dopo aver tolto il permesso sulla colonna `email`, una dashboard smette di funzionare anche se non mostra l'email da nessuna parte. Perché?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Con buona probabilità usa `SELECT *`, che chiede tutte le colonne. L'errore 497 riporta il permesso mancante. Si corregge elencando le colonne nella query della dashboard.
+
+</details>
+
+4. Hai messo `max_memory_usage = 10 GB` nel profilo e un utente lancia una query da 40 GB. Come ha fatto?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Ha cambiato l'impostazione nella propria query o sessione. Il valore nel profilo è solo quello iniziale, se non è accompagnato da `READONLY` o da un massimo con `MAX`.
+
+</details>

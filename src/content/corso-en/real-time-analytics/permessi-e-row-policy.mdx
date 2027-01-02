@@ -1,0 +1,215 @@
+---
+enSlug: "users-roles-row-policies"
+translationReviewed: true
+title: "Users, roles and row policies: who sees which rows"
+description: >-
+  Give access to ClickHouse without exposing everything: roles and column permissions, row policies to filter rows, the three ways a row gets out anyway (aggregate tables, DEFINER views, combined roles), memory limits the user cannot raise, and quotas.
+module: "Module 12: Real-time analytics with ClickHouse"
+order: 13
+category: Technical
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Users, roles and row policies: who sees which rows - image of the Real-time analytics module on GinnyTech
+difficulty: advanced
+duration: 50 min
+prerequisites:
+  - real-time-analytics/materialized-views
+learningObjectives:
+  - Create roles with permissions on single columns and explain why SELECT * fails
+  - Limit rows with a row policy and check it from the restricted user's point of view
+  - Find the three ways filtered rows still get out, namely aggregate tables, views with the author's rights and roles that add up
+  - Set a memory limit the user cannot raise and an hourly query quota
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2027-01-02
+---
+
+Anna follows the Italian market and should see only Italian orders. The filter is there, someone tested it and it works: on the orders table Anna sees a single country. Then she opens the daily revenue table, the one behind the dashboard, and finds the revenue of all six countries.
+
+> **Key idea:** in ClickHouse a rule on rows protects a table, not a piece of data. If the same data is copied somewhere else, for example by a materialized view, the copy needs its own rule.
+
+> **Exam objectives covered:** none, lesson on running ClickHouse in production
+
+## The right filter on the wrong table
+
+The case is rebuilt with synthetic data: 5 million orders in six countries, ClickHouse 25.8. The scripts are in the [public lab](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/clickhouse-operations) and the results on this page come from there.
+
+The situation is common because it comes from two reasonable decisions made at different times. In January someone creates a daily revenue table, to make the dashboard fast. In June someone else adds the country filter to the orders table. Neither did anything wrong, and January's table stayed open.
+
+The same happens when you connect an AI assistant to the database: if the user it runs as can read a forgotten table, sooner or later a question will land there.
+
+## Four different questions
+
+[Access in ClickHouse](https://clickhouse.com/docs/concepts/features/security/access-rights) is controlled with separate tools, and each answers only one question:
+
+| Question | Tool | What happens if it is missing |
+|---|---|---|
+| Can they read this table? | `GRANT SELECT ON` | error 497, access denied |
+| Can they read this column? | `GRANT SELECT(column) ON` | error 497, with the column name |
+| Can they see this row? | `ROW POLICY` | no error: the row does not appear |
+| How much can they use? | `SETTINGS PROFILE` and `QUOTA` | error 241 for memory, 201 for the quota |
+
+The third row is different from the others. Permissions and limits complain, a policy stays silent. That is comfortable for whoever is querying, and dangerous for whoever is checking: a forgotten filter and a wrong filter produce no message at all.
+
+## Roles, not permissions to people
+
+Permissions go to a role, and the role goes to people. When Anna changes job you take the role away, without hunting for what she had been granted.
+
+```sql
+-- The role sees five columns out of six: the email stays out.
+CREATE ROLE analista_italia;
+GRANT SELECT(id_ordine, id_cliente, paese, importo, creato_il)
+    ON negozio.ordini TO analista_italia;
+
+CREATE USER anna IDENTIFIED BY 'a-long-password';
+GRANT analista_italia TO anna;
+```
+
+If Anna asks for the `email` column she gets error 497, and the server tells her which permission is missing. The same error arrives with `SELECT *`, and that is where half the reports after a permission change come from: the asterisk asks for every column, including the forbidden one. Anna can read everything she needs, but she has to list the columns. Tell her in advance, together with the credentials.
+
+Column permissions are the right protection for personal data that an analysis does not use. Counting customers only takes `id_cliente`. The email address is needed by whoever sends messages, and they will have another role.
+
+## Row policy: a filter the user cannot remove
+
+With permissions alone Anna counts 5,000,000 orders. The policy adds a condition to everything she reads from that table:
+
+```sql
+-- Whoever has the role reads only the Italian rows.
+CREATE ROW POLICY solo_italia ON negozio.ordini
+    FOR SELECT USING paese = 'IT'
+    TO analista_italia;
+```
+
+Now the list of countries shows only `IT`. But is the number of rows right? It helps to work out the expected result another way, before looking at the one you got. In the test data Italy gets 3 orders out of 8, which is 37.5%. Out of 5,000,000 orders you expect 5,000,000 × 0.375 = 1,875,000 orders. Anna counts 1,875,114: the difference is 114 orders, 0.006%, normal for a random distribution. With real data the expected value comes from the same query run by an administrator, with the condition written by hand. The administrator still sees 5,000,000 orders. The filter works while reading, before the aggregations, so it also applies to sums, averages and counts.
+
+Bruno is another user, with permission on the `paese` column and no policy. What does he see? In the test, all 5,000,000 rows. It depends on a server setting, `users_without_row_policies_can_read_rows`, which is on in the configuration shipped with ClickHouse. So adding a policy for Anna closes nothing for the others. If you want the opposite, where whoever has no policy sees nothing, turn the setting off, after checking who already uses that table.
+
+The documentation also states an [important limit](https://clickhouse.com/docs/reference/statements/create/row-policy): policies make sense for read-only users. Whoever can create tables or copy partitions can move the rows to a place where there is no policy.
+
+## Where the rows you thought were closed get out
+
+The first way out is the aggregate table. A materialized view writes its result to a table of its own, and for permissions that is a table like any other. Anna, with the policy active on orders, reads it and finds 6 countries and 5,000,000 orders. A second policy, identical to the first, closes the hole:
+
+```sql
+-- The table filled by the materialized view needs its own rule.
+CREATE ROW POLICY solo_italia ON negozio.ricavi_giorno
+    FOR SELECT USING paese = 'IT'
+    TO analista_italia;
+```
+
+After the command, Anna sees 1 country and 1,875,114 orders: the same total she gets from the source table. The two numbers matching is also the simplest way to check the rule. It only works, though, if the aggregate table keeps the `paese` column. If the view adds all countries together there is nothing to filter: Anna should have no access to that table.
+
+The second way out is a normal view created with `SQL SECURITY DEFINER`. Such a view reads data with the rights of whoever wrote it. If the author is an administrator, Anna's policy does not apply. In the test the same `SELECT`, in two different views, gave two answers:
+
+| View | With the rights of | Countries Anna sees |
+|---|---|---|
+| `SQL SECURITY DEFINER` | whoever created it | 6 |
+| `SQL SECURITY INVOKER` | whoever queries it | 1 |
+
+`DEFINER` is useful when you want to show a summary without giving access to the table underneath. In that case the filter must be written inside the view. For everything else use `INVOKER`, and declare it explicitly, so whoever reads the code does not have to remember the default.
+
+## Two roles widen, they don't narrow
+
+Carla works on both markets and gets two roles: one with the policy `paese = 'IT'`, the other with `paese != 'IT'`. Anyone who thinks of policies as filters in a row expects zero rows, because no order is both Italian and not Italian. Carla sees 5,000,000.
+
+Basic policies are *permissive* and combine with OR: each role adds rows. It is the sensible choice for markets, because whoever follows two of them should see the sum. For a rule that must always hold, whatever other role arrives, there is the word `RESTRICTIVE`, which combines with AND. Turning the second policy into a restrictive one takes Carla down to 0 rows.
+
+```sql
+-- A condition no other role can widen.
+CREATE ROW POLICY niente_prove ON negozio.ordini
+    AS RESTRICTIVE FOR SELECT USING id_cliente != 0
+    TO analista_italia, analista_estero;
+```
+
+A practical rule: use permissive policies to say "this group also sees", restrictive ones to say "none of them ever sees". And when a user has policies of both kinds, a row appears if at least one permissive policy admits it and all the restrictive ones accept it.
+
+## Limits the user cannot raise
+
+A user with the right permissions can still block the server with a heavy query. The [profile](https://clickhouse.com/docs/concepts/features/security/access-rights) sets the limits, and the word `READONLY` next to the value prevents changing them:
+
+```sql
+-- Fixed limits, read only, and at most 20 queries an hour per person.
+CREATE SETTINGS PROFILE analisti
+    SETTINGS max_execution_time = 20, max_memory_usage = 30000000 READONLY, readonly = 2
+    TO analista_italia;
+
+CREATE QUOTA analisti KEYED BY user_name
+    FOR INTERVAL 1 hour MAX queries = 20
+    TO analista_italia;
+```
+
+The values are low on purpose, so you can see the errors. With 30 MB a count of distinct orders stops with code 241. When Anna tries to raise the limit along with the query, she gets code 452: the setting cannot be changed. Without `READONLY` the limit would have been a suggestion. With the quota 20 queries pass, and the twenty-first comes back with code 201 and the time when she can try again.
+
+While testing it I found a curious detail. With `SELECT 1` the quota never triggered, because a query without a table is not counted. If you test a limit with the simplest query that comes to mind, you risk concluding that it does not work. Always test with a real table.
+
+The value `readonly = 2` lets the user change settings that are not locked, which many dashboard tools do on every connection. With `readonly = 1` that change is refused, and some tools cannot connect.
+
+## Finding the tables left open
+
+Anna's hole could have been found earlier, because ClickHouse keeps permissions and policies in two system tables. Just ask which tables the role can read without a rule on rows:
+
+```sql
+-- Tables the role can read and that have no policy of its own.
+SELECT DISTINCT database, table
+FROM system.grants
+WHERE role_name = 'analista_italia' AND access_type = 'SELECT'
+  AND (database, table) NOT IN (
+      SELECT database, table FROM system.row_policies
+      WHERE has(apply_to_list, 'analista_italia'))
+ORDER BY database, table;
+```
+
+In the test the two views remain, the one with the author's rights and the one with the rights of whoever queries it. The list does not say whether they are a problem, it says where to look: the second is protected by the policy on the table underneath, the first is not. A row with an empty table name means a permission on the whole database, and it is the first one to discuss.
+
+## Typical mistakes in managing access
+
+### Testing the rules as an administrator
+
+Symptom: the policy seems to do nothing, or seems perfect. It happens because using the connection already open is convenient. The administrator does not have that role, so they see everything either way. The test has to be done by connecting as the restricted user, and it is worth keeping: a query that counts the visible countries for every accessible table, run after every change.
+
+### One user for the whole dashboard
+
+Symptom: everyone has their own login to the dashboard, and in the database all queries arrive from the user `dashboard`. It looks simpler to manage. The database, however, sees one user, and the row policy applies to that one. You need one user for each group that should see different rows, or the tool has to guarantee the filter, and then the protection lives there and not in ClickHouse.
+
+### Forgetting new tables
+
+A `GRANT SELECT ON negozio.*` also covers the tables that will be created tomorrow, with no policy. It saves time until someone creates a working copy with all the rows. For restricted roles it is better to list the tables one by one: a new table stays closed until someone decides to open it.
+
+## Check before handing over access
+
+1. An analyst has a policy on `orders`. You add a materialized view that writes to `orders_per_hour`. What must you do before giving them access to the new table?
+
+<details>
+<summary>Show answer</summary>
+
+Create a policy on `orders_per_hour` too, and check that the column used by the filter is still in the aggregate table. Then connect as the analyst and compare the totals of the two tables.
+
+</details>
+
+2. A user has two roles with permissive policies, one on `country = 'IT'` and one on `country = 'DE'`. Which rows do they see?
+
+<details>
+<summary>Show answer</summary>
+
+The Italian and the German ones. Permissive policies combine with OR, so each role adds rows. To narrow them you need a `RESTRICTIVE` policy.
+
+</details>
+
+3. After you remove the permission on the `email` column, a dashboard stops working even though it shows the email nowhere. Why?
+
+<details>
+<summary>Show answer</summary>
+
+Most likely it uses `SELECT *`, which asks for every column. Error 497 reports the missing permission. Fix it by listing the columns in the dashboard's query.
+
+</details>
+
+4. You set `max_memory_usage = 10 GB` in the profile and a user runs a 40 GB query. How did they do it?
+
+<details>
+<summary>Show answer</summary>
+
+They changed the setting in their own query or session. The value in the profile is only the starting one, unless it comes with `READONLY` or a maximum set with `MAX`.
+
+</details>

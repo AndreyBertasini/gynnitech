@@ -1,0 +1,218 @@
+---
+enSlug: "expensive-queries"
+translationReviewed: true
+title: "Finding expensive queries with system.query_log"
+description: >-
+  Find out which query really uses up your ClickHouse server: read system.query_log, group identical queries with normalized_query_hash, label dashboards and jobs with log_comment, choose the fix and measure again with the same numbers.
+module: "Module 12: Real-time analytics with ClickHouse"
+order: 12
+category: Technical
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Finding expensive queries with system.query_log - image of the Real-time analytics module on GinnyTech
+difficulty: advanced
+duration: 45 min
+prerequisites:
+  - real-time-analytics/clickhouse-ottimizzazione
+learningObjectives:
+  - Build a ranking of queries by total CPU from system.query_log and explain why it differs from the one by duration
+  - Group queries that differ only in their values with normalized_query_hash and recognize who runs them with log_comment
+  - Estimate the most you can gain from working on a query before touching it
+  - Compare before and after a change using rows read and CPU, as well as duration
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2027-01-02
+---
+
+The server is busy and someone suggests rewriting the monthly report, because it is the slowest query anyone remembers. The report takes 379 milliseconds. On the same day a customer card that takes 6.6 milliseconds is opened 400 times, and uses more than four times the report's CPU. Nobody complains about that one, because every time it opens it feels instant.
+
+> **Key idea:** the cost of a query is what it uses once multiplied by how many times it runs. People only remember the first factor. `system.query_log` records both.
+
+> **Exam objectives covered:** none, lesson on running ClickHouse in production
+
+## The query nobody reports
+
+The case is rebuilt on synthetic data: 5 million orders in a table sorted by date, ClickHouse 25.8, a single node. The code is in the [public lab](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/clickhouse-operations), and every figure on this page comes from that run.
+
+Three programs query the same table. The customer card adds up one person's orders. The monthly report counts distinct customers and email addresses by month and country. The export sorts everything by amount and takes the first 100,000 rows.
+
+The table is sorted by `creato_il`, the creation time, so finding one customer's orders means reading the whole customer column, every time. Five million integers are read quickly, and the query returns before the user notices. The work was done all the same.
+
+## Two rankings, two culprits
+
+Here are the same three programs, measured from the same log:
+
+| Program | Times | Average duration | Total rows read | Total CPU | Peak memory |
+|---|---|---|---|---|---|
+| Monthly report | 1 | 379 ms | 5 million | 1,399 ms | 356 MiB |
+| Export | 1 | 193 ms | 5 million | 707 ms | 380 MiB |
+| Customer card | 400 | 6.6 ms | 2 billion | 6,046 ms | 5 MiB |
+
+Sorted by duration, the customer card comes last. Sorted by total CPU, it comes first with 74% of the usage. Neither ranking is wrong: they answer different questions. The first says who keeps a person waiting, the second says who keeps the server busy. If the problem is "the page is slow" you need the first. If the problem is "the server is full" or "the bill is growing" you need the second.
+
+There is a third question too, about memory. The report and the export use seventy times the memory of the card. If the server rejects queries for lack of memory, they are the culprits, even though they run only once.
+
+It helps to choose the column before opening the log, based on the symptom. Otherwise you end up fixing the query you know best.
+
+## What the log records
+
+For every query the server writes one row to [system.query_log](https://clickhouse.com/docs/reference/system-tables/query_log) when it starts and one when it ends. Few columns are useful for an investigation:
+
+| Column | What it tells you |
+|---|---|
+| `type` | `QueryStart`, `QueryFinish`, or one of the two exceptions |
+| `query_duration_ms` | how long whoever ran it waited |
+| `read_rows`, `read_bytes` | how much data was read from the tables |
+| `memory_usage` | peak memory |
+| `ProfileEvents` | detailed counters, including CPU time |
+| `normalized_query_hash` | the same fingerprint for queries that differ only in their values |
+| `user`, `log_comment` | who ran it and with which label |
+| `exception_code` | the error code, when there is one |
+
+Two details prevent counting mistakes. The first is the double row: in the test the 400 cards produced 400 `QueryStart` rows and 400 `QueryFinish` rows. Without a filter on `type` the counts double. The second is the delay: the log is written in blocks, so right after a test it is worth running `SYSTEM FLUSH LOGS`, or the latest queries will be missing.
+
+Duration alone misleads in another way. On a busy server the same query takes longer because it waits, and the next morning it is fast again without anyone touching it. Rows read stay the same as long as the data is the same. That makes them the best measure for comparing two versions.
+
+## Grouping identical queries
+
+The customer card ran 400 different texts, because the customer number changed every time. Grouping by text gives 400 rows with one query each, all harmless. The `normalized_query_hash` column ignores values: to the log those 400 queries are a single shape.
+
+```sql
+-- The ten query shapes that used the most CPU in the last seven days.
+SELECT
+    any(log_comment) AS source,
+    count() AS times,
+    round(avg(query_duration_ms), 1) AS avg_ms,
+    sum(read_rows) AS rows_read,
+    round(sum(ProfileEvents['OSCPUVirtualTimeMicroseconds']) / 1000) AS cpu_ms,
+    round(100 * cpu_ms / sum(cpu_ms) OVER (), 1) AS cpu_share,
+    formatReadableSize(max(memory_usage)) AS memory,
+    substring(any(normalizeQuery(query)), 1, 120) AS shape
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND is_initial_query
+  AND event_time >= now() - INTERVAL 7 DAY
+GROUP BY normalized_query_hash
+ORDER BY cpu_ms DESC
+LIMIT 10;
+```
+
+The `cpu_share` column is the one that decides. It says how much of the usage each shape explains, and so the most you can gain by fixing it. `shape` shows the text with values replaced by a question mark, for example `WHERE id_cliente = ?`.
+
+The `is_initial_query` filter is needed when tables are spread over several nodes: one user query creates others on the single nodes, and without the filter you count them all. On a cluster there is one more thing to know: every node has its own log. To see everything, read `clusterAllReplicas('cluster_name', system.query_log)` instead of the plain table.
+
+## Naming whoever is asking
+
+The log says which user ran the query. If dashboards, nightly jobs and analysts share the same user, that information is useless. The [log_comment](https://clickhouse.com/docs/reference/settings/session-settings/log) setting solves the problem: it is free text that ends up in the log next to the query.
+
+```sql
+-- Every program signs its own queries with a stable label.
+SELECT count(), sum(importo)
+FROM negozio.ordini
+WHERE id_cliente = 1480
+SETTINGS log_comment = 'crm:customer-card';
+```
+
+The label should say which program it is and where in the program the query starts, and it should stay the same over time. Putting the date or the customer's name in it makes it useless for grouping, and brings personal data into a log that many people read. A format like `program:page` is enough.
+
+Almost every tool lets you pass settings together with the query, or in the URL if you use HTTP. It takes an hour of work, once, and from then on the ranking talks about dashboards and jobs instead of SQL texts to decipher.
+
+## From the culprit to the fix
+
+Before doing anything, calculate the maximum gain. In the example total CPU is 6,046 + 1,399 + 707 = 8,152 ms. The report accounts for 1,399 / 8,152 = 17%. If someone made it twice as fast, the server would save about 700 ms out of 8,152, or 8.6%. The customer card accounts for 6,046 / 8,152 = 74%. Even a mediocre fix there is worth more than a perfect one on the report.
+
+The card reads the whole table because the sort order does not help it. Changing `ORDER BY` would hurt the queries by date. A projection keeps a copy, sorted by customer, of just the two columns needed:
+
+```sql
+-- A copy sorted by customer, used automatically when it pays off.
+ALTER TABLE negozio.ordini
+    ADD PROJECTION per_cliente (SELECT id_cliente, importo ORDER BY id_cliente);
+
+-- The line above covers new data; this one builds the copy for data already there.
+ALTER TABLE negozio.ordini
+    MATERIALIZE PROJECTION per_cliente SETTINGS mutations_sync = 2;
+```
+
+Then repeat the same measurement, with the same workload and the same query on the log:
+
+| Customer card, opened 400 times | Before | After | Change |
+|---|---|---|---|
+| Rows read | 2,000,000,000 | 3,284,992 | 609 times fewer |
+| Total CPU | 6,046 ms | 1,437 ms | −76% |
+| Average duration | 6.6 ms | 3.0 ms | −55% |
+| Table size | 114.0 MiB | 133.6 MiB | +17% |
+
+The table teaches something that presentations usually hide. Rows read drop 609 times, duration only a little more than twice. Below 3 milliseconds the fixed costs remain: receiving the request, parsing the SQL, opening the files, replying. Had I promised "600 times faster", I would have lied with a true number.
+
+The gain that matters here is on CPU. The total for the three programs goes from 8,152 to 3,532 ms, 57% less, in exchange for 17% more disk and slightly slower inserts, because two columns of every new row have to be written twice.
+
+## Typical mistakes when reading the log
+
+### Looking only at queries over a threshold
+
+Symptom: the alert reports queries over 5 seconds, the list is almost empty and the server is still full. It seems reasonable because slow queries are the ones people talk about. The 6.6 ms card will never cross any threshold. A duration alert is right for whoever is waiting; next to it you need the ranking by total CPU, read once a week.
+
+### Forgetting failed queries
+
+A query stopped for memory does not appear among the `QueryFinish` rows, yet it worked until the moment of the error, and whoever ran it often tries again right away. In the test the report with a 50 MB limit stopped with code 241, `MEMORY_LIMIT_EXCEEDED`. Count errors separately:
+
+```sql
+-- Who gets errors, which ones and how often.
+SELECT user, errorCodeToName(exception_code) AS error, count() AS times
+FROM system.query_log
+WHERE type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')
+  AND event_time >= now() - INTERVAL 7 DAY
+GROUP BY user, error
+ORDER BY times DESC;
+```
+
+### Letting the log grow forever
+
+In the Docker image used for the test `system.query_log` has no expiry: it grows as long as there is disk. On a server with thousands of queries a minute it becomes one of the largest tables. One command limits it to thirty days: `ALTER TABLE system.query_log MODIFY TTL event_date + INTERVAL 30 DAY DELETE`. To make it stick, write it in the server configuration as well, because after some upgrades ClickHouse renames the table and creates a new one. Before shortening the expiry, ask whether someone also uses the log to know who read certain data.
+
+## Half an hour a week
+
+The log is useful if someone looks at it regularly. A short round is enough: the ranking by total CPU, the list of errors, the comparison with the week before. There are three questions. Is there a new shape in the top ten? Does a known shape use much more than before? Has an error appeared that was not there?
+
+The second question is the one that finds problems early. A query that reads the whole table gets more expensive every day, in proportion to the data, even if nobody changes the code. With 10% more rows every month, after a year it reads 1.1 to the twelfth power, about 3.1 times as much. Seeing it in the ranking in the third month costs half an hour. Finding out when the page no longer opens costs an evening.
+
+For every change, keep four numbers: rows read, CPU, duration, space, before and after. A change that moves neither rows read nor CPU got lucky, or found the server idle.
+
+## Check your own queries
+
+1. One query takes 4 seconds and runs once a day. Another takes 20 milliseconds and runs 50,000 times a day. Which keeps the server busier, if both use a single core?
+
+<details>
+<summary>Show answer</summary>
+
+The second. 50,000 × 20 ms = 1,000 seconds of work a day, against 4. The first is still a problem for the person waiting, and should be fixed if someone watches it live.
+
+</details>
+
+2. Your ranking shows 12,000 different shapes, each run only once. The grouping uses the `query` column. What went wrong?
+
+<details>
+<summary>Show answer</summary>
+
+The queries differ in their values, so every text is unique. Group by `normalized_query_hash`: queries with the same structure end up in the same row and the count per shape becomes readable again.
+
+</details>
+
+3. After a change the average duration drops from 800 to 500 ms, but rows read and CPU are identical. Did the change work?
+
+<details>
+<summary>Show answer</summary>
+
+There is no proof. The work is the same, so the second measurement was probably taken with an idler server. Repeat the two versions alternating them at the same time of day, and compare rows read and CPU.
+
+</details>
+
+4. One shape accounts for 9% of total CPU. A colleague estimates two weeks of work to make it ten times lighter. How much does it free up at most?
+
+<details>
+<summary>Show answer</summary>
+
+Ten times lighter means going from 9% to 0.9%, so it frees about 8% of the CPU. Before committing two weeks, look at the first row of the ranking: if it accounts for 60%, halving it frees 30%.
+
+</details>

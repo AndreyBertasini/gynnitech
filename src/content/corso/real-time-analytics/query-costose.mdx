@@ -1,0 +1,216 @@
+---
+title: "Trovare le query costose con system.query_log"
+description: >-
+  Scoprire quale query consuma davvero il server ClickHouse: leggere system.query_log, raggruppare le query uguali con normalized_query_hash, dare un nome a dashboard e job con log_comment, scegliere la cura e misurare di nuovo con gli stessi numeri.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 12
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Trovare le query costose con system.query_log - immagine del modulo Real-time analytics su GinnyTech
+difficulty: avanzato
+duration: 45 min
+prerequisites:
+  - real-time-analytics/clickhouse-ottimizzazione
+learningObjectives:
+  - Costruire da system.query_log una classifica delle query per CPU totale e spiegare perché differisce da quella per durata
+  - Raggruppare con normalized_query_hash le query che cambiano solo nei valori e riconoscere chi le lancia con log_comment
+  - Stimare quanto si guadagna al massimo intervenendo su una query, prima di toccarla
+  - Confrontare prima e dopo una modifica usando righe lette e CPU, oltre alla durata
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2027-01-02
+---
+
+Il server è carico e qualcuno propone di riscrivere il report mensile, perché è la query più lenta che si ricordi. Il report impiega 379 millisecondi. Nella stessa giornata una scheda cliente da 6,6 millisecondi viene aperta 400 volte, e consuma oltre quattro volte la CPU del report. Di quella nessuno si lamenta, perché a ogni apertura sembra istantanea.
+
+> **Idea chiave:** il costo di una query è quanto consuma una volta moltiplicato per quante volte gira. La memoria delle persone registra solo il primo fattore. `system.query_log` li registra tutti e due.
+
+> **Obiettivi d'esame coperti:** nessuno, lezione sulla gestione in produzione
+
+## La query che nessuno segnala
+
+Il caso è ricostruito su dati sintetici: 5 milioni di ordini in una tabella ordinata per data, ClickHouse 25.8, un solo nodo. Il codice è nel [laboratorio pubblico](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/clickhouse-operations), e ogni cifra di questa pagina viene da quella esecuzione.
+
+Tre programmi interrogano la stessa tabella. La scheda cliente somma gli ordini di una persona. Il report mensile conta clienti e indirizzi email distinti per mese e paese. L'esportazione ordina tutto per importo e prende le prime 100.000 righe.
+
+La tabella è ordinata per `creato_il`, quindi trovare gli ordini di un cliente significa leggere la colonna del cliente per intero, ogni volta. Cinque milioni di numeri interi si leggono in fretta, e la query torna prima che l'utente se ne accorga. Il lavoro però è stato fatto lo stesso.
+
+## Due classifiche, due colpevoli
+
+Ecco gli stessi tre programmi, misurati dallo stesso log:
+
+| Programma | Volte | Durata media | Righe lette in totale | CPU totale | Memoria di picco |
+|---|---|---|---|---|---|
+| Report mensile | 1 | 379 ms | 5 milioni | 1.399 ms | 356 MiB |
+| Esportazione | 1 | 193 ms | 5 milioni | 707 ms | 380 MiB |
+| Scheda cliente | 400 | 6,6 ms | 2 miliardi | 6.046 ms | 5 MiB |
+
+Ordinata per durata, la scheda cliente è ultima. Ordinata per CPU totale, è prima con il 74% del consumo. Nessuna delle due classifiche è sbagliata: rispondono a domande diverse. La prima dice chi fa aspettare una persona, la seconda dice chi occupa il server. Se il problema è «la pagina è lenta» serve la prima. Se il problema è «il server è pieno» o «la fattura cresce» serve la seconda.
+
+C'è anche una terza domanda, sulla memoria. Report ed esportazione usano settanta volte la memoria della scheda. Se il server rifiuta query per mancanza di memoria, i colpevoli sono loro, anche se girano una volta sola.
+
+Conviene scegliere la colonna prima di aprire il log, in base al sintomo. Altrimenti si finisce per sistemare la query che si conosce meglio.
+
+## Che cosa registra il log
+
+Per ogni query il server scrive in [system.query_log](https://clickhouse.com/docs/reference/system-tables/query_log) una riga quando parte e una quando finisce. Le colonne utili per un'indagine sono poche:
+
+| Colonna | Che cosa dice |
+|---|---|
+| `type` | `QueryStart`, `QueryFinish`, oppure una delle due eccezioni |
+| `query_duration_ms` | quanto ha aspettato chi l'ha lanciata |
+| `read_rows`, `read_bytes` | quanti dati sono stati letti dalle tabelle |
+| `memory_usage` | il picco di memoria |
+| `ProfileEvents` | contatori dettagliati, fra cui il tempo di CPU |
+| `normalized_query_hash` | la stessa impronta per query che cambiano solo nei valori |
+| `user`, `log_comment` | chi l'ha lanciata e con quale etichetta |
+| `exception_code` | il codice dell'errore, quando c'è |
+
+Due dettagli evitano errori di conto. Il primo è la doppia riga: nella prova le 400 schede hanno prodotto 400 righe `QueryStart` e 400 righe `QueryFinish`. Senza filtro su `type` i conteggi raddoppiano. Il secondo è il ritardo: il log viene scritto a blocchi, quindi subito dopo un test conviene eseguire `SYSTEM FLUSH LOGS`, altrimenti le ultime query mancano.
+
+La durata da sola inganna in un altro modo. Su un server occupato la stessa query dura di più perché aspetta, e il mattino dopo torna veloce senza che nessuno abbia toccato niente. Le righe lette, a parità di dati, restano uguali. Per questo sono la misura migliore per confrontare due versioni.
+
+## Raggruppare le query uguali
+
+La scheda cliente ha lanciato 400 testi diversi, perché ogni volta cambiava il numero del cliente. Raggruppando per testo si ottengono 400 righe da una query ciascuna, tutte innocue. La colonna `normalized_query_hash` ignora i valori: per il log quelle 400 query sono una forma sola.
+
+```sql
+-- Le dieci forme di query che hanno consumato più CPU negli ultimi sette giorni.
+SELECT
+    any(log_comment) AS origine,
+    count() AS volte,
+    round(avg(query_duration_ms), 1) AS ms_medi,
+    sum(read_rows) AS righe_lette,
+    round(sum(ProfileEvents['OSCPUVirtualTimeMicroseconds']) / 1000) AS cpu_ms,
+    round(100 * cpu_ms / sum(cpu_ms) OVER (), 1) AS quota_cpu,
+    formatReadableSize(max(memory_usage)) AS memoria,
+    substring(any(normalizeQuery(query)), 1, 120) AS forma
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND is_initial_query
+  AND event_time >= now() - INTERVAL 7 DAY
+GROUP BY normalized_query_hash
+ORDER BY cpu_ms DESC
+LIMIT 10;
+```
+
+La colonna `quota_cpu` è quella che decide. Dice quale parte del consumo spiega ogni forma, e quindi quanto si può guadagnare al massimo sistemandola. `forma` mostra il testo con i valori sostituiti da un punto interrogativo, per esempio `WHERE id_cliente = ?`.
+
+Il filtro `is_initial_query` serve quando le tabelle sono distribuite su più nodi: una query dell'utente ne genera altre sui singoli nodi, e senza filtro si contano tutte. Su un cluster c'è anche un'altra cosa da sapere: ogni nodo ha il proprio log. Per vedere tutto si legge `clusterAllReplicas('nome_cluster', system.query_log)` al posto della tabella semplice.
+
+## Dare un nome a chi interroga
+
+Il log dice quale utente ha lanciato la query. Se dashboard, job notturni e analisti usano lo stesso utente, l'informazione non serve a niente. L'impostazione [log_comment](https://clickhouse.com/docs/reference/settings/session-settings/log) risolve il problema: è un testo libero che finisce nel log accanto alla query.
+
+```sql
+-- Ogni programma firma le proprie query con un'etichetta stabile.
+SELECT count(), sum(importo)
+FROM negozio.ordini
+WHERE id_cliente = 1480
+SETTINGS log_comment = 'crm:scheda-cliente';
+```
+
+L'etichetta deve dire il programma e il punto da cui parte, e deve restare uguale nel tempo. Mettere dentro la data o il nome del cliente la rende inutile per raggruppare, e porta dati personali in un log che leggono in molti. Un formato come `programma:pagina` basta.
+
+Quasi tutti gli strumenti permettono di passare impostazioni insieme alla query, o nell'URL se si usa HTTP. Serve un'ora di lavoro una volta sola, e da quel momento la classifica parla di dashboard e di job invece che di testi SQL da decifrare.
+
+## Dal colpevole alla cura
+
+Prima di intervenire conviene calcolare il guadagno massimo. Nell'esempio la CPU totale è 6.046 + 1.399 + 707 = 8.152 ms. Il report pesa 1.399 / 8.152 = 17%. Se qualcuno lo rendesse due volte più veloce, il server risparmierebbe circa 700 ms su 8.152, cioè l'8,6%. La scheda cliente pesa 6.046 / 8.152 = 74%. Anche una cura mediocre lì vale più di una cura perfetta sul report.
+
+La scheda legge tutta la tabella perché l'ordine non l'aiuta. Cambiare `ORDER BY` danneggerebbe le query per data. Una proiezione tiene una copia ordinata per cliente delle sole due colonne che servono:
+
+```sql
+-- Una copia ordinata per cliente, usata da sola quando conviene.
+ALTER TABLE negozio.ordini
+    ADD PROJECTION per_cliente (SELECT id_cliente, importo ORDER BY id_cliente);
+
+-- La riga sopra vale per i dati nuovi; questa costruisce la copia per quelli già presenti.
+ALTER TABLE negozio.ordini
+    MATERIALIZE PROJECTION per_cliente SETTINGS mutations_sync = 2;
+```
+
+Poi si rifà la stessa misura, con lo stesso carico e la stessa query sul log:
+
+| Scheda cliente, 400 aperture | Prima | Dopo | Variazione |
+|---|---|---|---|
+| Righe lette | 2.000.000.000 | 3.284.992 | 609 volte meno |
+| CPU totale | 6.046 ms | 1.437 ms | −76% |
+| Durata media | 6,6 ms | 3,0 ms | −55% |
+| Spazio della tabella | 114,0 MiB | 133,6 MiB | +17% |
+
+La tabella insegna una cosa che le presentazioni di solito nascondono. Le righe lette calano di 609 volte, la durata solo di poco più di due. Sotto i 3 millisecondi restano i costi fissi: ricevere la richiesta, interpretare il SQL, aprire i file, rispondere. Se avessi promesso «600 volte più veloce» avrei mentito con un numero vero.
+
+Il beneficio che conta qui è sulla CPU. Il totale dei tre programmi passa da 8.152 a 3.532 ms, il 57% in meno, in cambio di un 17% di disco in più e di inserimenti un po' più lenti, perché due colonne di ogni riga nuova vanno scritte due volte.
+
+## Errori tipici nella lettura del log
+
+### Guardare solo le query oltre una soglia
+
+Sintomo: l'avviso segnala le query sopra i 5 secondi, la lista è quasi vuota e il server resta pieno. Sembra ragionevole perché le query lente sono quelle di cui la gente parla. La scheda da 6,6 ms non supererà mai nessuna soglia. L'avviso sulla durata va bene per chi aspetta; accanto serve la classifica per CPU totale, letta una volta alla settimana.
+
+### Dimenticare le query fallite
+
+Una query interrotta per memoria non compare fra le `QueryFinish`, eppure ha lavorato fino al momento dell'errore, e spesso chi l'ha lanciata riprova subito. Nella prova il report con un limite di 50 MB si è fermato con il codice 241, `MEMORY_LIMIT_EXCEEDED`. Gli errori si contano a parte:
+
+```sql
+-- Chi riceve errori, quali e quante volte.
+SELECT user, errorCodeToName(exception_code) AS errore, count() AS volte
+FROM system.query_log
+WHERE type IN ('ExceptionBeforeStart', 'ExceptionWhileProcessing')
+  AND event_time >= now() - INTERVAL 7 DAY
+GROUP BY user, errore
+ORDER BY volte DESC;
+```
+
+### Lasciare crescere il log per sempre
+
+Nell'immagine Docker usata per la prova `system.query_log` non ha una scadenza: cresce finché c'è disco. Su un server con migliaia di query al minuto diventa una delle tabelle più grandi. Un comando la limita a trenta giorni: `ALTER TABLE system.query_log MODIFY TTL event_date + INTERVAL 30 DAY DELETE`. Per renderlo stabile conviene scriverlo anche nella configurazione del server, perché dopo certi aggiornamenti ClickHouse rinomina la tabella e ne crea una nuova. Prima di accorciare la scadenza, chiediti se qualcuno usa il log anche per sapere chi ha letto certi dati.
+
+## Un controllo di mezz'ora alla settimana
+
+Il log serve se qualcuno lo guarda con regolarità. Un giro breve basta: la classifica per CPU totale, la lista degli errori, il confronto con la settimana prima. Le domande sono tre. C'è una forma nuova nelle prime dieci? Una forma nota consuma molto più di prima? È comparso un errore che prima non c'era?
+
+La seconda domanda è quella che scopre i problemi presto. Una query che legge tutta la tabella diventa più cara ogni giorno, in proporzione ai dati, anche se nessuno cambia il codice. Con il 10% di righe in più ogni mese, dopo un anno legge 1,1 elevato alla dodicesima, cioè circa 3,1 volte tanto. Vederlo nella classifica al terzo mese costa mezz'ora. Scoprirlo quando la pagina non si apre costa una serata.
+
+Per ogni intervento conviene tenere quattro numeri: righe lette, CPU, durata, spazio, prima e dopo. Una modifica che non sposta le righe lette o la CPU ha avuto fortuna, oppure ha trovato il server libero.
+
+## Controllo sulle tue query
+
+1. Una query dura 4 secondi e gira una volta al giorno. Un'altra dura 20 millisecondi e gira 50.000 volte al giorno. Quale occupa di più il server, se entrambe usano un solo core?
+
+<details>
+<summary>Mostra risposta</summary>
+
+La seconda. 50.000 × 20 ms = 1.000 secondi di lavoro al giorno, contro 4. La prima resta un problema per la persona che aspetta, e va trattata se qualcuno la guarda in diretta.
+
+</details>
+
+2. La tua classifica mostra 12.000 forme diverse, ciascuna eseguita una volta sola. Il raggruppamento usa la colonna `query`. Che cosa è andato storto?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Le query cambiano nei valori, quindi ogni testo è unico. Raggruppa per `normalized_query_hash`: le query con la stessa struttura finiscono nella stessa riga e il conto per forma torna leggibile.
+
+</details>
+
+3. Dopo una modifica la durata media scende da 800 a 500 ms, ma righe lette e CPU sono identiche. La modifica ha funzionato?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Non c'è prova. Il lavoro è lo stesso, quindi è probabile che la seconda misura sia stata presa con il server più libero. Ripeti le due versioni alternandole nello stesso momento, e confronta righe lette e CPU.
+
+</details>
+
+4. Una forma pesa il 9% della CPU totale. Un collega stima due settimane di lavoro per renderla dieci volte più leggera. Quanto si libera al massimo?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Dieci volte più leggera significa passare dal 9% allo 0,9%, quindi si libera circa l'8% della CPU. Prima di impegnare due settimane guarda la prima riga della classifica: se pesa il 60%, dimezzarla libera il 30%.
+
+</details>

@@ -1,0 +1,198 @@
+---
+enSlug: "backup-and-restore"
+translationReviewed: true
+title: "Backup and restore: proving that it really works"
+description: >-
+  Copy and restore a ClickHouse database: full and incremental BACKUP, restoring next to the original with RESTORE … AS, comparing count, sum and fingerprint, what the copy leaves out and why the BACKUP_CREATED status is not enough.
+module: "Module 12: Real-time analytics with ClickHouse"
+order: 14
+category: Technical
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Backup and restore: proving that it really works - image of the Real-time analytics module on GinnyTech
+difficulty: advanced
+duration: 45 min
+prerequisites:
+  - real-time-analytics/delete-e-update
+learningObjectives:
+  - Tell which failures replication, UNDROP and backup protect you from
+  - Run a full and an incremental backup and calculate the space taken by a week of copies
+  - Restore a database next to the original and prove with three numbers that the copy is identical
+  - List what a database backup does not contain and predict the data lost between one copy and the next
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2027-01-02
+---
+
+Last night's backup looks successful: the status says `BACKUP_CREATED`. This morning someone empties the orders table thinking they are on the test database. You start the restore, and the server replies that the backup cannot be found. Last night's copy was incremental, and the full copy it depends on had been moved the week before to free up space.
+
+> **Key idea:** a backup is a promise, the restore is the proof. Until you have put the data back somewhere else and compared the numbers, all you know is that a command ended without errors.
+
+> **Exam objectives covered:** none, lesson on running ClickHouse in production
+
+## The backup that said it had succeeded
+
+The case is rebuilt with synthetic data: 5 million orders on a test server, ClickHouse 25.8. The scripts are in the [public lab](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/clickhouse-operations), including the one that moves the full copy to cause the error.
+
+The `BACKUP_CREATED` status was true. It describes the moment the copy was written, and at that moment everything was fine. Nobody updates it when something around it changes: a folder moved, a clean-up rule, an expired access key. In the test the restore stopped with code 599, `BACKUP_NOT_FOUND`, while the `system.backups` table kept reporting that copy as successful.
+
+## Three protections for different failures
+
+You often hear "we have replication, we're covered". Replication copies every change to the other nodes, including mistaken deletions, and does so within moments.
+
+| Failure | Replication | `UNDROP TABLE` | Backup |
+|---|---|---|---|
+| A disk or a server breaks | yes | no | yes, but slower |
+| `DROP TABLE` by mistake | no, if the command goes to the whole cluster | yes, within a few minutes | yes |
+| `TRUNCATE` or `DELETE` by mistake | no, it spreads | no | yes |
+| Wrong data loaded yesterday | no | no | yes, if the copy is older |
+| The whole data centre is lost | depends on where the nodes are | no | yes, if the copy is elsewhere |
+
+`UNDROP TABLE` is little known and solves the most frequent case. After a `DROP` the files stay on disk for a while: 480 seconds in the default configuration, which is eight minutes. Within that window one command brings the table back, and in the test all the rows returned. Learn it beforehand, because eight minutes go by quickly while you look for the syntax.
+
+With `TRUNCATE` it does nothing: the table still exists, it is just empty. What's left there is the backup.
+
+## Full copy and incremental copy
+
+The [BACKUP](https://clickhouse.com/docs/concepts/features/backup-restore/overview) command copies whole tables or databases to a destination: a local file, a configured disk, an S3 bucket.
+
+```sql
+-- On Sunday: a full copy.
+BACKUP DATABASE negozio TO File('full_2027_01_03');
+
+-- On the other days: only the parts the full copy does not contain.
+BACKUP DATABASE negozio TO File('incremental_2027_01_04')
+SETTINGS base_backup = File('full_2027_01_03');
+```
+
+It works well with ClickHouse because parts on disk never change: either a part is already in the full copy, or it is new. In the test the table takes 114.0 MiB. After the full copy I added 50,000 rows, 1% more, and the incremental copy wrote 1.2 MiB.
+
+The sum for a week is quick. Seven full copies: 7 × 114 = 798 MiB. One full copy and six incremental ones, each calculated against Sunday and so larger every day: 114 + 1.2 × (1 + 2 + 3 + 4 + 5 + 6) = 114 + 25.2 = 139.2 MiB. You save about 83%.
+
+That calculation holds if the old parts stay still. When a merge joins existing parts, to the backup the resulting part is new and has to be copied in full, even if the rows are the same. On a table that merges a lot, incremental copies weigh more than the new rows suggest.
+
+On large tables a copy takes hours. If you add `ASYNC` at the end of the command, the server replies at once and carries on alone. From then on, the only place to find out how it went is `system.backups`:
+
+```sql
+-- Status, size and any error of the latest copies.
+SELECT name, status, start_time,
+       formatReadableSize(total_size) AS contents,
+       formatReadableSize(compressed_size) AS written
+FROM system.backups
+ORDER BY start_time DESC
+LIMIT 10;
+```
+
+The difference between `contents` and `written` shows whether the copy really was incremental. A job that runs `BACKUP … ASYNC` and never comes back to read this table always reports success, even when the copy fails a minute later.
+
+The saving has a price: every incremental copy lives only as long as its base. The two must be kept and deleted together, and the clean-up rule has to know it.
+
+## The disaster and the numbers that don't match
+
+At ten o'clock someone runs `TRUNCATE TABLE negozio.ordini`. The table now has 0 rows. The daily revenue table, filled by a materialized view, still reports 5,100,000 orders: the view reacts to inserts, not to deletions.
+
+This detail changes the diagnosis. The dashboard reads daily revenue and looks healthy, so the alarm may come hours later, from whoever opens the detail. And when you restore you have to decide what to do with both tables, or you will add up rows that were already counted.
+
+The first move is to stop the loads. Every new row that enters the empty table makes it harder to put things right. The second is to write down the exact time, because you will need it to work out which data is missing between the last copy and the incident.
+
+## Restore next to it, then compare
+
+The temptation is to restore over the original. It is better to create a database alongside:
+
+```sql
+-- The test database comes from the copy, without touching the original.
+RESTORE DATABASE negozio AS prova FROM File('incremental_2027_01_04');
+
+-- Three numbers to compare with those taken when the copy was made.
+SELECT
+    count() AS row_count,
+    sum(importo) AS total,
+    sum(cityHash64(id_ordine, id_cliente, paese, email, importo, creato_il)) AS fingerprint
+FROM prova.ordini;
+```
+
+The count finds missing rows. The sum finds changed amounts. The fingerprint turns each row into a number and adds them up: if even one character of an email changes, the result is different. The three numbers must be calculated when the copy is made and kept with it. In the test 5,050,000 rows came back, with the same three values recorded at backup time.
+
+Restoring alongside has two more advantages. You can take only what you need, for example one day, with an `INSERT … SELECT`. And if the copy is damaged, the original is still as it was.
+
+If you try to restore over a table that already holds data, ClickHouse refuses with code 608. The `allow_non_empty_tables` option allows it, but the rows of the copy are added to those already there. Use it only when that is exactly what you want.
+
+The materialized view needs checking too. In the test, with version 25.8, restoring with `AS prova` corrected the destination by itself: after inserting 1,000 rows into `prova.ordini`, 1,000 arrived in `prova.ricavi_giorno` and none in the production table. That is what you hope for, and it is worth checking on your own version before inserting anything into the test database.
+
+## What the copy leaves out
+
+`BACKUP DATABASE` copies a database. Users, roles, policies and quotas are in no database, so they are not there. In the test, asking that copy for the roles returned code 605: table not present in the backup. After a serious incident you would have the data and nobody able to read it or, worse, everyone connected as administrator "just for today".
+
+```sql
+-- Access rights are copied separately.
+BACKUP TABLE system.users, TABLE system.roles, TABLE system.row_policies,
+       TABLE system.quotas, TABLE system.settings_profiles
+TO File('access_2027_01_04');
+```
+
+I deleted a role and took it back from this copy, and it worked. The file contains the user definitions, including the hashed passwords, so protect it like the database.
+
+Also left out are the server configuration, the credentials of dictionaries that read from other sources, and everything that lives in the programs around it: loading jobs, Kafka connectors, dashboards. A written list of these pieces, with the place where each one is, is worth as much as a copy.
+
+## Typical mistakes with copies
+
+### The copy on the same disk
+
+Symptom: the backup finishes in an instant and uses no network. In the test it took 31 milliseconds for 114 MiB, precisely because it was on the same disk. It looks efficient. If that disk breaks, though, you lose the data and the copy together. In production the destination must be elsewhere, usually an [S3 bucket](https://clickhouse.com/docs/concepts/features/backup-restore/s3-endpoint) with credentials different from the server's.
+
+### The clean-up that doesn't know the dependencies
+
+Symptom: a rule deletes files older than seven days, and from Monday all the incremental copies are unusable. Each rule is correct taken alone. The base must be kept as long as the last copy that depends on it exists, so by cycle and not by file age.
+
+### The restore nobody has tried
+
+Symptom: none, until you need it. One test a month, automatic, on a small server: restore, calculate the three numbers, compare, delete. If one month the test does not run, an alert must arrive. The silence of a check that is switched off looks too much like the silence of one that passed.
+
+## How much you can lose and how long you can wait
+
+Two questions decide how often to copy, and they belong to whoever uses the data, not to whoever runs the server. How many hours of data can you lose? How many hours can you stay down?
+
+In the test 50,000 rows had arrived between the last copy and the incident, and those are lost. With one copy a day and 50,000 orders a day, the average loss is half a day, 25,000 orders, and the worst is a whole day. With a copy every hour the worst drops to 50,000 / 24 = about 2,083 orders.
+
+Before increasing the copies, look at where the data comes from. If events stay in Kafka for seven days, or the orders still exist in the operational database, the lost rows can be loaded again. In that case one copy a day may be enough, as long as someone has tried the reload too. If ClickHouse is the only place where that data exists, the copy is all you have.
+
+Restore time is measured, not guessed. A 2 TB copy travelling at 200 MB per second takes 2,000,000 / 200 = 10,000 seconds, almost three hours, before any checks. If the company expects half an hour, the time to find out is during a test.
+
+## A restore test on your own database
+
+1. You have three replicas and no backup. A faulty job runs `DELETE FROM orders WHERE 1`. What do you recover from the replicas?
+
+<details>
+<summary>Show answer</summary>
+
+Nothing. The deletion reaches every replica like any other change. Replication protects you from a broken machine, not from a wrong command.
+
+</details>
+
+2. Someone ran `DROP TABLE orders` three minutes ago. What is the first thing to try?
+
+<details>
+<summary>Show answer</summary>
+
+`UNDROP TABLE orders`. With the default configuration the files stay on disk for 480 seconds, so there is still time. Only if it fails do you move on to the backup.
+
+</details>
+
+3. After a restore the number of rows matches, the sum of amounts matches and the fingerprint does not. What does it mean?
+
+<details>
+<summary>Show answer</summary>
+
+The content of some row is different in a column the sum does not look at, for example an email or a country. Or the fingerprint was calculated on different columns, or at a different time from the copy. Compare fingerprints by day to find where it changes.
+
+</details>
+
+4. The full copy is from the 1st of the month, the incremental ones are daily and all refer to it. A rule deletes files after 14 days. From when are you no longer protected?
+
+<details>
+<summary>Show answer</summary>
+
+From the day the full copy is deleted, around the 15th. From then on no incremental copy can be restored, even though each one's status stays `BACKUP_CREATED`. You need a new full copy before deleting the old one.
+
+</details>
