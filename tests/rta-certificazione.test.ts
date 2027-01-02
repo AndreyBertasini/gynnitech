@@ -7,8 +7,8 @@ import { describe, expect, test } from "vitest";
 
 const radice = path.resolve("src/content/corso/real-time-analytics");
 
-/** Slug già consegnati (riscritti o nuovi). */
-const RISCRITTE: string[] = ["streaming", "clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "dashboards", "anomaly-detection", "cheat-sheet", "caso-studio"];
+/** Slug già consegnati (riscritti o nuovi). Le tre lezioni di gestione non coprono obiettivi d'esame. */
+const RISCRITTE: string[] = ["streaming", "clickhouse-fondamenti", "caricare-dati-file-s3", "clickhouse-ottimizzazione", "funzioni-e-aggregazioni", "dizionari", "materialized-views", "cdc-pattern", "delete-e-update", "dashboards", "anomaly-detection", "query-costose", "permessi-e-row-policy", "backup-e-ripristino", "cheat-sheet", "caso-studio"];
 
 /** Da slug ai nomi d'obiettivo d'esame, alla lettera, di cui la lezione è responsabile. */
 const OBIETTIVI: Record<string, string[]> = {
@@ -172,6 +172,9 @@ describe("rta-certificazione: chiusura del modulo", () => {
         "delete-e-update",
         "dashboards",
         "anomaly-detection",
+        "query-costose",
+        "permessi-e-row-policy",
+        "backup-e-ripristino",
         "cheat-sheet",
         "caso-studio",
     ];
@@ -180,7 +183,7 @@ describe("rta-certificazione: chiusura del modulo", () => {
         expect(Object.values(OBIETTIVI).flat().sort()).toEqual([...TUTTI_GLI_OBIETTIVI].sort());
     });
 
-    test("tutte e 13 le lezioni consegnate", () => {
+    test("tutte e 16 le lezioni consegnate", () => {
         expect(RISCRITTE).toEqual(ORDINE_FINALE);
         const suDisco = readdirSync(radice)
             .filter((f) => f.endsWith(".mdx"))
@@ -188,7 +191,7 @@ describe("rta-certificazione: chiusura del modulo", () => {
         expect(suDisco.sort()).toEqual([...ORDINE_FINALE].sort());
     });
 
-    test("order da 1 a 13 nell'ordine finale", () => {
+    test("order da 1 a 16 nell'ordine finale", () => {
         const ordini = ORDINE_FINALE.map((slug) => Number(leggi(slug).match(/^order: (\d+)$/m)?.[1]));
         expect(ordini).toEqual(ORDINE_FINALE.map((_, i) => i + 1));
     });

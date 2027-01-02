@@ -12,6 +12,7 @@
 | 05: domande validate da una persona diversa | da fare |
 | 05: errori inseriti e tre controlli a basso costo | misurati (`mutations.json`, `plausibility.json`), articolo IT ed EN |
 | PostgreSQL, GA4, dbt, audit, costi dei warehouse | misurati o calcolati, articoli e pagine IT ed EN |
+| Gestione di ClickHouse: log delle query, permessi, backup | misurati, tre lezioni IT ed EN |
 | 01-04, 07-10 | non iniziati |
 
 ## Stima di costo per 05 (non misurata)

@@ -576,8 +576,8 @@ async function validateCollection(collection: "blog" | "corso"): Promise<Validat
         if (COURSE_TRACKS.length !== 3) {
             result.errors.push(buildMessage(path.join(process.cwd(), "src/data/course-program.ts"), "course-program", "expected exactly 3 final tracks"));
         }
-        if (expectedCoreLessonCount !== 262) {
-            result.errors.push(buildMessage(path.join(process.cwd(), "src/data/course-program.ts"), "course-program", `expected V2 blueprint to define 262 core lessons (received: ${expectedCoreLessonCount})`));
+        if (expectedCoreLessonCount !== 265) {
+            result.errors.push(buildMessage(path.join(process.cwd(), "src/data/course-program.ts"), "course-program", `expected V2 blueprint to define 265 core lessons (received: ${expectedCoreLessonCount})`));
         }
         if (totalCoreLessons !== expectedCoreLessonCount) {
             pushEditorialIssue(result, path.join(process.cwd(), "src/content/corso"), "core-lessons", `expected ${expectedCoreLessonCount} ordered core lessons, found ${totalCoreLessons}`);

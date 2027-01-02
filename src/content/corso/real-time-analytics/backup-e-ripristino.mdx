@@ -1,0 +1,196 @@
+---
+title: "Backup e ripristino: provare che funziona davvero"
+description: >-
+  Copiare e ripristinare un database ClickHouse: BACKUP completo e incrementale, ripristino accanto all'originale con RESTORE … AS, confronto con conteggio, somma e impronta, che cosa resta fuori dalla copia e perché lo stato BACKUP_CREATED non basta.
+module: "Modulo 12: Real-time analytics con ClickHouse"
+order: 14
+category: Tecnico
+headerImage: /course-module-images/real-time-analytics.webp
+headerImageAlt: >-
+  Backup e ripristino: provare che funziona davvero - immagine del modulo Real-time analytics su GinnyTech
+difficulty: avanzato
+duration: 45 min
+prerequisites:
+  - real-time-analytics/delete-e-update
+learningObjectives:
+  - Distinguere da quali guasti proteggono replica, UNDROP e backup
+  - Eseguire un backup completo e uno incrementale e calcolare lo spazio di una settimana di copie
+  - Ripristinare un database accanto all'originale e dimostrare con tre numeri che la copia è identica
+  - Elencare che cosa un backup del database non contiene e prevedere la perdita di dati fra una copia e l'altra
+binario: "ml-tabellare"
+formato: "didattica-v2"
+draft: false
+dateModified: 2027-01-02
+---
+
+Il backup di stanotte risulta riuscito: lo stato dice `BACKUP_CREATED`. Stamattina qualcuno svuota la tabella degli ordini credendo di essere sul database di prova. Si lancia il ripristino, e il server risponde che il backup non si trova. La copia di stanotte era incrementale, e la copia completa da cui dipende era stata spostata la settimana prima per liberare spazio.
+
+> **Idea chiave:** un backup è una promessa, il ripristino è la prova. Finché non hai rimesso in piedi i dati da un'altra parte e confrontato i numeri, sai soltanto che un comando è terminato senza errori.
+
+> **Obiettivi d'esame coperti:** nessuno, lezione sulla gestione in produzione
+
+## Il backup che diceva di essere riuscito
+
+Il caso è ricostruito con dati sintetici: 5 milioni di ordini su un server di prova, ClickHouse 25.8. Gli script sono nel [laboratorio pubblico](https://github.com/AndreyBertasini/gynnitech/tree/main/lab/clickhouse-operations), compreso quello che sposta la copia completa per provocare l'errore.
+
+Lo stato `BACKUP_CREATED` era vero. Descrive il momento in cui la copia è stata scritta, e in quel momento era tutto a posto. Nessuno lo aggiorna quando cambia qualcosa intorno: una cartella spostata, una regola di pulizia, una chiave di accesso scaduta. Nella prova il ripristino si è fermato con il codice 599, `BACKUP_NOT_FOUND`, mentre la tabella `system.backups` continuava a dichiarare riuscita quella copia.
+
+## Tre protezioni per tre guasti
+
+Spesso si sente dire «abbiamo la replica, siamo coperti». La replica copia ogni modifica sugli altri nodi, comprese le cancellazioni sbagliate, e lo fa in pochi istanti.
+
+| Guasto | Replica | `UNDROP TABLE` | Backup |
+|---|---|---|---|
+| Si rompe un disco o un server | sì | no | sì, con più tempo |
+| `DROP TABLE` per errore | no, se il comando va a tutto il cluster | sì, entro pochi minuti | sì |
+| `TRUNCATE` o `DELETE` per errore | no, si propaga | no | sì |
+| Dati sbagliati caricati ieri | no | no | sì, se la copia è precedente |
+| Si perde l'intero data center | dipende da dove sono i nodi | no | sì, se la copia sta altrove |
+
+`UNDROP TABLE` è poco conosciuto e risolve il caso più frequente. Dopo un `DROP` i file restano sul disco per un po': 480 secondi nella configurazione predefinita, cioè otto minuti. In quella finestra un comando riporta la tabella, e nella prova sono tornate tutte le righe. Conviene impararlo prima, perché otto minuti passano in fretta mentre si cerca la sintassi.
+
+Con `TRUNCATE` non serve a niente: la tabella esiste ancora, è solo vuota. Lì resta il backup.
+
+## Copia completa e copia incrementale
+
+Il comando [BACKUP](https://clickhouse.com/docs/concepts/features/backup-restore/overview) copia tabelle o database interi verso una destinazione: un file locale, un disco configurato, uno spazio S3.
+
+```sql
+-- La domenica: copia completa.
+BACKUP DATABASE negozio TO File('completo_2027_01_03');
+
+-- Gli altri giorni: solo le parti che la copia completa non contiene.
+BACKUP DATABASE negozio TO File('incrementale_2027_01_04')
+SETTINGS base_backup = File('completo_2027_01_03');
+```
+
+Funziona bene con ClickHouse perché le parti sul disco non si modificano mai: o una parte c'è già nella copia completa, o è nuova. Nella prova la tabella occupa 114,0 MiB. Dopo la copia completa ho aggiunto 50.000 righe, l'1% in più, e la copia incrementale ha scritto 1,2 MiB.
+
+Il conto di una settimana è presto fatto. Sette copie complete: 7 × 114 = 798 MiB. Una completa e sei incrementali, ognuna calcolata rispetto alla domenica, quindi via via più grandi: 114 + 1,2 × (1 + 2 + 3 + 4 + 5 + 6) = 114 + 25,2 = 139,2 MiB. Si risparmia circa l'83%.
+
+Quel calcolo vale se le parti vecchie restano ferme. Quando un merge unisce parti esistenti, per il backup la parte risultante è nuova e va copiata tutta, anche se le righe sono le stesse. Su una tabella che fonde molto, le copie incrementali pesano più di quanto suggeriscano le righe nuove.
+
+Su tabelle grandi la copia dura ore. Aggiungendo `ASYNC` in fondo al comando, il server risponde subito e lavora da solo. Da quel momento l'unico posto dove sapere com'è andata è `system.backups`:
+
+```sql
+-- Stato, dimensione ed eventuale errore delle ultime copie.
+SELECT name, status, start_time,
+       formatReadableSize(total_size) AS contenuto,
+       formatReadableSize(compressed_size) AS scritto
+FROM system.backups
+ORDER BY start_time DESC
+LIMIT 10;
+```
+
+La differenza fra `contenuto` e `scritto` fa vedere se la copia era davvero incrementale. Un job che lancia `BACKUP … ASYNC` e non torna a leggere questa tabella segnala sempre successo, anche quando la copia fallisce dopo un minuto.
+
+Il risparmio ha un prezzo: ogni copia incrementale vive solo finché vive la sua base. Le due vanno conservate e cancellate insieme, e la regola di pulizia deve saperlo.
+
+## Il disastro e i numeri che non tornano
+
+Alle dieci qualcuno esegue `TRUNCATE TABLE negozio.ordini`. La tabella ora ha 0 righe. La tabella dei ricavi giornalieri, riempita da una vista materializzata, dichiara ancora 5.100.000 ordini: la vista reagisce agli inserimenti, non alle cancellazioni.
+
+È un dettaglio che cambia la diagnosi. La dashboard legge i ricavi giornalieri e sembra sana, quindi l'allarme può arrivare ore dopo, da chi apre il dettaglio. E quando si ripristina bisogna decidere che cosa fare di entrambe le tabelle, altrimenti si sommano righe già contate.
+
+La prima mossa è fermare i caricamenti. Ogni riga nuova che entra nella tabella vuota rende più difficile rimettere le cose a posto. La seconda è annotare l'ora esatta, perché servirà per capire quali dati mancano fra l'ultima copia e l'incidente.
+
+## Ripristinare accanto, poi confrontare
+
+La tentazione è ripristinare sopra l'originale. Meglio creare un database a fianco:
+
+```sql
+-- Il database di prova nasce dalla copia, senza toccare l'originale.
+RESTORE DATABASE negozio AS prova FROM File('incrementale_2027_01_04');
+
+-- Tre numeri da confrontare con quelli presi al momento della copia.
+SELECT
+    count() AS righe,
+    sum(importo) AS totale,
+    sum(cityHash64(id_ordine, id_cliente, paese, email, importo, creato_il)) AS impronta
+FROM prova.ordini;
+```
+
+Il conteggio scopre righe mancanti. La somma scopre importi cambiati. L'impronta riduce ogni riga a un numero e li somma: se cambia anche un solo carattere di un'email, il risultato è diverso. I tre numeri vanno calcolati quando si fa la copia e conservati insieme a lei. Nella prova sono tornate 5.050.000 righe, con gli stessi tre valori registrati al momento del backup.
+
+Ripristinare accanto ha altri due vantaggi. Puoi prendere solo ciò che serve, per esempio un giorno, con un `INSERT … SELECT`. E se la copia è danneggiata, l'originale è rimasto com'era.
+
+Se provi a ripristinare sopra una tabella che contiene già dati, ClickHouse si rifiuta con il codice 608. L'opzione `allow_non_empty_tables` lo permette, ma le righe della copia si aggiungono a quelle presenti. Usala solo quando vuoi proprio questo.
+
+Anche la vista materializzata va controllata. Nella prova, con la versione 25.8, il ripristino con `AS prova` ha corretto da solo la destinazione: inserendo 1.000 righe in `prova.ordini`, ne sono arrivate 1.000 in `prova.ricavi_giorno` e nessuna nella tabella di produzione. È ciò che si spera, e vale la pena di verificarlo sulla propria versione prima di inserire qualcosa nel database di prova.
+
+## Che cosa resta fuori dalla copia
+
+`BACKUP DATABASE` copia un database. Utenti, ruoli, policy e quote non stanno in nessun database, e quindi non ci sono. Nella prova, chiedendo i ruoli a quella copia, è arrivato il codice 605: tabella non presente nel backup. Dopo un incidente serio si avrebbero i dati e nessuno in grado di leggerli, o peggio, tutti collegati come amministratore «solo per oggi».
+
+```sql
+-- Gli accessi si copiano a parte.
+BACKUP TABLE system.users, TABLE system.roles, TABLE system.row_policies,
+       TABLE system.quotas, TABLE system.settings_profiles
+TO File('accessi_2027_01_04');
+```
+
+Ho cancellato un ruolo e l'ho ripreso da questa copia, e ha funzionato. Il file contiene le definizioni degli utenti, compresa la forma cifrata delle password, quindi va protetto come il database.
+
+Restano fuori anche la configurazione del server, le credenziali dei dizionari che leggono da altre fonti e tutto ciò che vive nei programmi intorno: job di caricamento, connettori Kafka, dashboard. Un elenco scritto di questi pezzi, con il posto in cui si trovano, vale quanto una copia.
+
+## Errori tipici nelle copie
+
+### La copia sullo stesso disco
+
+Sintomo: il backup finisce in un attimo e non occupa rete. Nella prova ci ha messo 31 millisecondi per 114 MiB, proprio perché era sullo stesso disco. Sembra efficiente. Se si rompe quel disco, però, si perdono insieme i dati e la copia. In produzione la destinazione deve stare altrove, di solito su uno [spazio S3](https://clickhouse.com/docs/concepts/features/backup-restore/s3-endpoint) con credenziali diverse da quelle del server.
+
+### La pulizia che non conosce le dipendenze
+
+Sintomo: una regola cancella i file più vecchi di sette giorni, e dal lunedì tutte le copie incrementali sono inutilizzabili. Ogni regola presa da sola è corretta. La base va tenuta finché esiste l'ultima copia che dipende da lei, quindi per ciclo e non per età del file.
+
+### Il ripristino mai provato
+
+Sintomo: nessuno, finché non serve. Una prova al mese, automatica, su un server piccolo: ripristina, calcola i tre numeri, confronta, cancella. Se un mese la prova non gira, deve arrivare un avviso. Il silenzio di un controllo spento somiglia troppo a quello di un controllo riuscito.
+
+## Quanto puoi perdere e quanto puoi aspettare
+
+Due domande decidono la frequenza delle copie, e spettano a chi usa i dati, non a chi gestisce il server. Quante ore di dati puoi perdere? Quante ore puoi restare fermo?
+
+Nella prova fra l'ultima copia e l'incidente erano entrate 50.000 righe, e quelle sono perse. Con una copia al giorno e 50.000 ordini al giorno, la perdita media è mezza giornata, 25.000 ordini, e la peggiore è una giornata intera. Con una copia ogni ora la peggiore scende a 50.000 / 24 = circa 2.083 ordini.
+
+Prima di aumentare le copie, guarda da dove arrivano i dati. Se gli eventi restano in Kafka per sette giorni, o gli ordini esistono ancora nel database operativo, le righe perse si ricaricano. In quel caso una copia al giorno può bastare, purché qualcuno abbia provato anche la ricarica. Se ClickHouse è l'unico posto dove quei dati esistono, la copia è tutto ciò che hai.
+
+Il tempo di ripristino si misura, non si stima. Una copia da 2 TB che viaggia a 200 MB al secondo impiega 2.000.000 / 200 = 10.000 secondi, quasi tre ore, prima ancora dei controlli. Se l'azienda si aspetta mezz'ora, il momento per scoprirlo è durante una prova.
+
+## Prova di ripristino sul tuo database
+
+1. Hai tre repliche e nessun backup. Un job sbagliato esegue `DELETE FROM ordini WHERE 1`. Che cosa recuperi dalle repliche?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Niente. La cancellazione arriva su tutte le repliche come ogni altra modifica. La replica protegge dalla rottura di una macchina, non da un comando sbagliato.
+
+</details>
+
+2. Qualcuno ha eseguito `DROP TABLE ordini` tre minuti fa. Qual è la prima cosa da provare?
+
+<details>
+<summary>Mostra risposta</summary>
+
+`UNDROP TABLE ordini`. Con la configurazione predefinita i file restano sul disco per 480 secondi, quindi c'è ancora tempo. Solo se non riesce si passa al backup.
+
+</details>
+
+3. Dopo un ripristino il numero di righe coincide, la somma degli importi coincide e l'impronta no. Che cosa significa?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Il contenuto di qualche riga è diverso in una colonna che la somma non guarda, per esempio un'email o un paese. Oppure l'impronta è stata calcolata su colonne diverse o in un momento diverso dalla copia. Confronta le impronte per giorno, per trovare dove cambia.
+
+</details>
+
+4. La copia completa è del 1° del mese, le incrementali sono quotidiane e si riferiscono tutte a quella. Una regola cancella i file dopo 14 giorni. Da quando non sei più protetto?
+
+<details>
+<summary>Mostra risposta</summary>
+
+Dal giorno in cui viene cancellata la copia completa, circa il 15. Da lì nessuna copia incrementale si ripristina, anche se lo stato di ognuna resta `BACKUP_CREATED`. Serve una nuova copia completa prima di cancellare la vecchia.
+
+</details>

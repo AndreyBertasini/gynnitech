@@ -20,7 +20,8 @@
 - [x] Collegamenti da `/lab/` e dalla pagina dello studio.
 
 ## PR 3 — Lezioni
-- [ ] Verifica dei buchi nel corso, poi fino a tre lezioni IT ed EN secondo `docs/lezioni/prompt-didattica-v2.md`.
+- [x] Verifica dei buchi nel corso: nessuna lezione su `BACKUP`, `ROW POLICY`, ruoli, quote e `normalized_query_hash`.
+- [x] `lab/clickhouse-operations/` e tre lezioni IT ed EN: query costose, permessi e row policy, backup e ripristino.
 
 ## Controlli di ogni PR
 `npm run llms:full`, `npm run check`, `npm run build`, tutte le pagine nuove a 390 px, CI verde, verifica sul sito dopo il merge.

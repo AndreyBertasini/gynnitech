@@ -96,6 +96,25 @@ export const COMMERCIAL_PATHS: CommercialPath[] = [
     service: SERVICE.ottimizzazione,
   },
   {
+    lesson: 'real-time-analytics/query-costose',
+    problem: 'Il server è pieno e non sai quale query lo occupa',
+    text: "La query più lenta spesso non è quella che consuma di più. L'health check legge system.query_log con uno script di sola lettura; l'ottimizzazione parte dalla forma che pesa di più e misura prima e dopo.",
+    tool: TOOL.healthCheck,
+    service: SERVICE.ottimizzazione,
+  },
+  {
+    lesson: 'real-time-analytics/permessi-e-row-policy',
+    problem: 'Chi può leggere quali dati, e da dove escono',
+    text: 'Ruoli, colonne, righe e limiti di consumo vanno decisi insieme alle tabelle, comprese quelle aggregate. La pagina Implementazione descrive pilota e produzione, con un criterio di uscita per ogni fase.',
+    service: SERVICE.implementazione,
+  },
+  {
+    lesson: 'real-time-analytics/backup-e-ripristino',
+    problem: 'Un backup che nessuno ha mai ripristinato',
+    text: "Lo stato di una copia dice che è stata scritta, non che si ripristina. La pagina Implementazione comprende il passaggio in produzione, dove la prova di ripristino va fatta prima dell'incidente.",
+    service: SERVICE.implementazione,
+  },
+  {
     lesson: 'real-time-analytics/cheat-sheet',
     problem: 'Dalla sintassi a un progetto reale',
     text: 'Questa scheda raccoglie la sintassi minima del modulo. Per portare ClickHouse in produzione nel tuo team, la pagina Implementazione descrive pilota e produzione.',

@@ -21,7 +21,7 @@ describe('readEntryBody', () => {
         checked += 1;
       }
     }
-    expect(checked).toBe(262);
+    expect(checked).toBe(265);
   });
 
   test('fails loudly when the file does not exist', async () => {
